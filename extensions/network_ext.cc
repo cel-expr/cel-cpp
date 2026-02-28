@@ -32,6 +32,7 @@
 #include "common/constant.h"
 #include "common/decl.h"
 #include "common/expr.h"
+#include "common/function_descriptor.h"
 #include "common/native_type.h"
 #include "common/navigable_ast.h"
 #include "common/standard_definitions.h"
@@ -62,6 +63,32 @@ constexpr absl::string_view kNetworkExtensionName = "cel.lib.ext.network";
 constexpr absl::string_view kNetworkValidatorId = "cel.validator.network";
 constexpr absl::string_view kNetIpTypeName = "net.IP";
 constexpr absl::string_view kNetCidrTypeName = "net.CIDR";
+
+// Overload IDs shared by the checker and runtime.
+constexpr absl::string_view kCidrContainsCidrId = "cidr_contains_cidr";
+constexpr absl::string_view kCidrContainsCidrStringId =
+    "cidr_contains_cidr_string";
+constexpr absl::string_view kCidrContainsIpId = "cidr_contains_ip_ip";
+constexpr absl::string_view kCidrContainsIpStringId = "cidr_contains_ip_string";
+constexpr absl::string_view kCidrIpId = "cidr_ip";
+constexpr absl::string_view kCidrIsMaskId = "cidr_is_mask";
+constexpr absl::string_view kCidrMaskedId = "cidr_masked";
+constexpr absl::string_view kCidrPrefixLengthId = "cidr_prefix_length";
+constexpr absl::string_view kCidrToStringId = "cidr_to_string";
+constexpr absl::string_view kIpFamilyId = "ip_family";
+constexpr absl::string_view kIpIsCanonicalId = "ip_is_canonical";
+constexpr absl::string_view kIpIsGlobalUnicastId = "ip_is_global_unicast";
+constexpr absl::string_view kIpIsLinkLocalMulticastId =
+    "ip_is_link_local_multicast";
+constexpr absl::string_view kIpIsLinkLocalUnicastId =
+    "ip_is_link_local_unicast";
+constexpr absl::string_view kIpIsLoopbackId = "ip_is_loopback";
+constexpr absl::string_view kIpIsUnspecifiedId = "ip_is_unspecified";
+constexpr absl::string_view kIpToStringId = "ip_to_string";
+constexpr absl::string_view kIsCidrId = "is_cidr";
+constexpr absl::string_view kIsIpId = "is_ip";
+constexpr absl::string_view kStringToCidrId = "string_to_cidr";
+constexpr absl::string_view kStringToIpId = "string_to_ip";
 
 const Type& NetIpTypeType() {
   static const absl::NoDestructor<Type> kInstance(
@@ -94,66 +121,65 @@ absl::Status RegisterNetworkCheckerDecls(TypeCheckerBuilder& builder) {
       FunctionDecl string_decl,
       MakeFunctionDecl(
           std::string(StandardFunctions::kString),
-          MakeOverloadDecl("ip_to_string", StringType(), NetIpType()),
-          MakeOverloadDecl("cidr_to_string", StringType(), NetCidrType())));
+          MakeOverloadDecl(kIpToStringId, StringType(), NetIpType()),
+          MakeOverloadDecl(kCidrToStringId, StringType(), NetCidrType())));
   CEL_RETURN_IF_ERROR(builder.MergeFunction(std::move(string_decl)));
 
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "cidr",
-      MakeOverloadDecl("string_to_cidr", NetCidrType(), StringType())));
+      MakeOverloadDecl(kStringToCidrId, NetCidrType(), StringType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "containsCIDR",
-      MakeMemberOverloadDecl("cidr_contains_cidr", BoolType(), NetCidrType(),
+      MakeMemberOverloadDecl(kCidrContainsCidrId, BoolType(), NetCidrType(),
                              NetCidrType()),
-      MakeMemberOverloadDecl("cidr_contains_cidr_string", BoolType(),
+      MakeMemberOverloadDecl(kCidrContainsCidrStringId, BoolType(),
                              NetCidrType(), StringType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "containsIP",
-      MakeMemberOverloadDecl("cidr_contains_ip_ip", BoolType(), NetCidrType(),
+      MakeMemberOverloadDecl(kCidrContainsIpId, BoolType(), NetCidrType(),
                              NetIpType()),
-      MakeMemberOverloadDecl("cidr_contains_ip_string", BoolType(),
-                             NetCidrType(), StringType())));
+      MakeMemberOverloadDecl(kCidrContainsIpStringId, BoolType(), NetCidrType(),
+                             StringType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "family",
-      MakeMemberOverloadDecl("ip_family", IntType(), NetIpType())));
+      MakeMemberOverloadDecl(kIpFamilyId, IntType(), NetIpType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
-      builder, "ip",
-      MakeOverloadDecl("string_to_ip", NetIpType(), StringType()),
-      MakeMemberOverloadDecl("cidr_ip", NetIpType(), NetCidrType())));
+      builder, "ip", MakeOverloadDecl(kStringToIpId, NetIpType(), StringType()),
+      MakeMemberOverloadDecl(kCidrIpId, NetIpType(), NetCidrType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "ip.isCanonical",
-      MakeOverloadDecl("ip_is_canonical", BoolType(), StringType())));
+      MakeOverloadDecl(kIpIsCanonicalId, BoolType(), StringType())));
   CEL_RETURN_IF_ERROR(
       AddFunctionDecl(builder, "isCIDR",
-                      MakeOverloadDecl("is_cidr", BoolType(), StringType())));
+                      MakeOverloadDecl(kIsCidrId, BoolType(), StringType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "isGlobalUnicast",
-      MakeMemberOverloadDecl("ip_is_global_unicast", BoolType(), NetIpType())));
+      MakeMemberOverloadDecl(kIpIsGlobalUnicastId, BoolType(), NetIpType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
-      builder, "isIP", MakeOverloadDecl("is_ip", BoolType(), StringType())));
+      builder, "isIP", MakeOverloadDecl(kIsIpId, BoolType(), StringType())));
   CEL_RETURN_IF_ERROR(
       AddFunctionDecl(builder, "isLinkLocalMulticast",
-                      MakeMemberOverloadDecl("ip_is_link_local_multicast",
+                      MakeMemberOverloadDecl(kIpIsLinkLocalMulticastId,
                                              BoolType(), NetIpType())));
   CEL_RETURN_IF_ERROR(
       AddFunctionDecl(builder, "isLinkLocalUnicast",
-                      MakeMemberOverloadDecl("ip_is_link_local_unicast",
+                      MakeMemberOverloadDecl(kIpIsLinkLocalUnicastId,
                                              BoolType(), NetIpType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "isLoopback",
-      MakeMemberOverloadDecl("ip_is_loopback", BoolType(), NetIpType())));
+      MakeMemberOverloadDecl(kIpIsLoopbackId, BoolType(), NetIpType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "isMask",
-      MakeMemberOverloadDecl("cidr_is_mask", BoolType(), NetCidrType())));
+      MakeMemberOverloadDecl(kCidrIsMaskId, BoolType(), NetCidrType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "isUnspecified",
-      MakeMemberOverloadDecl("ip_is_unspecified", BoolType(), NetIpType())));
+      MakeMemberOverloadDecl(kIpIsUnspecifiedId, BoolType(), NetIpType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "masked",
-      MakeMemberOverloadDecl("cidr_masked", NetCidrType(), NetCidrType())));
+      MakeMemberOverloadDecl(kCidrMaskedId, NetCidrType(), NetCidrType())));
   CEL_RETURN_IF_ERROR(AddFunctionDecl(
       builder, "prefixLength",
-      MakeMemberOverloadDecl("cidr_prefix_length", IntType(), NetCidrType())));
+      MakeMemberOverloadDecl(kCidrPrefixLengthId, IntType(), NetCidrType())));
 
   return absl::OkStatus();
 }
@@ -270,10 +296,13 @@ Value NoMatchingOverload(absl::string_view fn,
 
 template <typename Traits, typename Fn>
 absl::Status RegisterOpaqueUnaryMember(FunctionRegistry& registry,
-                                       absl::string_view fn_name, Fn fn) {
-  return UnaryFunctionAdapter<Value, const OpaqueValue&>::
-      RegisterMemberOverload(
-          fn_name,
+                                       absl::string_view fn_name,
+                                       absl::string_view overload_id, Fn fn) {
+  using Adapter = UnaryFunctionAdapter<Value, const OpaqueValue&>;
+  return registry.Register(
+      FunctionDescriptor(fn_name, overload_id, /*receiver_style=*/true,
+                         {Traits::RuntimeType()}),
+      Adapter::WrapFunction(
           [fn_name = std::string(fn_name), fn = std::move(fn)](
               const OpaqueValue& val,
               const Function::InvokeContext& context) -> Value {
@@ -282,8 +311,7 @@ absl::Status RegisterOpaqueUnaryMember(FunctionRegistry& registry,
               return NoMatchingOverload(fn_name, context.arena());
             }
             return fn(*rep, context.arena());
-          },
-          registry);
+          }));
 }
 
 absl::StatusOr<internal::IpAddr> ParseIpValue(const StringValue& raw) {
@@ -310,7 +338,8 @@ Value CidrFromString(const StringValue& raw,
   return CidrOpaqueValue::Make(cidr, context.arena());
 }
 
-// TODO(b/587502954): Dispatch opaque overloads by overload ID.
+// Both string overloads share this implementation. In kind-only mode an
+// unchecked call can select either descriptor for an opaque argument.
 Value StringFromOpaque(const OpaqueValue& val,
                        const Function::InvokeContext& context) {
   if (const internal::IpAddr* ip = IpOpaqueValue::Unwrap(val); ip != nullptr) {
@@ -384,13 +413,13 @@ Value IpIsCanonicalString(const StringValue& raw,
 absl::Status RegisterStringNetworkFunctions(FunctionRegistry& registry) {
   CEL_RETURN_IF_ERROR(
       (UnaryFunctionAdapter<bool, const StringValue&>::RegisterGlobalOverload(
-          "isIP", &IsIpString, registry)));
+          "isIP", kIsIpId, &IsIpString, registry)));
   CEL_RETURN_IF_ERROR(
       (UnaryFunctionAdapter<bool, const StringValue&>::RegisterGlobalOverload(
-          "isCIDR", &IsCidrString, registry)));
+          "isCIDR", kIsCidrId, &IsCidrString, registry)));
   CEL_RETURN_IF_ERROR(
       (UnaryFunctionAdapter<Value, const StringValue&>::RegisterGlobalOverload(
-          "ip.isCanonical", &IpIsCanonicalString, registry)));
+          "ip.isCanonical", kIpIsCanonicalId, &IpIsCanonicalString, registry)));
   return absl::OkStatus();
 }
 
@@ -447,79 +476,98 @@ absl::Status RegisterNetworkFunctions(RuntimeBuilder& builder,
 
   CEL_RETURN_IF_ERROR(
       (UnaryFunctionAdapter<Value, const StringValue&>::RegisterGlobalOverload(
-          "ip", &IpFromString, registry)));
+          "ip", kStringToIpId, &IpFromString, registry)));
   CEL_RETURN_IF_ERROR(
       (UnaryFunctionAdapter<Value, const StringValue&>::RegisterGlobalOverload(
-          "cidr", &CidrFromString, registry)));
+          "cidr", kStringToCidrId, &CidrFromString, registry)));
   if (options.enable_string_conversion) {
-    CEL_RETURN_IF_ERROR((
-        UnaryFunctionAdapter<Value, const OpaqueValue&>::RegisterGlobalOverload(
-            StandardFunctions::kString, &StringFromOpaque, registry)));
+    using StringAdapter = UnaryFunctionAdapter<Value, const OpaqueValue&>;
+    CEL_RETURN_IF_ERROR(registry.Register(
+        FunctionDescriptor(StandardFunctions::kString, kIpToStringId,
+                           /*receiver_style=*/false, {NetIpType()}),
+        StringAdapter::WrapFunction(&StringFromOpaque)));
+    CEL_RETURN_IF_ERROR(registry.Register(
+        FunctionDescriptor(StandardFunctions::kString, kCidrToStringId,
+                           /*receiver_style=*/false, {NetCidrType()}),
+        StringAdapter::WrapFunction(&StringFromOpaque)));
   }
 
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<CidrOpaqueTraits>(
-      registry, "ip",
-      [](const internal::CidrPrefix& cidr, google::protobuf::Arena* absl_nonnull arena) {
+      registry, "ip", kCidrIpId,
+      [](const internal::CidrPrefix& cidr,
+         google::protobuf::Arena* absl_nonnull arena) {
         return IpOpaqueValue::Make(cidr.ip(), arena);
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<CidrOpaqueTraits>(
-      registry, "masked",
-      [](const internal::CidrPrefix& cidr, google::protobuf::Arena* absl_nonnull arena) {
+      registry, "masked", kCidrMaskedId,
+      [](const internal::CidrPrefix& cidr,
+         google::protobuf::Arena* absl_nonnull arena) {
         return CidrOpaqueValue::Make(cidr.Masked(), arena);
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<CidrOpaqueTraits>(
-      registry, "isMask",
-      [](const internal::CidrPrefix& cidr, google::protobuf::Arena* absl_nonnull) {
+      registry, "isMask", kCidrIsMaskId,
+      [](const internal::CidrPrefix& cidr,
+         google::protobuf::Arena* absl_nonnull) {
         return BoolValue(cidr.IsMask());
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<CidrOpaqueTraits>(
-      registry, "prefixLength",
-      [](const internal::CidrPrefix& cidr, google::protobuf::Arena* absl_nonnull) {
+      registry, "prefixLength", kCidrPrefixLengthId,
+      [](const internal::CidrPrefix& cidr,
+         google::protobuf::Arena* absl_nonnull) {
         return IntValue(cidr.prefix_length());
       }));
 
+  using ContainsOpaque =
+      BinaryFunctionAdapter<Value, const OpaqueValue&, const OpaqueValue&>;
+  using ContainsString =
+      BinaryFunctionAdapter<Value, const OpaqueValue&, const StringValue&>;
+  CEL_RETURN_IF_ERROR(registry.Register(
+      FunctionDescriptor("containsIP", kCidrContainsIpId,
+                         /*receiver_style=*/true, {NetCidrType(), NetIpType()}),
+      ContainsOpaque::WrapFunction(&CidrContainsIp)));
+  CEL_RETURN_IF_ERROR(registry.Register(
+      FunctionDescriptor("containsIP", kCidrContainsIpStringId,
+                         /*receiver_style=*/true,
+                         {NetCidrType(), StringType()}),
+      ContainsString::WrapFunction(&CidrContainsIpString)));
   CEL_RETURN_IF_ERROR(
-      (BinaryFunctionAdapter<Value, const OpaqueValue&, const OpaqueValue&>::
-           RegisterMemberOverload("containsIP", &CidrContainsIp, registry)));
-  CEL_RETURN_IF_ERROR(
-      (BinaryFunctionAdapter<Value, const OpaqueValue&, const StringValue&>::
-           RegisterMemberOverload("containsIP", &CidrContainsIpString,
-                                  registry)));
-  CEL_RETURN_IF_ERROR((
-      BinaryFunctionAdapter<Value, const OpaqueValue&, const OpaqueValue&>::
-          RegisterMemberOverload("containsCIDR", &CidrContainsCidr, registry)));
-  CEL_RETURN_IF_ERROR(
-      (BinaryFunctionAdapter<Value, const OpaqueValue&, const StringValue&>::
-           RegisterMemberOverload("containsCIDR", &CidrContainsCidrString,
-                                  registry)));
+      registry.Register(FunctionDescriptor("containsCIDR", kCidrContainsCidrId,
+                                           /*receiver_style=*/true,
+                                           {NetCidrType(), NetCidrType()}),
+                        ContainsOpaque::WrapFunction(&CidrContainsCidr)));
+  CEL_RETURN_IF_ERROR(registry.Register(
+      FunctionDescriptor("containsCIDR", kCidrContainsCidrStringId,
+                         /*receiver_style=*/true,
+                         {NetCidrType(), StringType()}),
+      ContainsString::WrapFunction(&CidrContainsCidrString)));
 
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "family",
+      registry, "family", kIpFamilyId,
       [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
         return IntValue(static_cast<int64_t>(ip.family()));
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isUnspecified",
+      registry, "isUnspecified", kIpIsUnspecifiedId,
       [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
         return BoolValue(ip.IsUnspecified());
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isLoopback",
+      registry, "isLoopback", kIpIsLoopbackId,
       [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
         return BoolValue(ip.IsLoopback());
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isGlobalUnicast",
+      registry, "isGlobalUnicast", kIpIsGlobalUnicastId,
       [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
         return BoolValue(ip.IsGlobalUnicast());
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isLinkLocalMulticast",
+      registry, "isLinkLocalMulticast", kIpIsLinkLocalMulticastId,
       [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
         return BoolValue(ip.IsLinkLocalMulticast());
       }));
   CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isLinkLocalUnicast",
+      registry, "isLinkLocalUnicast", kIpIsLinkLocalUnicastId,
       [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
         return BoolValue(ip.IsLinkLocalUnicast());
       }));

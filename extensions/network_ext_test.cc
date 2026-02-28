@@ -44,6 +44,7 @@
 #include "parser/parser.h"
 #include "runtime/activation.h"
 #include "runtime/constant_folding.h"
+#include "runtime/function_registry.h"
 #include "runtime/optional_types.h"
 #include "runtime/reference_resolver.h"
 #include "runtime/runtime.h"
@@ -238,6 +239,82 @@ TEST(NetworkExtValidatorRawAstTest, IgnoresNonStringAndMemberCalls) {
   EXPECT_THAT(output.issues, IsEmpty());
 }
 
+TEST(NetworkExtTest, RuntimeBindingsMatchCheckedCalls) {
+  // Check the ID, call style and every argument, including opaque receivers.
+  // The two string conversions have the same arity and runtime kind.
+  for (int version : {0, kNetworkExtensionLatestVersion}) {
+    SCOPED_TRACE(version);
+    ASSERT_OK_AND_ASSIGN(auto compiler, CreateTestCompiler(version));
+    RuntimeOptions options;
+    options.enable_qualified_type_identifiers = true;
+    options.enable_type_level_overload = true;
+    ASSERT_OK_AND_ASSIGN(auto builder,
+                         CreateStandardRuntimeBuilder(
+                             internal::GetTestingDescriptorPool(), options));
+    ASSERT_OK(RegisterNetworkFunctions(builder, options, version));
+    for (absl::string_view expr : {
+             "ip('10.0.0.1')",
+             "cidr('10.0.0.0/8')",
+             "string(ip('10.0.0.1'))",
+             "string(cidr('10.0.0.0/8'))",
+             "isIP('10.0.0.1')",
+             "isCIDR('10.0.0.0/8')",
+             "ip.isCanonical('10.0.0.1')",
+             "ip('10.0.0.1').family()",
+             "ip('10.0.0.1').isUnspecified()",
+             "ip('10.0.0.1').isLoopback()",
+             "ip('10.0.0.1').isGlobalUnicast()",
+             "ip('10.0.0.1').isLinkLocalMulticast()",
+             "ip('10.0.0.1').isLinkLocalUnicast()",
+             "cidr('10.0.0.0/8').ip()",
+             "cidr('10.0.0.0/8').masked()",
+             "cidr('10.0.0.0/8').isMask()",
+             "cidr('10.0.0.0/8').prefixLength()",
+             "cidr('10.0.0.0/8').containsIP(ip('10.0.0.1'))",
+             "cidr('10.0.0.0/8').containsIP('10.0.0.1')",
+             "cidr('10.0.0.0/8').containsCIDR(cidr('10.0.0.0/16'))",
+             "cidr('10.0.0.0/8').containsCIDR('10.0.0.0/16')",
+         }) {
+      SCOPED_TRACE(expr);
+      google::protobuf::Arena arena;
+      ASSERT_OK_AND_ASSIGN(auto checked,
+                           compiler->Compile(expr, "<input>", &arena));
+      ASSERT_TRUE(checked.IsValid()) << checked.FormatError();
+      const auto& root = checked.GetAst()->root_expr();
+      const auto* ref = checked.GetAst()->GetReference(root.id());
+      ASSERT_NE(ref, nullptr);
+      ASSERT_EQ(ref->overload_id().size(), 1);
+      const auto& call = root.call_expr();
+      const auto& id = ref->overload_id().front();
+      auto binding = builder.function_registry().FindStaticOverloadById(
+          call.function(), id);
+      ASSERT_TRUE(binding.has_value()) << id;
+      EXPECT_EQ(binding->descriptor.overload_id(), id);
+      EXPECT_EQ(binding->descriptor.receiver_style(), call.has_target());
+      const auto& types = checked.GetResolvedTypeMap();
+      std::vector<Type> args;
+      if (call.has_target()) args.push_back(types.at(call.target().id()));
+      for (const auto& arg : call.args()) args.push_back(types.at(arg.id()));
+      EXPECT_EQ(binding->descriptor.types(), args);
+    }
+
+    ASSERT_OK_AND_ASSIGN(auto runtime, std::move(builder).Build());
+    for (const char* expression : {
+             "string(ip('10.0.0.1')) == '10.0.0.1'",
+             "string(cidr('10.0.0.0/8')) == '10.0.0.0/8'",
+         }) {
+      SCOPED_TRACE(expression);
+      google::protobuf::Arena arena;
+      Activation activation;
+      ASSERT_OK_AND_ASSIGN(auto parsed, Parse(expression));
+      ASSERT_OK_AND_ASSIGN(auto program, ProtobufRuntimeAdapter::CreateProgram(
+                                             *runtime, parsed));
+      EXPECT_THAT(program->Evaluate(&arena, activation),
+                  IsOkAndHolds(BoolValueIs(true)));
+    }
+  }
+}
+
 TEST(NetworkExtTest, VersionedRegistration) {
   for (int version : {0, kNetworkExtensionLatestVersion}) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
@@ -294,6 +371,10 @@ TEST(NetworkExtTest, StringConversionDisabled) {
                        CreateStandardRuntimeBuilder(
                            internal::GetTestingDescriptorPool(), options));
   ASSERT_THAT(RegisterNetworkFunctions(builder, options), IsOk());
+  for (absl::string_view id : {"ip_to_string", "cidr_to_string"}) {
+    EXPECT_FALSE(
+        builder.function_registry().FindStaticOverloadById("string", id));
+  }
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
                        std::move(builder).Build());
 
