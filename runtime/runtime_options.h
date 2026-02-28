@@ -210,6 +210,15 @@ struct RuntimeOptions {
   //
   // Note: Enabling this option may change observed expression tracing behavior.
   bool enable_subexpression_inlining = false;
+
+  // Enable type-level function overload resolution.
+  //
+  // Check actual values, required container contents and shared generic
+  // bindings during overload resolution. False (default) checks only kinds.
+  // Builders and function steps capture this option. It is available on
+  // expression surfaces accepting RuntimeOptions, including legacy ones, but
+  // is not exposed through InterpreterOptions/ConvertToRuntimeOptions.
+  bool enable_type_level_overload = false;
 };
 // LINT.ThenChange(//depot/google3/eval/public/cel_options.h)
 

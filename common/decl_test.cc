@@ -138,6 +138,16 @@ TEST(OverloadDecl, GetTypeParams) {
               UnorderedElementsAre("A", "B", "C", "D"));
 }
 
+TEST(OverloadDecl, TypeValueParameters) {
+  google::protobuf::Arena arena;
+  auto decl = MakeOverloadDecl(
+      "f", TypeType(&arena, TypeParamType("A")),
+      OpaqueType(&arena, "Tag",
+                 {TypeType(&arena, ListType(&arena, TypeParamType("B")))}),
+      TypeType());
+  EXPECT_THAT(decl.GetTypeParams(), UnorderedElementsAre("A", "B"));
+}
+
 TEST(FunctionDecl, Name) {
   FunctionDecl function_decl;
   EXPECT_THAT(function_decl.name(), IsEmpty());
