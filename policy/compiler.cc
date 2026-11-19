@@ -52,7 +52,13 @@
 #include "common/type_kind.h"
 #include "compiler/compiler.h"
 #include "internal/status_macros.h"
+#include "optimizer/ast_mutator.h"
+#include "optimizer/ast_optimizer.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/optimizer_context.h"
 #include "optimizer/optimizer_expr_factory.h"
+#include "optimizer/optimizer_issue.h"
+#include "optimizer/optimizer_options.h"
 #include "policy/cel_policy.h"
 #include "policy/cel_policy_parse_result.h"
 #include "policy/cel_policy_validation_result.h"
@@ -615,8 +621,8 @@ class PolicyComposer {
 
   void MapVariables(Ast& ast);
 
-  void ComposeRuleVariables(const CompiledRule& rule, Expr& init,
-                            Expr& insertion_expr);
+  absl::Status ComposeRuleVariables(const CompiledRule& rule, Expr& init,
+                                    Expr& insertion_expr);
 
   google::protobuf::Arena* absl_nonnull arena_;
   policy_internal::IssueReporter& issues_;
@@ -638,7 +644,7 @@ absl::Status PolicyComposer::Compose() {
   }
 
   factory_.mutable_ast().mutable_root_expr() = factory_.NewCall(
-      "cel.@block", factory_.NewList(), factory_.NewUnspecified());
+      kCelBlock, factory_.NewList(), factory_.NewUnspecified());
   auto& block_init_list = factory_.mutable_ast()
                               .mutable_root_expr()
                               .mutable_call_expr()
@@ -842,7 +848,7 @@ absl::StatusOr<bool> PolicyComposer::ComposeFirstMatchRule(
   ABSL_DCHECK(rule.semantics == RuleSemantics::kFirstMatch);
   scopes_.emplace_back();
   auto pop_scope = absl::MakeCleanup([this]() { scopes_.pop_back(); });
-  ComposeRuleVariables(rule, init, insertion_expr);
+  CEL_RETURN_IF_ERROR(ComposeRuleVariables(rule, init, insertion_expr));
   Expr* insertion_point = &insertion_expr;
   const bool has_default = IsTriviallyTrueCondition(rule.matches.back());
   const bool needs_wrap = !IsExhaustive(rule);
@@ -868,7 +874,7 @@ absl::StatusOr<bool> PolicyComposer::ComposeFirstMatchRule(
       auto copy = factory_.Copy(condition.root_expr());
       auto source_info = factory_.RemapSourceInfo(
           condition.source_info(), GetAstOffset(match.condition->id));
-      factory_.MergeSourceInfo(source_info);
+      CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(source_info));
       *insertion_point = factory_.NewCall("_?_:_", std::move(copy));
       insertion_point->mutable_call_expr().mutable_args().push_back(
           std::move(production));
@@ -915,7 +921,7 @@ absl::Status PolicyComposer::ComposeAggregateRule(const CompiledRule& rule,
   ABSL_DCHECK(rule.semantics == RuleSemantics::kAggregate);
   scopes_.emplace_back();
   auto pop_scope = absl::MakeCleanup([this]() { scopes_.pop_back(); });
-  ComposeRuleVariables(rule, init, insertion_expr);
+  CEL_RETURN_IF_ERROR(ComposeRuleVariables(rule, init, insertion_expr));
 
   std::vector<ListExprElement> elements;
   elements.reserve(rule.matches.size());
@@ -942,7 +948,7 @@ absl::Status PolicyComposer::ComposeAggregateRule(const CompiledRule& rule,
     Expr cond_copy = factory_.Copy(condition.root_expr());
     SourceInfo source_info = factory_.RemapSourceInfo(
         condition.source_info(), GetAstOffset(match.condition->id));
-    factory_.MergeSourceInfo(source_info);
+    CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(source_info));
 
     Expr ternary =
         factory_.NewCall("_?_:_", std::move(cond_copy), std::move(production),
@@ -974,7 +980,7 @@ absl::StatusOr<bool> PolicyComposer::ComposeProduction(
   Expr to_insert = factory_.Copy(ast.root_expr());
   auto source_info =
       factory_.RemapSourceInfo(ast.source_info(), GetAstOffset(output_ast.id));
-  factory_.MergeSourceInfo(source_info);
+  CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(source_info));
   insertion_expr = std::move(to_insert);
 
   return false;
@@ -1007,8 +1013,9 @@ void PolicyComposer::MapVariables(Ast& ast) {
   ast = std::move(ast_factory.mutable_ast());
 }
 
-void PolicyComposer::ComposeRuleVariables(const CompiledRule& rule, Expr& init,
-                                          Expr& insertion_expr) {
+absl::Status PolicyComposer::ComposeRuleVariables(const CompiledRule& rule,
+                                                  Expr& init,
+                                                  Expr& insertion_expr) {
   for (const auto& variable : rule.variables) {
     Ast ast = *variable.ast.ast;
     MapVariables(ast);
@@ -1016,85 +1023,28 @@ void PolicyComposer::ComposeRuleVariables(const CompiledRule& rule, Expr& init,
     auto insertion = factory_.Copy(ast.root_expr());
     auto info = factory_.RemapSourceInfo(ast.source_info(),
                                          GetAstOffset(variable.ast.id));
-    factory_.MergeSourceInfo(info);
+    CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(info));
     ABSL_DCHECK(init.has_list_expr());
     int index = init.mutable_list_expr().elements().size();
     init.mutable_list_expr().mutable_elements().push_back(
         factory_.NewListElement(std::move(insertion)));
     scopes_.back()[variable.ident] = index;
   }
+  return absl::OkStatus();
 }
 
-bool HasComprehensionParent(const NavigableAstNode& node) {
-  const NavigableAstNode* curr = &node;
-  while (curr != nullptr) {
-    if (curr->node_kind() == NodeKind::kComprehension) {
-      return true;
-    }
-    curr = curr->parent();
-  }
-  return false;
-}
-
-// Unnester implementation.
-class Unnester {
+class UnnestRewriter final : public AstRewriterBase {
  public:
-  Unnester(google::protobuf::Arena* absl_nonnull arena, const TypeChecker& type_checker,
-           Ast ast, const CompilePolicyOptions& options,
-           policy_internal::IssueReporter& issues)
-      : arena_(arena),
-        type_checker_(type_checker),
-        factory_(std::move(ast)),
-        options_(options),
-        height_(options_.unnesting_height_limit),
-        issues_(issues) {}
-
-  // Run the unnesting.
-  // The class cannot be reused after this is called.
-  absl::StatusOr<Ast> Unnest() {
-    if (height_ > 0) {
-      CEL_RETURN_IF_ERROR(Slice());
-    }
-    CEL_RETURN_IF_ERROR(Cleanup());
-
-    CEL_ASSIGN_OR_RETURN(
-        ValidationResult result,
-        type_checker_.Check(std::move(factory_.mutable_ast()), arena_));
-    ABSL_DCHECK(result.IsValid());
-    CEL_ASSIGN_OR_RETURN(std::unique_ptr<Ast> checked_ast, result.ReleaseAst());
-    return std::move(*checked_ast);
-  }
-
- private:
-  // The core unnest routine.
-  absl::Status Slice();
-  // Fixup the AST post-unnesting.
-  absl::Status Cleanup();
-
-  void ReportErrorAtId(int64_t id, absl::string_view message);
-
-  google::protobuf::Arena* absl_nonnull arena_;
-  const TypeChecker& type_checker_;
-  OptimizerExprFactory factory_;
-  const CompilePolicyOptions& options_;
-  int height_;
-  policy_internal::IssueReporter& issues_;
-};
-
-class UnnestRewriter : public AstRewriterBase {
- public:
-  explicit UnnestRewriter(OptimizerExprFactory& f, Expr& block_list_expr,
-                          absl::Span<const int64_t> cuts)
-      : factory_(f), cuts_(cuts), block_list_expr_(block_list_expr) {}
+  UnnestRewriter(OptimizerExprFactory& factory, Expr& block_list_expr,
+                 absl::Span<const int64_t> cuts)
+      : factory_(factory), cuts_(cuts), block_list_expr_(block_list_expr) {}
 
   bool PostVisitRewrite(Expr& expr) override {
     using std::swap;
     // Post order so we always see children before parents.
-    // No need to copy metadata since we're only moving exprs or minting
-    // new ones.
     if (absl::c_contains(cuts_, expr.id())) {
       size_t idx = block_list_expr_.list_expr().elements().size();
-      Expr value = factory_.NewIdent(absl::StrCat("@index", idx));
+      Expr value = factory_.NewBlockIndexIdent(idx);
       factory_.RecordReplacement(expr.id(), value, /*keep_metadata=*/true);
       swap(value, expr);
       block_list_expr_.mutable_list_expr().mutable_elements().push_back(
@@ -1110,90 +1060,63 @@ class UnnestRewriter : public AstRewriterBase {
   Expr& block_list_expr_;
 };
 
-absl::Status Unnester::Slice() {
-  Expr& root = factory_.mutable_ast().mutable_root_expr();
-  if (root.call_expr().function() != kCelBlock ||
-      root.call_expr().args().size() != 2 ||
-      !root.call_expr().args()[0].has_list_expr()) {
-    return absl::InternalError("malformed AST detected during unnesting");
-  }
-  // Two passes, we identify the slice points (bottom up), then cut
-  // and paste the leaves into the block list.
-  NavigableAst nav_ast = NavigableAst::Build(factory_.ast().root_expr());
+class UnnestingOptimizer final : public AstOptimizer {
+ public:
+  explicit UnnestingOptimizer(int height_limit) : height_limit_(height_limit) {}
 
-  ABSL_DCHECK(nav_ast.IdsAreUnique());
-  bool can_cut = true;
-  std::vector<int64_t> cuts;
-  for (const NavigableAstNode& node : nav_ast.Root().DescendantsPostorder()) {
-    // Subsequent cuts will be height_ + 1 in the block indices. Within the
-    // error margin we specified.
-    if (node.height() % height_ == 0) {
-      if (HasComprehensionParent(node)) {
-        ReportErrorAtId(
-            node.expr()->id(),
-            absl::StrCat(
-                "cannot unnest AST due to comprehension. cannot accommodate "
-                "height limit of ",
-                height_));
-        can_cut = false;
-        continue;
-      }
-      if (&node == &nav_ast.Root()) {
-        // If evenly divisible by height, don't cut since it will net a taller
-        // AST.
-        continue;
-      }
-      cuts.push_back(node.expr()->id());
+  absl::string_view name() const override { return "UnnestingOptimizer"; }
+
+  absl::Status Optimize(OptimizerContext& context, Ast& ast) const override {
+    if (height_limit_ != 0 && height_limit_ < 2) {
+      return absl::InvalidArgumentError(
+          "unnesting_height_limit must be at least 2");
     }
-  }
+    if (!AstMutator::IsBlockExpr(ast.root_expr())) {
+      return absl::InternalError("malformed AST detected during unnesting");
+    }
 
-  if (!can_cut || cuts.empty()) {
+    if (height_limit_ > 0) {
+      bool can_cut = true;
+      std::vector<int64_t> cuts;
+      {
+        NavigableAst nav_ast = NavigableAst::Build(ast.root_expr());
+        ABSL_DCHECK(nav_ast.IdsAreUnique());
+        for (const NavigableAstNode& node :
+             nav_ast.Root().DescendantsPostorder()) {
+          if (node.height() % height_limit_ == 0) {
+            if (AstMutator::HasComprehensionParent(node)) {
+              context.ReportErrorAt(
+                  ast, node.expr()->id(),
+                  absl::StrCat("cannot unnest AST due to comprehension. cannot "
+                               "accommodate height limit of ",
+                               height_limit_));
+              can_cut = false;
+              continue;
+            }
+            if (&node == &nav_ast.Root()) {
+              continue;
+            }
+            cuts.push_back(node.expr()->id());
+          }
+        }
+      }
+
+      if (can_cut && !cuts.empty()) {
+        Expr& root = ast.mutable_root_expr();
+        Expr& block_list_expr = root.mutable_call_expr().mutable_args()[0];
+        Expr& insertion_expr = root.mutable_call_expr().mutable_args()[1];
+        UnnestRewriter rewriter(context.expr_factory(), block_list_expr, cuts);
+        AstRewrite(insertion_expr, rewriter);
+      }
+    }
+
+    AstMutator::UnwrapEmptyRootBlock(ast);
     return absl::OkStatus();
   }
 
-  Expr& block_list_expr = root.mutable_call_expr().mutable_args()[0];
-  Expr& insertion_expr = root.mutable_call_expr().mutable_args()[1];
-
-  UnnestRewriter rewriter(factory_, block_list_expr, cuts);
-  AstRewrite(insertion_expr, rewriter);
-
-  return absl::OkStatus();
-}
-
-absl::Status Unnester::Cleanup() {
-  using std::swap;
-
-  const auto& ast = factory_.ast();
-  if (ast.root_expr().call_expr().function() != kCelBlock ||
-      ast.root_expr().call_expr().args().size() != 2 ||
-      !ast.root_expr().call_expr().args()[0].has_list_expr()) {
-    return absl::InternalError("malformed AST detected during unnesting");
-  }
-  if (ast.root_expr().call_expr().args()[0].list_expr().elements().empty()) {
-    const ExprId block_id = ast.root_expr().id();
-    const ExprId list_id = ast.root_expr().call_expr().args()[0].id();
-
-    Expr value = std::move(factory_.mutable_ast()
-                               .mutable_root_expr()
-                               .mutable_call_expr()
-                               .mutable_args()[1]);
-    factory_.mutable_ast().mutable_root_expr() = std::move(value);
-
-    factory_.PruneMetadata(block_id);
-    factory_.PruneMetadata(list_id);
-  }
-
-  return absl::OkStatus();
-}
-
-void Unnester::ReportErrorAtId(int64_t id, absl::string_view message) {
-  int32_t position = 0;
-  auto it = factory_.ast().source_info().positions().find(id);
-  if (it != factory_.ast().source_info().positions().end()) {
-    position = it->second;
-  }
-  issues_.ReportError(-1, position, message);
-}
+ private:
+  int height_limit_;
+};
 }  // namespace
 
 // Compiles a CEL policy using the provided CEL compiler as a base environment.
@@ -1247,18 +1170,36 @@ absl::StatusOr<CelPolicyValidationResult> CompilePolicy(
                                      policy.source_ptr());
   }
 
-  auto ast = composer.ReleaseAst();
-  Unnester unnester(arena, base_compiler->GetTypeChecker(), std::move(*ast),
-                    options, issues);
-  CEL_ASSIGN_OR_RETURN(Ast unnested_ast, unnester.Unnest());
+  std::unique_ptr<Ast> ast = composer.ReleaseAst();
+  OptimizerOptions opt_options;
+  opt_options.arena = arena;
+  CEL_ASSIGN_OR_RETURN(
+      std::unique_ptr<Optimizer> optimizer,
+      OptimizerBuilder(base_compiler->GetTypeChecker())
+          .SetOptions(opt_options)
+          .AddAstOptimizer(std::make_unique<UnnestingOptimizer>(
+              options.unnesting_height_limit))
+          .Build());
+
+  std::vector<OptimizationIssue> opt_issues;
+  absl::StatusOr<Ast> unnested_ast =
+      optimizer->Optimize(std::move(*ast), &opt_issues);
+  for (const OptimizationIssue& iss : opt_issues) {
+    issues.ReportError(/*element=*/-1, iss.position().value_or(0),
+                       iss.message());
+  }
 
   if (HasErrors(issues)) {
     return CelPolicyValidationResult(issues.ReleaseIssues(),
                                      policy.source_ptr());
   }
+  CEL_RETURN_IF_ERROR(unnested_ast.status());
 
-  CelPolicyValidationResult result = CelPolicyValidationResult(
-      std::make_unique<Ast>(std::move(unnested_ast)), {}, policy.source_ptr());
+  auto final_ast = std::make_unique<Ast>(std::move(*unnested_ast));
+  // Only used by the google3-only block below.
+  [[maybe_unused]] const Ast& final_ast_ref = *final_ast;
+  CelPolicyValidationResult result =
+      CelPolicyValidationResult(std::move(final_ast), {}, policy.source_ptr());
   return result;
 }
 
