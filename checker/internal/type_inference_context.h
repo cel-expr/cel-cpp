@@ -231,17 +231,27 @@ class TypeInferenceContext {
       const Type& type,
       absl::FunctionRef<Type(absl::string_view)> replace_free_var) const;
 
-  // Types have special unification: type(A) and type(B) unify to type(dyn) if
-  // A and B are not co-assignable. This applies at any depth of matching
-  // parameterized types (e.g. list(type(int)) and list(type(uint)) unify to
+  // Computes the join (least upper bound) of `from` and `to` when one of them
+  // has to be widened to a union type:
+  //
+  // - dyn joined with any other type is dyn.
+  // - any joined with any type other than itself is dyn.
+  // - a wrapper joined with its primitive type or null is the wrapper.
+  // - type(A) joined with type(B) is type(dyn) if A and B are not
+  //   co-assignable.
+  //
+  // This applies at any depth of matching parameterized types, independently
+  // for each parameter (e.g. map(dyn, int) and map(string, dyn) join to
+  // map(dyn, dyn), and list(type(int)) and list(type(uint)) join to
   // list(type(dyn))).
   //
-  // Returns the joined type, or nullopt if no type(...) position needs
-  // widening or the types do not otherwise unify (every position that is not
-  // widened must be assignable). On success, any type parameter bindings
-  // needed for the join are added to `prospective_substitutions`.
-  std::optional<Type> JoinTypeTypes(const Type& from, const Type& to,
-                                    SubstitutionMap& prospective_substitutions);
+  // Returns the joined type, or nullopt if `to` already admits `from` without
+  // widening (including when a free type param can be bound instead) or the
+  // types do not otherwise unify (every position that is not widened must be
+  // assignable). On success, any type parameter bindings needed for the join
+  // are added to `prospective_substitutions`.
+  std::optional<Type> JoinTypes(const Type& from, const Type& to,
+                                SubstitutionMap& prospective_substitutions);
 
   bool OccursWithin(absl::string_view var_name, const Type& type,
                     const SubstitutionMap& substitutions) const;

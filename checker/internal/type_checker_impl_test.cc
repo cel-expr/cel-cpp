@@ -3129,12 +3129,46 @@ INSTANTIATE_TEST_SUITE_P(
         CheckedExprTestCase{.expr = "[null, test_msg][0]",
                             .expected_result_type = AstType(MessageTypeSpec(
                                 "cel.expr.conformance.proto3.TestAllTypes"))},
+        CheckedExprTestCase{.expr = "[{'k': dyn(1)}, {dyn('k'): 1}][0]",
+                            // Each parameter is joined independently.
+                            .expected_result_type = AstType(MapTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec()),
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "false ? {dyn(1): 1} : {'b': dyn('c')}",
+                            .expected_result_type = AstType(MapTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec()),
+                                std::make_unique<AstType>(DynTypeSpec())))},
         CheckedExprTestCase{
-            .expr = "[{'k': dyn(1)}, {dyn('k'): 1}][0]",
-            // Ambiguous type resolution, but we prefer the first option.
+            .expr = "[test_msg.single_any, test_msg.single_any]",
+            .expected_result_type = AstType(ListTypeSpec(
+                std::make_unique<AstType>(WellKnownTypeSpec::kAny)))},
+        CheckedExprTestCase{.expr = "[test_msg.single_any, 1]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "[1, test_msg.single_any]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "[dyn(1), test_msg.single_any]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "true ? test_msg.single_any : 1",
+                            .expected_result_type = AstType(DynTypeSpec())},
+        CheckedExprTestCase{.expr = "['a'] + dyn([1])",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "dyn([1]) + ['a']",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "[test_msg.single_int64_wrapper, 1, null]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            // Elements are joined left to right: int and null join to dyn
+            // before the wrapper is seen.
+            .expr = "[1, null, test_msg.single_int64_wrapper]",
             .expected_result_type = AstType(
-                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
-                            std::make_unique<AstType>(DynTypeSpec())))},
+                ListTypeSpec(std::make_unique<AstType>(DynTypeSpec())))},
         CheckedExprTestCase{
             .expr = "[{'k': 1}, {dyn('k'): 1}][0]",
             .expected_result_type = AstType(
@@ -3158,6 +3192,31 @@ INSTANTIATE_TEST_SUITE_P(
             .expr =
                 "[{'k': 1.0}, {dyn('k'): test_msg.single_int64_wrapper}][0]",
             .expected_result_type = AstType(DynTypeSpec())},
+        // Element types that don't unify are not widened parameter-wise: the
+        // whole element type falls back to dyn.
+        CheckedExprTestCase{.expr = "[[1], [1u]]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        // Outside of aggregate literals there is no dyn fallback.
+        CheckedExprTestCase{
+            .expr = "false ? [1u] : [2]",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'"},
+        CheckedExprTestCase{
+            .expr = "false ? {dyn(1): 1} : {'b': 1u}",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'"},
+        // Legacy nullable types are kept when joined with null.
+        CheckedExprTestCase{
+            .expr = "false ? [null] : [test_msg]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MessageTypeSpec(
+                    "cel.expr.conformance.proto3.TestAllTypes"))))},
+        CheckedExprTestCase{
+            .expr = "false ? [test_msg] : [null]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MessageTypeSpec(
+                    "cel.expr.conformance.proto3.TestAllTypes"))))},
         CheckedExprTestCase{
             .expr = "test_msg.single_int64",
             .expected_result_type = AstType(PrimitiveType::kInt64),
