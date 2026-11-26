@@ -20,9 +20,11 @@
 #include <memory>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "common/type_introspector.h"
 #include "compiler/compiler.h"
 #include "env/config.h"
 #include "env/internal/ext_registry.h"
@@ -57,6 +59,38 @@ class Env {
     return descriptor_pool_.get();
   }
 
+  // Sets a type introspector used to resolve custom types both in the config
+  // (variable and function declarations) and in expressions compiled by the
+  // resulting type checker (e.g. as type literals). Type names are resolved
+  // against the well-known types and the descriptor pool first, and then
+  // against `type_introspector`; protobuf types therefore cannot be shadowed by
+  // `type_introspector`. Names that are not found are treated as opaque types.
+  //
+  // Type references in the config are validated against opaque types returned
+  // by `type_introspector`: a use of such a type must provide exactly the
+  // declared number of type parameters, and each parameter must match the
+  // declared one unless the latter is a type parameter (e.g. given
+  // `foo.Baz<~K, string>`, `foo.Baz<int, string>` is valid while `foo.Baz`,
+  // `foo.Baz<int>` and `foo.Baz<int, bytes>` are not). Violations are reported
+  // by `NewCompilerBuilder` and `NewCompiler`.
+  //
+  // `type_introspector` must be thread-safe: it is shared with every compiler
+  // built from this `Env` and with the type checkers those compilers build,
+  // which may use it concurrently.
+  //
+  // Note: `type_introspector` only affects compilation. `EnvRuntime` does not
+  // yet register custom types for evaluation, so expressions that depend on
+  // runtime type identity (e.g. `type(x) == custom.Type`) are not yet
+  // supported at evaluation time; runtime support is planned as a follow-up.
+  void SetTypeIntrospector(
+      std::shared_ptr<const TypeIntrospector> absl_nullable type_introspector) {
+    type_introspector_ = std::move(type_introspector);
+  }
+
+  const TypeIntrospector* absl_nullable GetTypeIntrospector() const {
+    return type_introspector_.get();
+  }
+
   void SetConfig(const Config& config) { config_ = config; }
 
   CompilerOptions& GetCompilerOptions() { return compiler_options_; }
@@ -69,6 +103,7 @@ class Env {
  private:
   cel::env_internal::ExtensionRegistry extension_registry_;
   std::shared_ptr<const google::protobuf::DescriptorPool> descriptor_pool_;
+  std::shared_ptr<const TypeIntrospector> type_introspector_;
   CompilerOptions compiler_options_;
   Config config_;
 };

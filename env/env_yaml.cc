@@ -199,8 +199,9 @@ YAML::Node GetContextNodeForKeyValue(const YAML::Node& node,
 
 // Fields handled by the parser, for each kind of map node in the config.
 constexpr absl::string_view kConfigFields[] = {
-    "name",   "description",      "container", "extensions",
-    "stdlib", "context_variable", "variables", "functions"};
+    "name",       "description", "container",
+    "extensions", "stdlib",      "context_variable",
+    "types",      "variables",   "functions"};
 // Fields that other CEL implementations support but cel-cpp does not.
 constexpr absl::string_view kUnsupportedConfigFields[] = {
     "imports", "limits", "validators", "features"};
@@ -214,6 +215,7 @@ constexpr absl::string_view kStandardLibraryFields[] = {
 constexpr absl::string_view kFunctionSelectorFields[] = {"name", "overloads"};
 constexpr absl::string_view kOverloadSelectorFields[] = {"id"};
 constexpr absl::string_view kContextVariableFields[] = {"type_name", "type"};
+constexpr absl::string_view kTypeDeclarationFields[] = {"opaque", "abstract"};
 constexpr absl::string_view kTypeFields[] = {"type", "type_name",
                                              "is_type_param", "params"};
 // A variable may specify its type inline, so the type fields are included.
@@ -759,6 +761,66 @@ absl::StatusOr<Constant> ParseConstantValue(absl::string_view yaml,
   }
 }
 
+absl::Status ParseTypeConfigs(Config& config, absl::string_view yaml,
+                              const YAML::Node& root,
+                              UnhandledFieldReporter& reporter) {
+  const YAML::Node types = root["types"];
+  if (!types.IsDefined()) {
+    return absl::OkStatus();
+  }
+  if (!types.IsSequence()) {
+    return YamlError(yaml, types, "Node 'types' is not a sequence");
+  }
+
+  for (const YAML::Node& type : types) {
+    if (!type || !type.IsMap()) {
+      return YamlError(yaml, type, "Type declaration is not a map");
+    }
+    reporter.Check(type, "type declaration", kTypeDeclarationFields);
+    const YAML::Node opaque = type["opaque"];
+    const YAML::Node abstract = type["abstract"];
+    if (opaque.IsDefined() && abstract.IsDefined()) {
+      return YamlError(yaml, GetContextNodeForKeyValue(type, abstract),
+                       "Node 'opaque' and 'abstract' are mutually exclusive");
+    }
+    if (!opaque.IsDefined() && !abstract.IsDefined()) {
+      return YamlError(yaml, type,
+                       "Type declaration must specify 'opaque' or 'abstract'");
+    }
+
+    Config::TypeConfig type_config;
+    type_config.kind = opaque.IsDefined() ? Config::TypeConfig::Kind::kOpaque
+                                          : Config::TypeConfig::Kind::kAbstract;
+    const YAML::Node& signature_node = opaque.IsDefined() ? opaque : abstract;
+    absl::string_view key = opaque.IsDefined() ? "opaque" : "abstract";
+    if (!signature_node.IsScalar()) {
+      return YamlError(yaml, signature_node,
+                       absl::StrCat("Node '", key, "' is not a string"));
+    }
+    std::string signature = GetString(yaml, signature_node);
+    absl::StatusOr<TypeSpec> type_spec = ParseTypeSpec(signature);
+    if (!type_spec.ok()) {
+      return YamlError(yaml, signature_node, type_spec.status().message());
+    }
+    // Built-in types such as `int` or `list<~T>` cannot be redeclared.
+    if (!type_spec->has_abstract_type()) {
+      return YamlError(
+          yaml, signature_node,
+          absl::StrCat("Type '", signature, "' cannot be declared as ", key));
+    }
+    absl::StatusOr<Config::TypeInfo> type_info = TypeSpecToTypeInfo(*type_spec);
+    if (!type_info.ok()) {
+      return YamlError(yaml, signature_node, type_info.status().message());
+    }
+    type_config.type_info = *std::move(type_info);
+    absl::Status add_status = config.AddTypeConfig(type_config);
+    if (!add_status.ok()) {
+      return YamlError(yaml, signature_node, add_status.message());
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ParseVariableConfigs(Config& config, absl::string_view yaml,
                                   const YAML::Node& root,
                                   UnhandledFieldReporter& reporter) {
@@ -1240,6 +1302,68 @@ std::string FormatYamlDouble(double value) {
   return absl::StrFormat("%.17g", value);
 }
 
+// Formats `type_info` as a type signature without escaping, e.g.
+// `foo.Baz<~K,string>`. Used as a fallback when `type_info` cannot be
+// converted with `MakeTypeSpecSignature`, so that type parameters are never
+// dropped from the output.
+std::string FormatTypeInfoSignature(const Config::TypeInfo& type_info) {
+  std::string signature =
+      absl::StrCat(type_info.is_type_param ? "~" : "", type_info.name);
+  if (!type_info.params.empty()) {
+    absl::StrAppend(
+        &signature, "<",
+        absl::StrJoin(type_info.params, ",",
+                      [](std::string* out, const Config::TypeInfo& param) {
+                        absl::StrAppend(out, FormatTypeInfoSignature(param));
+                      }),
+        ">");
+  }
+  return signature;
+}
+
+// Returns the type signature of a declared type, e.g. `foo.Baz<~K,string>`.
+std::string MakeTypeConfigSignature(const Config::TypeConfig& type_config) {
+  // Like `EmitTypeInfo`, fall back to a representation that preserves all of
+  // the type parameters if the type cannot be converted to a signature.
+  // `Config::AddTypeConfig` validates declared types, so this is not expected.
+  absl::StatusOr<TypeSpec> type_spec =
+      TypeInfoToTypeSpec(type_config.type_info);
+  if (type_spec.ok()) {
+    absl::StatusOr<std::string> signature = MakeTypeSpecSignature(*type_spec);
+    if (signature.ok()) {
+      return *std::move(signature);
+    }
+  }
+  return FormatTypeInfoSignature(type_config.type_info);
+}
+
+void EmitTypeConfigs(const Config& env_config, YAML::Emitter& out) {
+  if (env_config.GetTypeConfigs().empty()) {
+    return;
+  }
+
+  // Sort the declared types by name to make the output deterministic.
+  std::vector<Config::TypeConfig> sorted_type_configs =
+      env_config.GetTypeConfigs();
+  absl::c_sort(sorted_type_configs,
+               [](const Config::TypeConfig& a, const Config::TypeConfig& b) {
+                 return a.type_info.name < b.type_info.name;
+               });
+
+  out << YAML::Key << "types";
+  out << YAML::Value << YAML::BeginSeq;
+  for (const Config::TypeConfig& type_config : sorted_type_configs) {
+    out << YAML::BeginMap;
+    out << YAML::Key
+        << (type_config.kind == Config::TypeConfig::Kind::kOpaque ? "opaque"
+                                                                  : "abstract");
+    out << YAML::Value << YAML::DoubleQuoted
+        << MakeTypeConfigSignature(type_config);
+    out << YAML::EndMap;
+  }
+  out << YAML::EndSeq;
+}
+
 void EmitVariableConfigs(const Config& env_config, YAML::Emitter& out,
                          const EnvConfigToYamlOptions& options) {
   const auto& variable_configs = env_config.GetVariableConfigs();
@@ -1527,6 +1651,7 @@ absl::StatusOr<Config> EnvConfigFromYaml(
       ParseExtensionConfigs(config, yaml, root, options, reporter));
   CEL_RETURN_IF_ERROR(ParseStandardLibraryConfig(config, yaml, root, reporter));
   CEL_RETURN_IF_ERROR(ParseContextVariableConfig(config, yaml, root, reporter));
+  CEL_RETURN_IF_ERROR(ParseTypeConfigs(config, yaml, root, reporter));
   CEL_RETURN_IF_ERROR(ParseVariableConfigs(config, yaml, root, reporter));
   CEL_RETURN_IF_ERROR(ParseFunctionConfigs(config, yaml, root, reporter));
 
@@ -1556,6 +1681,7 @@ void EnvConfigToYaml(const Config& env_config, std::ostream& os,
   EmitContainerConfig(env_config, out);
   EmitExtensionConfigs(env_config, out, options);
   EmitStandardLibraryConfig(env_config, out);
+  EmitTypeConfigs(env_config, out);
   EmitVariableConfigs(env_config, out, options);
   EmitFunctionConfigs(env_config, out, options);
   out << YAML::EndMap;
