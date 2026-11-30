@@ -54,6 +54,7 @@ using ::cel::test::BoolValueIs;
 using ::cel::test::IntValueIs;
 using ::cel::test::OptionalValueIs;
 using ::cel::test::OptionalValueIsEmpty;
+using ::cel::test::StringValueIs;
 using ::cel::expr::ParsedExpr;
 using ::google::api::expr::parser::Parse;
 using ::google::api::expr::parser::ParserOptions;
@@ -264,6 +265,8 @@ INSTANTIATE_TEST_SUITE_P(
             {"list_first_empty", "[].first()", OptionalValueIsEmpty()},
             {"list_last", "[1, 2, 3].last()", OptionalValueIs(IntValueIs(3))},
             {"list_last_empty", "[].last()", OptionalValueIsEmpty()},
+            {"list_empty_index_orValue", "optional.of([])[0].orValue(\"test\")",
+             StringValueIs("test")},
         }),
         /*enable_short_circuiting*/ testing::Bool()));
 

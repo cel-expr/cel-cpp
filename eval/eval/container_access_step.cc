@@ -1,5 +1,6 @@
 #include "eval/eval/container_access_step.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -8,6 +9,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
@@ -159,6 +161,17 @@ void LookupInMap(const MapValue& cel_map, const Value& key,
   ABSL_DCHECK(!result.IsUnknown());
 }
 
+absl::Status CreateNoSuchIndexError(int64_t index, size_t size) {
+  return absl::UnknownError(
+      absl::StrCat("Index error: index=", index, " size=", size));
+}
+
+[[nodiscard]]
+bool IsNoSuchIndexError(const absl::Status& status) {
+  return status.code() == absl::StatusCode::kUnknown &&
+         absl::StartsWith(status.message(), "Index error: index=");
+}
+
 void LookupInList(const ListValue& cel_list, const Value& key,
                   ExecutionFrameBase& frame, Value& result) {
   absl::optional<int64_t> maybe_idx;
@@ -187,10 +200,8 @@ void LookupInList(const ListValue& cel_list, const Value& key,
     return;
   }
   if (idx < 0 || idx >= *size) {
-    result =
-        cel::ErrorValue::From(absl::UnknownError(absl::StrCat(
-                                  "Index error: index=", idx, " size=", *size)),
-                              frame.arena());
+    result = cel::ErrorValue::From(CreateNoSuchIndexError(idx, *size),
+                                   frame.arena());
     return;
   }
 
@@ -270,7 +281,9 @@ void PerformLookup(ExecutionFrameBase& frame, const Value& container,
     optional_value.Value(&value);
     LookupInContainer(value, key, frame, result);
     if (auto error_value = result.AsError();
-        error_value && cel::IsNoSuchKey(*error_value)) {
+        error_value.has_value() &&
+        (cel::IsNoSuchKey(*error_value) ||
+         IsNoSuchIndexError(error_value->ToStatus()))) {
       result = cel::OptionalValue::None();
       return;
     }
