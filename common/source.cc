@@ -185,16 +185,16 @@ class SourceImpl : public Source {
       SourcePosition byte_offset) const final {
     // handle out of bounds and all ascii.
     if (byte_offset < 0) {
-      return absl::nullopt;
+      return std::nullopt;
     }
     if (byte_offsets_.empty()) {
       if (byte_offset > content().size()) {
-        return absl::nullopt;
+        return std::nullopt;
       }
       return byte_offset;
     }
     if (byte_offset > byte_offsets_.back().byte_offset) {
-      return absl::nullopt;
+      return std::nullopt;
     }
 
     // binary search for the next alignment shift after the given byte offset.
