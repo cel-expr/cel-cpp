@@ -14,6 +14,8 @@
 
 #include "checker/internal/type_inference_context.h"
 
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1357,6 +1359,328 @@ TEST(TypeInferenceContextTest, ConcreteTypeTypeParamsAreInterchangeable) {
   // Declared (non type param) type(...) parameters accept any concrete type.
   EXPECT_TRUE(context.IsAssignable(TypeType(&arena, IntType()),
                                    TypeType(&arena, StringType())));
+}
+
+// Returns the finalized result type of `same(lhs, rhs)`, where `same` is
+// declared as `same(A, A) -> A`: the join of `lhs` and `rhs`, in that order.
+std::string JoinedTypeName(const Type& lhs, const Type& rhs) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  absl::StatusOr<FunctionDecl> decl = MakeSameTypeDecl();
+  ABSL_CHECK_OK(decl.status());
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(*decl, {lhs, rhs}, false);
+  if (!resolution.has_value()) {
+    return "<no matching overload>";
+  }
+  return FormatTypeName(context.FinalizeType(resolution->result_type));
+}
+
+TEST(TypeInferenceContextTest, JoinAnyWithNullWidensToDyn) {
+  EXPECT_EQ(JoinedTypeName(AnyType(), NullType()), "dyn");
+  EXPECT_EQ(JoinedTypeName(NullType(), AnyType()), "dyn");
+}
+
+TEST(TypeInferenceContextTest, JoinNestedAnyWidensToDyn) {
+  google::protobuf::Arena arena;
+
+  EXPECT_EQ(
+      JoinedTypeName(ListType(&arena, AnyType()), ListType(&arena, IntType())),
+      "list(dyn)");
+  EXPECT_EQ(
+      JoinedTypeName(ListType(&arena, IntType()), ListType(&arena, AnyType())),
+      "list(dyn)");
+}
+
+TEST(TypeInferenceContextTest, JoinAsymmetricDynNestedMaps) {
+  google::protobuf::Arena arena;
+  Type list_map_dyn_int =
+      ListType(&arena, MapType(&arena, DynType(), IntType()));
+  Type list_map_string_dyn =
+      ListType(&arena, MapType(&arena, StringType(), DynType()));
+
+  EXPECT_EQ(JoinedTypeName(list_map_dyn_int, list_map_string_dyn),
+            "list(map(dyn, dyn))");
+  EXPECT_EQ(JoinedTypeName(list_map_string_dyn, list_map_dyn_int),
+            "list(map(dyn, dyn))");
+}
+
+TEST(TypeInferenceContextTest, JoinAsymmetricDynOpaqueTypes) {
+  google::protobuf::Arena arena;
+  std::vector<Type> dyn_int = {DynType(), IntType()};
+  std::vector<Type> string_dyn = {StringType(), DynType()};
+  Type pair_dyn_int = OpaqueType(&arena, "pair", dyn_int);
+  Type pair_string_dyn = OpaqueType(&arena, "pair", string_dyn);
+
+  EXPECT_EQ(JoinedTypeName(pair_dyn_int, pair_string_dyn), "pair(dyn, dyn)");
+  EXPECT_EQ(JoinedTypeName(pair_string_dyn, pair_dyn_int), "pair(dyn, dyn)");
+}
+
+TEST(TypeInferenceContextTest, JoinAsymmetricWrapperMaps) {
+  google::protobuf::Arena arena;
+  Type map_wrapper_int = MapType(&arena, IntWrapperType(), IntType());
+  Type map_int_wrapper = MapType(&arena, IntType(), IntWrapperType());
+
+  for (const auto& [lhs, rhs] :
+       {std::pair<Type, Type>{map_wrapper_int, map_int_wrapper},
+        std::pair<Type, Type>{map_int_wrapper, map_wrapper_int}}) {
+    TypeInferenceContext context(&arena);
+    ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
+    std::optional<TypeInferenceContext::OverloadResolution> resolution =
+        context.ResolveOverload(decl, {lhs, rhs}, false);
+    ASSERT_TRUE(resolution.has_value());
+    EXPECT_THAT(context.FinalizeType(resolution->result_type),
+                IsMapType(IsTypeKind(TypeKind::kIntWrapper),
+                          IsTypeKind(TypeKind::kIntWrapper)));
+  }
+}
+
+TEST(TypeInferenceContextTest, JoinKeepsLegacyNullableOverNullWhenWidening) {
+  google::protobuf::Arena arena;
+  Type map_wrapper_duration = MapType(&arena, IntWrapperType(), DurationType());
+  Type map_int_null = MapType(&arena, IntType(), NullType());
+
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {map_int_null, map_wrapper_duration},
+                              false);
+  ASSERT_TRUE(resolution.has_value());
+  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+              IsMapType(IsTypeKind(TypeKind::kIntWrapper),
+                        IsTypeKind(TypeKind::kDuration)));
+}
+
+constexpr char kNoMatchingOverload[] = "<no matching overload>";
+
+TEST(TypeInferenceContextTest, JoinFailsForUnrelatedTypes) {
+  google::protobuf::Arena arena;
+
+  EXPECT_EQ(JoinedTypeName(IntType(), UintType()), kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(IntWrapperType(), StringType()),
+            kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(StringType(), IntWrapperType()),
+            kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(IntWrapperType(), StringWrapperType()),
+            kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(OptionalType(&arena, IntType()),
+                           ListType(&arena, IntType())),
+            kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(ListType(&arena, IntWrapperType()),
+                           ListType(&arena, StringType())),
+            kNoMatchingOverload);
+}
+
+TEST(TypeInferenceContextTest, JoinFailsIfAnyParameterDoesNotUnify) {
+  google::protobuf::Arena arena;
+  // The keys could be widened, but the values don't unify.
+  Type map_dyn_int = MapType(&arena, DynType(), IntType());
+  Type map_string_uint = MapType(&arena, StringType(), UintType());
+  Type map_wrapper_int = MapType(&arena, IntWrapperType(), IntType());
+  Type map_int_uint = MapType(&arena, IntType(), UintType());
+  Type map_type_int = MapType(&arena, TypeType(&arena, IntType()), IntType());
+  Type map_type_uint =
+      MapType(&arena, TypeType(&arena, UintType()), UintType());
+
+  EXPECT_EQ(JoinedTypeName(map_string_uint, map_dyn_int), kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(map_wrapper_int, map_int_uint), kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(map_int_uint, map_wrapper_int), kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(map_type_int, map_type_uint), kNoMatchingOverload);
+}
+
+TEST(TypeInferenceContextTest, JoinFailsForMismatchedOpaqueTypes) {
+  google::protobuf::Arena arena;
+  std::vector<Type> dyn_param = {DynType()};
+  std::vector<Type> int_param = {IntType()};
+  std::vector<Type> int_int_params = {IntType(), IntType()};
+
+  EXPECT_EQ(JoinedTypeName(OpaqueType(&arena, "foo", dyn_param),
+                           OpaqueType(&arena, "bar", int_param)),
+            kNoMatchingOverload);
+  EXPECT_EQ(JoinedTypeName(OpaqueType(&arena, "tuple", dyn_param),
+                           OpaqueType(&arena, "tuple", int_int_params)),
+            kNoMatchingOverload);
+}
+
+TEST(TypeInferenceContextTest, FailedJoinLeavesBindingUnchanged) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+  ASSERT_TRUE(context.IsAssignable(MapType(&arena, StringType(), UintType()),
+                                   type_var));
+
+  EXPECT_FALSE(
+      context.IsAssignable(MapType(&arena, DynType(), IntType()), type_var));
+
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_var)),
+            "map(string, uint)");
+}
+
+TEST(TypeInferenceContextTest, JoinNullWithMessageFailsWithStrictNulls) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena,
+                               /*enable_legacy_null_assignment=*/false);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
+
+  EXPECT_FALSE(context
+                   .ResolveOverload(decl,
+                                    {ListType(&arena, NullType()),
+                                     ListType(&arena, DurationType())},
+                                    false)
+                   .has_value());
+}
+
+absl::StatusOr<FunctionDecl> MakeOrValueDecl(google::protobuf::Arena* arena) {
+  return MakeFunctionDecl(
+      "orValue", MakeOverloadDecl("optional_orValue", TypeParamType("V"),
+                                  OptionalType(arena, TypeParamType("V")),
+                                  TypeParamType("V")));
+}
+
+TEST(TypeInferenceContextTest, DynArgBindsTypeParamsOfParameterizedParam) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeOrValueDecl(&arena));
+
+  // The dyn value may hold an optional of any type, so the result can't be
+  // inferred from the other argument.
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {DynType(), IntType()}, false);
+  ASSERT_TRUE(resolution.has_value());
+  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+              IsTypeKind(TypeKind::kDyn));
+}
+
+TEST(TypeInferenceContextTest, AnyArgBindsTypeParamsOfParameterizedParam) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeOrValueDecl(&arena));
+
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {AnyType(), IntType()}, false);
+  ASSERT_TRUE(resolution.has_value());
+  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+              IsTypeKind(TypeKind::kDyn));
+}
+
+TEST(TypeInferenceContextTest, DynArgBindsNestedTypeParams) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl(
+          "first_elem_type",
+          MakeOverloadDecl(
+              "first_elem_type_list", TypeParamType("T"), DynType(),
+              TypeType(&arena, ListType(&arena, TypeParamType("T"))))));
+
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {StringType(), DynType()}, false);
+  ASSERT_TRUE(resolution.has_value());
+  // Bound to dyn rather than left free.
+  EXPECT_THAT(resolution->result_type, IsTypeKind(TypeKind::kDyn));
+}
+
+TEST(TypeInferenceContextTest, DynArgWithMultipleOverloadsKeepsCommonResult) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type optional_of_v = OptionalType(&arena, TypeParamType("V"));
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl(
+          "_[?_]",
+          MakeOverloadDecl("list_optindex_optional_int", optional_of_v,
+                           ListType(&arena, TypeParamType("V")), IntType()),
+          MakeOverloadDecl(
+              "map_optindex_optional_value", optional_of_v,
+              MapType(&arena, TypeParamType("K"), TypeParamType("V")),
+              TypeParamType("K"))));
+
+  // Both overloads match and resolve to optional(dyn), so the result isn't
+  // widened to dyn.
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {DynType(), IntType()}, false);
+  ASSERT_TRUE(resolution.has_value());
+  EXPECT_THAT(resolution->overloads, SizeIs(2));
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
+            "optional_type(dyn)");
+}
+
+TEST(TypeInferenceContextTest, DynAssignmentOnlyRebindsTargetTypeParam) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type t0 = context.InstantiateTypeParams(TypeParamType("T0"));
+  Type t1 = context.InstantiateTypeParams(TypeParamType("T1"));
+  // T1 -> T0 -> int.
+  ASSERT_TRUE(context.IsAssignable(t1, t0));
+  ASSERT_TRUE(context.IsAssignable(IntType(), t0));
+
+  EXPECT_TRUE(context.IsAssignable(DynType(), OptionalType(&arena, t1)));
+
+  EXPECT_THAT(context.FinalizeType(t1), IsTypeKind(TypeKind::kDyn));
+  EXPECT_THAT(context.FinalizeType(t0), IsTypeKind(TypeKind::kInt));
+}
+
+TEST(TypeInferenceContextTest, UpcastToDynPreservesBoundTypeParam) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type t0 = context.InstantiateTypeParams(TypeParamType("T0"));
+  ASSERT_TRUE(context.IsAssignable(IntType(), t0));
+
+  EXPECT_TRUE(context.IsAssignable(OptionalType(&arena, t0), DynType()));
+
+  EXPECT_THAT(context.FinalizeType(t0), IsTypeKind(TypeKind::kInt));
+}
+
+TEST(TypeInferenceContextTest, DynArgPreservesTypeParamsBoundByOtherArgument) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
+  Type list_of_t0 =
+      context.InstantiateTypeParams(ListType(&arena, TypeParamType("T0")));
+  ASSERT_TRUE(
+      context.IsAssignable(IntType(), list_of_t0.AsList()->GetElement()));
+
+  // same(list(T0), dyn) widens the function's type param, not T0.
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {list_of_t0, DynType()}, false);
+  ASSERT_TRUE(resolution.has_value());
+  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+              IsTypeKind(TypeKind::kDyn));
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(list_of_t0)), "list(int)");
+}
+
+TEST(TypeInferenceContextTest, ErrorArgLeavesTypeParamsFree) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type t0 = context.InstantiateTypeParams(TypeParamType("T0"));
+
+  EXPECT_TRUE(context.IsAssignable(ErrorType(), OptionalType(&arena, t0)));
+
+  EXPECT_THAT(context.FullySubstitute(t0), IsTypeKind(TypeKind::kTypeParam));
+}
+
+// Unlike cel-java, a free type param of an argument is bound to the overload's
+// type param, so it is widened to dyn along with it.
+TEST(TypeInferenceContextTest, DynArgBindsFreeTypeParamUnifiedWithParam) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type list_of_a = ListType(&arena, TypeParamType("A"));
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("_+_", MakeOverloadDecl("add_list", list_of_a, list_of_a,
+                                               list_of_a)));
+  Type list_of_t0 =
+      context.InstantiateTypeParams(ListType(&arena, TypeParamType("T0")));
+
+  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+      context.ResolveOverload(decl, {list_of_t0, DynType()}, false);
+  ASSERT_TRUE(resolution.has_value());
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
+            "list(dyn)");
+
+  EXPECT_THAT(context.FullySubstitute(list_of_t0),
+              IsListType(IsTypeKind(TypeKind::kDyn)));
 }
 
 }  // namespace
