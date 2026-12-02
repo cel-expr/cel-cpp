@@ -663,7 +663,7 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
         continue;
       }
     }
-    if (!inference_context_->IsAssignable(value_type, overall_value_type)) {
+    if (!assignability_context.IsAssignable(value_type, overall_value_type)) {
       overall_value_type = DynType();
     }
   }

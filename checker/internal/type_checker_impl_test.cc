@@ -3158,6 +3158,18 @@ INSTANTIATE_TEST_SUITE_P(
             .expr =
                 "[{'k': 1.0}, {dyn('k'): test_msg.single_int64_wrapper}][0]",
             .expected_result_type = AstType(DynTypeSpec())},
+        // Map values are joined like list elements, independent of entry order.
+        CheckedExprTestCase{
+            .expr = "{'a': 1, 'b': dyn('c')}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
+                            std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{
+            .expr = "{'a': 1, 'b': test_msg.single_int64_wrapper}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
+                            std::make_unique<AstType>(
+                                PrimitiveTypeWrapper(PrimitiveType::kInt64))))},
         CheckedExprTestCase{
             .expr = "test_msg.single_int64",
             .expected_result_type = AstType(PrimitiveType::kInt64),
