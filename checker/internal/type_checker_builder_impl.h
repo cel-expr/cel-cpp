@@ -113,7 +113,8 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
     kInsertIfAbsent,
     kInsertOrReplace,
     // Attempts to merge with any existing overloads for the same function.
-    // Will fail if any of the IDs or signatures collide.
+    // Identical overloads are skipped idempotently; conflicting IDs or
+    // signatures fail.
     kTryMerge,
   };
 

@@ -131,8 +131,11 @@ class TypeCheckerBuilder {
   // Adds function declaration overloads to the TypeChecker being built.
   //
   // Attempts to merge with any existing overloads for a function decl with the
-  // same name. If the overloads are not compatible, an error is returned and
-  // no change is made.
+  // same name. Overloads that are identical to an existing overload (same id,
+  // member flag, argument types, and result type) are skipped idempotently.
+  // If any overload conflicts with an existing overload (same id with
+  // different signature, or colliding signature with different id/result), an
+  // error is returned and no change is made.
   virtual absl::Status MergeFunction(const FunctionDecl& decl) = 0;
 
   // Sets the expected type for checked expressions.

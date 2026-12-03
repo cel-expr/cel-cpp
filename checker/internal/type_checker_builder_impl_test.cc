@@ -670,5 +670,44 @@ TEST(TypeCheckerBuilderImplTest, LazyArenaInitialization) {
                 std::make_unique<TypeSpec>(PrimitiveType::kInt64))));
 }
 
+TEST(TypeCheckerBuilderImplTest, MergeFunctionIgnoresIdenticalOverload) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 CheckerOptions{});
+
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl fn_decl,
+      MakeFunctionDecl("my_fn",
+                       MakeOverloadDecl("my_fn_int", IntType(), IntType())));
+
+  ASSERT_THAT(builder.MergeFunction(fn_decl), IsOk());
+  ASSERT_THAT(builder.MergeFunction(fn_decl), IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> type_checker,
+                       builder.Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, MakeTestParsedAst("my_fn(1)"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       type_checker->Check(std::move(ast)));
+  EXPECT_TRUE(result.IsValid());
+}
+
+TEST(TypeCheckerBuilderImplTest, MergeFunctionRejectsSameIdDifferentSignature) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 CheckerOptions{});
+
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl fn_int,
+      MakeFunctionDecl("my_fn",
+                       MakeOverloadDecl("my_fn_int", IntType(), IntType())));
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl fn_string,
+      MakeFunctionDecl("my_fn",
+                       MakeOverloadDecl("my_fn_int", IntType(), StringType())));
+
+  ASSERT_THAT(builder.MergeFunction(fn_int), IsOk());
+  ASSERT_THAT(builder.MergeFunction(fn_string), IsOk());
+
+  EXPECT_THAT(builder.Build(), StatusIs(absl::StatusCode::kAlreadyExists));
+}
+
 }  // namespace
 }  // namespace cel::checker_internal

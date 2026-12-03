@@ -174,8 +174,11 @@ absl::StatusOr<FunctionDecl> MergeFunctionDecls(
   }
 
   FunctionDecl merged_decl = existing_decl;
-  for (const auto& ovl : new_decl.overloads()) {
-    // We do not tolerate signature collisions, even if they are exact matches.
+  for (const OverloadDecl& ovl : new_decl.overloads()) {
+    const OverloadDecl* existing_ovl = merged_decl.FindOverloadById(ovl.id());
+    if (existing_ovl != nullptr && *existing_ovl == ovl) {
+      continue;
+    }
     CEL_RETURN_IF_ERROR(merged_decl.AddOverload(ovl));
   }
 
