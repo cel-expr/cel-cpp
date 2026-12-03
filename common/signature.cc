@@ -451,7 +451,14 @@ absl::StatusOr<std::vector<std::string_view>> SplitTypeList(
   return SignatureScanner(params, "Invalid type signature").SplitTopLevel(',');
 }
 
-absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
+constexpr int kMaxTypeSignatureDepth = 128;
+
+absl::StatusOr<TypeSpec> ParseTypeSignature(
+    std::string_view signature, int remaining_depth = kMaxTypeSignatureDepth) {
+  if (remaining_depth <= 0) {
+    return absl::InvalidArgumentError(
+        "Invalid type signature: nesting depth exceeds maximum");
+  }
   if (signature.empty()) {
     return absl::InvalidArgumentError("Empty type signature");
   }
@@ -498,7 +505,8 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
     }
     CEL_ASSIGN_OR_RETURN(auto param_list, SplitTypeList(params_str));
     for (std::string_view param_str : param_list) {
-      CEL_ASSIGN_OR_RETURN(auto param, ParseTypeSignature(param_str));
+      CEL_ASSIGN_OR_RETURN(auto param,
+                           ParseTypeSignature(param_str, remaining_depth - 1));
       params.push_back(std::move(param));
     }
   } else {

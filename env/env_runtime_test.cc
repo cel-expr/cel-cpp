@@ -15,15 +15,21 @@
 #include "env/env_runtime.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "checker/validation_result.h"
 #include "common/ast.h"
+#include "common/native_type.h"
 #include "common/source.h"
+#include "common/type.h"
+#include "common/type_introspector.h"
 #include "common/value.h"
 #include "compiler/compiler.h"
 #include "env/config.h"
@@ -39,12 +45,15 @@
 #include "runtime/runtime_builder.h"
 #include "runtime/runtime_options.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
+#include "google/protobuf/message.h"
 
 namespace cel {
 namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::ValuesIn;
 
@@ -204,5 +213,305 @@ TEST(EnvRuntimeTest, RegisterExtensionFunctions) {
   ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
   EXPECT_TRUE(value.GetBool());
 }
+
+// An opaque value whose runtime type is the type-erased (unparameterized)
+// opaque type named `type_name`.
+class TestOpaqueValue final : public OpaqueValueInterface {
+ public:
+  TestOpaqueValue(google::protobuf::Arena* absl_nonnull arena,
+                  absl::string_view type_name)
+      : type_name_(type_name), runtime_type_(arena, type_name_, {}) {}
+
+ private:
+  std::string DebugString() const override { return type_name_; }
+
+  absl::string_view GetTypeName() const override { return type_name_; }
+
+  OpaqueType GetRuntimeType() const override { return runtime_type_; }
+
+  absl::Status Equal(const OpaqueValue& other,
+                     const google::protobuf::DescriptorPool* absl_nonnull descriptor_pool,
+                     google::protobuf::MessageFactory* absl_nonnull message_factory,
+                     google::protobuf::Arena* absl_nonnull arena,
+                     Value* absl_nonnull result) const override {
+    *result = BoolValue(false);
+    return absl::OkStatus();
+  }
+
+  OpaqueValue Clone(google::protobuf::Arena* absl_nonnull arena) const override {
+    return OpaqueValue(this, arena);
+  }
+
+  NativeTypeId GetNativeTypeId() const override {
+    return NativeTypeId::For<TestOpaqueValue>();
+  }
+
+  const std::string type_name_;
+  const OpaqueType runtime_type_;
+};
+
+Config MakeDeclaredTypesConfig() {
+  Config config;
+  EXPECT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  EXPECT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kAbstract,
+           .type_info = {.name = "foo.Baz",
+                         .params = {{.name = "K", .is_type_param = true},
+                                    {.name = "string"}}}}),
+      IsOk());
+  EXPECT_THAT(config.AddVariableConfig(
+                  {.name = "bar", .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  EXPECT_THAT(
+      config.AddVariableConfig(
+          {.name = "baz",
+           .type_info = {.name = "foo.Baz",
+                         .params = {{.name = "int"}, {.name = "string"}}}}),
+      IsOk());
+  return config;
+}
+
+class DeclaredTypesTest : public testing::TestWithParam<std::string> {};
+
+TEST_P(DeclaredTypesTest, EndToEnd) {
+  const std::string& expr = GetParam();
+  auto descriptor_pool = cel::internal::GetSharedTestingDescriptorPool();
+  Config config = MakeDeclaredTypesConfig();
+
+  Env env;
+  env.SetDescriptorPool(descriptor_pool);
+  env.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, compiler->Compile(expr));
+  ASSERT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, result.ReleaseAst());
+
+  EnvRuntime env_runtime;
+  env_runtime.SetDescriptorPool(descriptor_pool);
+  env_runtime.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       env_runtime.NewRuntime());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  TestOpaqueValue bar(&arena, "foo.Bar");
+  TestOpaqueValue baz(&arena, "foo.Baz");
+  Activation activation;
+  activation.InsertOrAssignValue("bar", OpaqueValue(&bar, &arena));
+  activation.InsertOrAssignValue("baz", OpaqueValue(&baz, &arena));
+  ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(value.IsBool()) << " expr: " << expr << " value: " << value;
+  EXPECT_TRUE(value.GetBool()) << " expr: " << expr;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DeclaredTypesTest, DeclaredTypesTest,
+    testing::Values("type(bar) == foo.Bar", "type(baz) == foo.Baz",
+                    "type(bar) != foo.Baz", "type(baz) != foo.Bar",
+                    "foo.Bar == foo.Bar", "foo.Bar != foo.Baz",
+                    "type(foo.Bar) == type", "type(foo.Baz) == type"));
+
+TEST(DeclaredTypesTest, RuntimeOutlivesEnvRuntime) {
+  auto descriptor_pool = cel::internal::GetSharedTestingDescriptorPool();
+  std::unique_ptr<Runtime> runtime;
+  std::unique_ptr<Runtime> other_runtime;
+  {
+    EnvRuntime env_runtime;
+    env_runtime.SetDescriptorPool(descriptor_pool);
+    env_runtime.SetConfig(MakeDeclaredTypesConfig());
+    // Each runtime owns its own copy of the declared types.
+    ASSERT_OK_AND_ASSIGN(runtime, env_runtime.NewRuntime());
+    ASSERT_OK_AND_ASSIGN(other_runtime, env_runtime.NewRuntime());
+  }
+  other_runtime.reset();
+
+  Env env;
+  env.SetDescriptorPool(descriptor_pool);
+  env.SetConfig(MakeDeclaredTypesConfig());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("foo.Bar == foo.Bar && "
+                                         "foo.Bar != foo.Baz"));
+  ASSERT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, result.ReleaseAst());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  Activation activation;
+  ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(value.IsBool()) << value;
+  EXPECT_TRUE(value.GetBool());
+}
+
+// Dotted variable names must keep resolving to variables regardless of
+// whether declared types enable qualified type identifiers.
+class DottedVariableTest : public testing::TestWithParam<bool> {};
+
+TEST_P(DottedVariableTest, ResolvesVariable) {
+  const bool with_declared_types = GetParam();
+  auto descriptor_pool = cel::internal::GetSharedTestingDescriptorPool();
+  Config config;
+  if (with_declared_types) {
+    ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                      .type_info = {.name = "foo.Bar"}}),
+                IsOk());
+  }
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "foo.qux", .type_info = {.name = "int"}}),
+              IsOk());
+
+  Env env;
+  env.SetDescriptorPool(descriptor_pool);
+  env.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("foo.qux == 1"));
+  ASSERT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, result.ReleaseAst());
+
+  EnvRuntime env_runtime;
+  env_runtime.SetDescriptorPool(descriptor_pool);
+  env_runtime.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       env_runtime.NewRuntime());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  Activation activation;
+  activation.InsertOrAssignValue("foo.qux", IntValue(1));
+  ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(value.IsBool()) << value;
+  EXPECT_TRUE(value.GetBool());
+}
+
+INSTANTIATE_TEST_SUITE_P(DottedVariableTest, DottedVariableTest,
+                         testing::Bool());
+
+// Serves the opaque type `my.Custom`.
+class CustomTypeIntrospector : public TypeIntrospector {
+ public:
+  explicit CustomTypeIntrospector(OpaqueType type) : type_(type) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == type_.name()) {
+      return Type(type_);
+    }
+    return std::nullopt;
+  }
+
+  OpaqueType type_;
+};
+
+TEST(EnvRuntimeTest, CustomTypeRegisteredWithRuntimeBuilder) {
+  auto descriptor_pool = cel::internal::GetSharedTestingDescriptorPool();
+  // Outlives the runtime, which references the custom type.
+  google::protobuf::Arena type_arena;
+  const OpaqueType custom_type(&type_arena, "my.Custom", {});
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "c", .type_info = {.name = "my.Custom"}}),
+              IsOk());
+
+  Env env;
+  env.SetDescriptorPool(descriptor_pool);
+  env.SetTypeIntrospector(
+      std::make_shared<CustomTypeIntrospector>(custom_type));
+  env.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("type(c) == my.Custom"));
+  ASSERT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, result.ReleaseAst());
+
+  EnvRuntime env_runtime;
+  env_runtime.SetDescriptorPool(descriptor_pool);
+  env_runtime.SetConfig(config);
+  env_runtime.mutable_runtime_options().enable_qualified_type_identifiers =
+      true;
+  ASSERT_OK_AND_ASSIGN(RuntimeBuilder runtime_builder,
+                       env_runtime.CreateRuntimeBuilder());
+  ASSERT_THAT(runtime_builder.type_registry().RegisterType(custom_type),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       std::move(runtime_builder).Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  TestOpaqueValue c(&arena, "my.Custom");
+  Activation activation;
+  activation.InsertOrAssignValue("c", OpaqueValue(&c, &arena));
+  ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(value.IsBool()) << value;
+  EXPECT_TRUE(value.GetBool());
+}
+
+TEST(EnvRuntimeTest, DeclaredTypeWithReservedWordSegmentEvaluates) {
+  auto descriptor_pool = cel::internal::GetSharedTestingDescriptorPool();
+  Config config;
+  ASSERT_THAT(
+      config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                            .type_info = {.name = "com.example.package.Foo"}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig(
+          {.name = "x", .type_info = {.name = "com.example.package.Foo"}}),
+      IsOk());
+
+  Env env;
+  env.SetDescriptorPool(descriptor_pool);
+  env.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile("type(x) == com.example.`package`.Foo"));
+  ASSERT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, result.ReleaseAst());
+
+  EnvRuntime env_runtime;
+  env_runtime.SetDescriptorPool(descriptor_pool);
+  env_runtime.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       env_runtime.NewRuntime());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  TestOpaqueValue x(&arena, "com.example.package.Foo");
+  Activation activation;
+  activation.InsertOrAssignValue("x", OpaqueValue(&x, &arena));
+  ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(value.IsBool()) << value;
+  EXPECT_TRUE(value.GetBool());
+}
+
+TEST(EnvRuntimeTest, DeclaredTypeConflictingWithProtoMessageErrors) {
+  auto descriptor_pool = cel::internal::GetSharedTestingDescriptorPool();
+  Config config;
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "cel.expr.conformance.proto3.TestAllTypes"}}),
+      IsOk());
+
+  EnvRuntime env_runtime;
+  env_runtime.SetDescriptorPool(descriptor_pool);
+  env_runtime.SetConfig(config);
+  EXPECT_THAT(
+      env_runtime.NewRuntime(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Declared type "
+                         "'cel.expr.conformance.proto3.TestAllTypes' conflicts "
+                         "with an existing type")));
+}
+
 }  // namespace
 }  // namespace cel
