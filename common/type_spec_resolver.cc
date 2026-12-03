@@ -46,10 +46,6 @@ absl::StatusOr<absl::optional<Type>> ResolveNamedType(
   }
   return type_introspector.FindType(name);
 }
-
-bool TypeAcceptsParameters(const Type& type) {
-  return type.IsOpaque() || type.IsType() || type.IsList() || type.IsMap();
-}
 }  // namespace
 
 absl::StatusOr<Type> ConvertTypeSpecToType(
@@ -174,29 +170,50 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
 
   if (type_spec.has_abstract_type()) {
     const std::string& name = type_spec.abstract_type().name();
+    const auto& param_specs = type_spec.abstract_type().parameter_types();
 
     CEL_ASSIGN_OR_RETURN(absl::optional<Type> type,
                          ResolveNamedType(name, type_introspector));
     if (type.has_value()) {
-      if (!TypeAcceptsParameters(*type) &&
-          !type_spec.abstract_type().parameter_types().empty()) {
+      if (param_specs.empty()) {
+        return *type;
+      }
+      if (!type->IsOpaque()) {
         return absl::InvalidArgumentError(
             absl::StrCat("Type '", name, "' cannot have type parameters"));
       }
-      return *type;
+      if (!type->GetParameters().empty() &&
+          param_specs.size() != type->GetParameters().size()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Type '", name, "' expects ", type->GetParameters().size(),
+            " type parameter(s), got ", param_specs.size()));
+      }
+      // A resolved opaque type with type parameters at the use site is
+      // instantiated with those parameters below, consistent with cel-go and
+      // cel-java.
+      //
+      // The resolution is intentionally lenient: it accepts type parameters
+      // for opaque types registered without any, and it does not check that
+      // the use-site parameters match the registered ones beyond their count.
+      // This function is also used at evaluation time (e.g. to resolve type
+      // literals), where type parameterization is erased. Callers that
+      // resolve type declarations, such as `cel::Env`, enforce stricter
+      // checks.
     }
 
     // Otherwise fallback to OpaqueType
     std::vector<Type> params;
-    params.reserve(type_spec.abstract_type().parameter_types().size());
-    for (const auto& param_spec : type_spec.abstract_type().parameter_types()) {
+    params.reserve(param_specs.size());
+    for (const auto& param_spec : param_specs) {
       CEL_ASSIGN_OR_RETURN(
           auto param,
           ConvertTypeSpecToType(param_spec, type_introspector, arena));
       params.push_back(std::move(param));
     }
-    auto* allocated_name = google::protobuf::Arena::Create<std::string>(arena, name);
-    return Type(OpaqueType(arena, absl::string_view(*allocated_name), params));
+    absl::string_view resolved_name = type.has_value() ? type->name() : name;
+    return Type(OpaqueType(
+        arena, *google::protobuf::Arena::Create<std::string>(arena, resolved_name),
+        params));
   }
 
   if (type_spec.has_type()) {

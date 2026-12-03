@@ -14,6 +14,7 @@
 
 #include "env/type_info.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "common/ast.h"
 #include "common/type.h"
@@ -188,22 +190,43 @@ absl::StatusOr<Type> TypeInfoToType(
 }
 absl::StatusOr<TypeSpec> TypeInfoToTypeSpec(const Config::TypeInfo& type_info) {
   if (type_info.is_type_param) {
+    if (!type_info.params.empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Type parameter '", type_info.name, "' cannot have type parameters"));
+    }
     return TypeSpec(ParamTypeSpec(type_info.name));
   }
 
   std::optional<TypeKind> type_kind = TypeNameToTypeKind(type_info.name);
   if (!type_kind.has_value()) {
-    if (type_info.params.empty()) {
-      return TypeSpec(MessageTypeSpec(type_info.name));
-    } else {
-      std::vector<TypeSpec> param_specs;
-      param_specs.reserve(type_info.params.size());
-      for (const Config::TypeInfo& param : type_info.params) {
-        CEL_ASSIGN_OR_RETURN(TypeSpec param_spec, TypeInfoToTypeSpec(param));
-        param_specs.push_back(std::move(param_spec));
-      }
-      return TypeSpec(AbstractType(type_info.name, std::move(param_specs)));
+    // The name may refer to a message, an enum or an opaque type. These are
+    // distinguished when the type spec is resolved, e.g. with
+    // `ConvertTypeSpecToType`.
+    std::vector<TypeSpec> param_specs;
+    param_specs.reserve(type_info.params.size());
+    for (const Config::TypeInfo& param : type_info.params) {
+      CEL_ASSIGN_OR_RETURN(TypeSpec param_spec, TypeInfoToTypeSpec(param));
+      param_specs.push_back(std::move(param_spec));
     }
+    return TypeSpec(AbstractType(type_info.name, std::move(param_specs)));
+  }
+
+  size_t max_params = 0;
+  switch (*type_kind) {
+    case TypeKind::kList:
+    case TypeKind::kType:
+      max_params = 1;
+      break;
+    case TypeKind::kMap:
+      max_params = 2;
+      break;
+    default:
+      break;
+  }
+  if (type_info.params.size() > max_params) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Type '", type_info.name, "' expects at most ", max_params,
+                     " type parameter(s), got ", type_info.params.size()));
   }
 
   switch (*type_kind) {
