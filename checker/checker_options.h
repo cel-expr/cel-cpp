@@ -121,6 +121,28 @@ struct CheckerOptions {
   // Disabled by default; when disabled, type checking is unchanged. The
   // resolved type map and the checked AST type map are unaffected either way.
   bool use_polymorphic_bind = false;
+
+  // If true, the TypeCheckerBuilder verifies that every opaque type referenced
+  // by a variable declaration, function declaration, or expected type
+  // (including opaque types nested in type parameters) is declared, either via
+  // a registered type provider (`TypeIntrospector` returning an opaque type)
+  // or via a `type(T)` variable of the same name (the pattern used by
+  // extensions that declare type identifiers as variables), and that its type
+  // parameters match the declaration. The builtin `optional_type` is always
+  // accepted (with exactly 1 type parameter).
+  //
+  // The check is performed when the type checker is built, after all libraries
+  // and type providers have been applied. If a referenced opaque type is not
+  // declared or its parameters do not match, Build() returns an InvalidArgument
+  // status (preserving non-InvalidArgument error codes from type providers).
+  // For `SetExpectedType()`, which does not return a status directly, enabling
+  // this option also validates declaration structure (`max_type_decl_nesting`,
+  // rejecting empty message, struct, enum, or opaque types, and rejecting
+  // function types) during Build().
+  //
+  // Disabled by default, in which case opaque types in declarations are
+  // accepted without validation.
+  bool enable_opaque_type_validation = false;
 };
 
 }  // namespace cel

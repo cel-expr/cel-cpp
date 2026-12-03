@@ -142,6 +142,7 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
     absl::flat_hash_map<absl::string_view, absl::btree_set<absl::string_view>>
         context_type_fields;
     std::vector<ProtoTypeMask> proto_type_masks;
+    absl::optional<Type> expected_type;
   };
 
   absl::Status BuildLibraryConfig(const CheckerLibrary& library,
@@ -165,7 +166,6 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
   absl::flat_hash_map<std::string, TypeCheckerSubset> subsets_;
   absl::flat_hash_set<std::string> library_ids_;
   absl::optional<ExpressionContainer> expression_container_;
-  absl::optional<Type> expected_type_;
 };
 
 }  // namespace cel::checker_internal
