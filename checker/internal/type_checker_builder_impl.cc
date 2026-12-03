@@ -36,14 +36,13 @@
 #include "checker/internal/proto_type_mask.h"
 #include "checker/internal/type_check_env.h"
 #include "checker/internal/type_checker_impl.h"
+#include "checker/internal/type_validation.h"
 #include "checker/type_checker.h"
 #include "checker/type_checker_builder.h"
 #include "common/container.h"
 #include "common/decl.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
-#include "common/type_kind.h"
-#include "internal/lexis.h"
 #include "internal/status_macros.h"
 #include "parser/macro.h"
 #include "google/protobuf/descriptor.h"
@@ -204,77 +203,15 @@ std::optional<FunctionDecl> FilterDecl(FunctionDecl decl,
   return filtered;
 }
 
-absl::Status ValidateType(const Type& t, bool check_type_param_name,
-                          int depth_limit, int remaining_depth) {
-  if (remaining_depth-- <= 0) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("type nesting limit of ", depth_limit, " exceeded"));
-  }
-  switch (t.kind()) {
-    case TypeKind::kTypeParam: {
-      if (!check_type_param_name) {
-        return absl::OkStatus();
-      }
-      const TypeParamType& type_param = t.GetTypeParam();
-      if (!internal::LexisIsIdentifier(type_param.name())) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("type parameter name '", type_param.name(),
-                         "' is not a valid identifier"));
-      }
-      return absl::OkStatus();
-    }
-    case TypeKind::kList: {
-      Type element_type = t.AsList()->GetElement();
-      return ValidateType(element_type, check_type_param_name, depth_limit,
-                          remaining_depth);
-    }
-    case TypeKind::kMap: {
-      Type key_type = t.AsMap()->GetKey();
-      Type value_type = t.AsMap()->GetValue();
-      CEL_RETURN_IF_ERROR(ValidateType(key_type, check_type_param_name,
-                                       depth_limit, remaining_depth));
-      return ValidateType(value_type, check_type_param_name, depth_limit,
-                          remaining_depth);
-    }
-    case TypeKind::kStruct: {
-      auto message_type = t.AsMessage();
-      if (message_type.has_value() && !static_cast<bool>(*message_type)) {
-        return absl::InvalidArgumentError(
-            "an empty message type cannot be used in a type declaration");
-      }
-      return absl::OkStatus();
-    }
-    case TypeKind::kOpaque: {
-      OpaqueType opaque_type = t.GetOpaque();
-      for (Type type_param : opaque_type.GetParameters()) {
-        CEL_RETURN_IF_ERROR(ValidateType(type_param, check_type_param_name,
-                                         depth_limit, remaining_depth));
-      }
-      return absl::OkStatus();
-    }
-    case TypeKind::kType: {
-      TypeType type_type = t.GetType();
-      for (Type type_param : type_type.GetParameters()) {
-        CEL_RETURN_IF_ERROR(ValidateType(type_param, check_type_param_name,
-                                         depth_limit, remaining_depth));
-      }
-      return absl::OkStatus();
-    }
-    default:
-      break;
-  }
-  return absl::OkStatus();
-}
-
 absl::Status ValidateFunctionDecl(const FunctionDecl& decl,
                                   bool check_type_param_name, int depth_limit) {
   CEL_RETURN_IF_ERROR(CheckStdMacroOverlap(decl));
   for (const auto& ovl : decl.overloads()) {
-    CEL_RETURN_IF_ERROR(ValidateType(ovl.result(), check_type_param_name,
-                                     depth_limit, depth_limit));
+    CEL_RETURN_IF_ERROR(ValidateTypeForDeclaration(
+        ovl.result(), check_type_param_name, depth_limit));
     for (const auto& arg : ovl.args()) {
       CEL_RETURN_IF_ERROR(
-          ValidateType(arg, check_type_param_name, depth_limit, depth_limit));
+          ValidateTypeForDeclaration(arg, check_type_param_name, depth_limit));
     }
   }
   return absl::OkStatus();
@@ -282,8 +219,8 @@ absl::Status ValidateFunctionDecl(const FunctionDecl& decl,
 
 absl::Status ValidateVariableDecl(const VariableDecl& decl,
                                   bool check_type_param_name, int depth_limit) {
-  return ValidateType(decl.type(), check_type_param_name, depth_limit,
-                      depth_limit);
+  return ValidateTypeForDeclaration(decl.type(), check_type_param_name,
+                                    depth_limit);
 }
 
 }  // namespace

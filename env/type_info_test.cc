@@ -54,6 +54,8 @@ namespace {
 
 using absl_testing::IsOk;
 using absl_testing::StatusIs;
+using testing::HasSubstr;
+using testing::Values;
 using testing::ValuesIn;
 
 struct TestCase {
@@ -218,8 +220,8 @@ std::vector<TypeSpecTestCase> GetTypeSpecTestCases() {
           .expected_type_info = {.name = "map"},
       },
       TypeSpecTestCase{
-          .type_spec = TypeSpec(
-              MessageTypeSpec("cel.expr.conformance.proto2.TestAllTypes")),
+          .type_spec = TypeSpec(AbstractType(
+              "cel.expr.conformance.proto2.TestAllTypes", /*params=*/{})),
           .expected_type_info =
               {.name = "cel.expr.conformance.proto2.TestAllTypes"},
       },
@@ -284,6 +286,15 @@ std::vector<TypeSpecTestCase> GetTypeSpecTestCases() {
 INSTANTIATE_TEST_SUITE_P(TypeSpecToTypeInfoTest, TypeSpecToTypeInfoTest,
                          ValuesIn(GetTypeSpecTestCases()));
 
+TEST(TypeSpecToTypeInfoTest, MessageType) {
+  ASSERT_OK_AND_ASSIGN(Config::TypeInfo type_info,
+                       TypeSpecToTypeInfo(TypeSpec(MessageTypeSpec(
+                           "cel.expr.conformance.proto2.TestAllTypes"))));
+  EXPECT_THAT(type_info,
+              TypeInfoEq(Config::TypeInfo{
+                  .name = "cel.expr.conformance.proto2.TestAllTypes"}));
+}
+
 using TypeInfoToTypeSpecTest = testing::TestWithParam<TypeSpecTestCase>;
 
 TEST_P(TypeInfoToTypeSpecTest, Convert) {
@@ -296,6 +307,77 @@ TEST_P(TypeInfoToTypeSpecTest, Convert) {
 INSTANTIATE_TEST_SUITE_P(TypeInfoToTypeSpecTest, TypeInfoToTypeSpecTest,
                          ValuesIn(GetTypeSpecTestCases()));
 
+struct TypeInfoToTypeSpecErrorTestCase {
+  Config::TypeInfo type_info;
+  std::string expected_error;
+};
+
+using TypeInfoToTypeSpecErrorTest =
+    testing::TestWithParam<TypeInfoToTypeSpecErrorTestCase>;
+
+// Extra type parameters are rejected rather than silently dropped.
+TEST_P(TypeInfoToTypeSpecErrorTest, TooManyParams) {
+  const TypeInfoToTypeSpecErrorTestCase& param = GetParam();
+  EXPECT_THAT(TypeInfoToTypeSpec(param.type_info),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr(param.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TypeInfoToTypeSpecErrorTest, TypeInfoToTypeSpecErrorTest,
+    Values(
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "T",
+                          .params = {{.name = "int"}},
+                          .is_type_param = true},
+            .expected_error = "Type parameter 'T' cannot have type parameters",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "int", .params = {{.name = "string"}}},
+            .expected_error =
+                "Type 'int' expects at most 0 type parameter(s), got 1",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "dyn", .params = {{.name = "string"}}},
+            .expected_error =
+                "Type 'dyn' expects at most 0 type parameter(s), got 1",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "list",
+                          .params = {{.name = "int"}, {.name = "int"}}},
+            .expected_error =
+                "Type 'list' expects at most 1 type parameter(s), got 2",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info =
+                {.name = "map",
+                 .params = {{.name = "int"}, {.name = "int"}, {.name = "int"}}},
+            .expected_error =
+                "Type 'map' expects at most 2 type parameter(s), got 3",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "type",
+                          .params = {{.name = "int"}, {.name = "int"}}},
+            .expected_error =
+                "Type 'type' expects at most 1 type parameter(s), got 2",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "list",
+                          .params = {{.name = "int",
+                                      .params = {{.name = "string"}}}}},
+            .expected_error =
+                "Type 'int' expects at most 0 type parameter(s), got 1",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "optional_type"},
+            .expected_error = "Invalid type: optional_type expects 1 parameter",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "optional_type",
+                          .params = {{.name = "int"}, {.name = "string"}}},
+            .expected_error = "Invalid type: optional_type expects 1 parameter",
+        }));
+
 TEST(TypeSpecToTypeInfoTest, ErrorConversions) {
   EXPECT_THAT(TypeSpecToTypeInfo(TypeSpec(ErrorTypeSpec::kValue)),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -306,6 +388,25 @@ TEST(TypeSpecToTypeInfoTest, ErrorConversions) {
   EXPECT_THAT(
       TypeSpecToTypeInfo(TypeSpec(UnsetTypeSpec())),
       StatusIs(absl::StatusCode::kInvalidArgument, "Unknown TypeSpec kind"));
+}
+
+TEST(TypeInfoToTypeTest, InvalidOptionalTypeParamCount) {
+  google::protobuf::Arena arena;
+  const google::protobuf::DescriptorPool* descriptor_pool =
+      cel::internal::GetTestingDescriptorPool();
+
+  EXPECT_THAT(TypeInfoToType(Config::TypeInfo{.name = "optional_type"},
+                             descriptor_pool, &arena),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("optional_type expects 1 parameter")));
+  EXPECT_THAT(
+      TypeInfoToType(
+          Config::TypeInfo{.name = "optional_type",
+                           .params = {Config::TypeInfo{.name = "int"},
+                                      Config::TypeInfo{.name = "string"}}},
+          descriptor_pool, &arena),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("optional_type expects 1 parameter")));
 }
 
 }  // namespace

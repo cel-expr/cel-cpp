@@ -543,6 +543,144 @@ TEST(TypeCheckerBuilderImplTest, ErrorOnUnspecifiedMessageType) {
                "an empty message type cannot be used in a type declaration"));
 }
 
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyOpaqueTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(MakeVariableDecl("x", OpaqueType())),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyOpaqueTypeFunction) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f",
+                       MakeOverloadDecl("f_empty", OpaqueType(), IntType())));
+  ASSERT_THAT(
+      builder.AddFunction(decl),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnNestedEmptyOpaqueTypeVariable) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(
+          MakeVariableDecl("x", ListType(&arena, OpaqueType()))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+  ASSERT_THAT(
+      builder.AddVariable(
+          MakeVariableDecl("y", OpaqueType(&arena, "foo", {OpaqueType()}))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyEnumTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(MakeVariableDecl("x", EnumType())),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty enum type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyEnumTypeFunction) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f",
+                       MakeOverloadDecl("f_empty", EnumType(), IntType())));
+  ASSERT_THAT(
+      builder.AddFunction(decl),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty enum type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyBasicStructTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(
+          MakeVariableDecl("x", common_internal::BasicStructType())),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty struct type cannot be used in a type declaration"));
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "y", common_internal::MakeBasicStructType("foo.Bar"))),
+              IsOk());
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyFunctionTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x", FunctionType())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyFunctionTypeFunction) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f",
+                       MakeOverloadDecl("f_empty", FunctionType(), IntType())));
+  ASSERT_THAT(builder.AddFunction(decl),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnFunctionTypeVariable) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "x", FunctionType(&arena, IntType(), {StringType()}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnFunctionTypeFunction) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  FunctionType func_type(&arena, IntType(), {StringType()});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl_res,
+      MakeFunctionDecl("f", MakeOverloadDecl("f_res", func_type, IntType())));
+  ASSERT_THAT(builder.AddFunction(decl_res),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl_arg,
+      MakeFunctionDecl("f", MakeOverloadDecl("f_arg", IntType(), func_type)));
+  ASSERT_THAT(builder.AddFunction(decl_arg),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnNestedFunctionTypeVariable) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "x", ListType(&arena, FunctionType(&arena, IntType(),
+                                                     {StringType()})))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "y", OpaqueType(&arena, "foo", {FunctionType()}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
 TEST(TypeCheckerBuilderImplTest, ErrorOnInvalidTypeParamNameVariable) {
   CheckerOptions options;
   options.enable_type_parameter_name_validation = true;
