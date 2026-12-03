@@ -27,6 +27,10 @@ namespace cel {
 // Converts a Config::TypeInfo to a cel::Type. Returns an error if the type_info
 // cannot be converted to a known cel::Type, a list configured with more than
 // one parameter.
+//
+// Prefer `TypeInfoToTypeSpec` followed by `ConvertTypeSpecToType`, which
+// resolves protobuf enum and custom types with a `TypeIntrospector`; this is
+// what `cel::Env` uses.
 absl::StatusOr<Type> TypeInfoToType(
     const Config::TypeInfo& type_info,
     const google::protobuf::DescriptorPool* descriptor_pool, google::protobuf::Arena* arena);

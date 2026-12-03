@@ -98,6 +98,10 @@ absl::StatusOr<Type> TypeInfoToType(
 
   std::optional<TypeKind> type_kind = TypeNameToTypeKind(type_info.name);
   if (!type_kind.has_value()) {
+    if (type_info.name == OptionalType::kName && type_info.params.size() != 1) {
+      return absl::InvalidArgumentError(
+          "Invalid type: optional_type expects 1 parameter");
+    }
     if (type_info.params.empty() && descriptor_pool != nullptr) {
       const google::protobuf::Descriptor* type =
           descriptor_pool->FindMessageTypeByName(type_info.name);
@@ -105,7 +109,6 @@ absl::StatusOr<Type> TypeInfoToType(
         return Type::Message(type);
       }
     }
-    // TODO(uncreated-issue/88): use a TypeIntrospector to validate opaque types
     std::vector<Type> parameter_types;
     for (const Config::TypeInfo& param : type_info.params) {
       CEL_ASSIGN_OR_RETURN(Type parameter_type,
@@ -192,13 +195,17 @@ absl::StatusOr<TypeSpec> TypeInfoToTypeSpec(const Config::TypeInfo& type_info) {
   if (type_info.is_type_param) {
     if (!type_info.params.empty()) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "Type parameter '", type_info.name, "' cannot have type parameters"));
+          "type parameter '", type_info.name, "' cannot have type parameters"));
     }
     return TypeSpec(ParamTypeSpec(type_info.name));
   }
 
   std::optional<TypeKind> type_kind = TypeNameToTypeKind(type_info.name);
   if (!type_kind.has_value()) {
+    if (type_info.name == OptionalType::kName && type_info.params.size() != 1) {
+      return absl::InvalidArgumentError(
+          "Invalid type: optional_type expects 1 parameter");
+    }
     // The name may refer to a message, an enum or an opaque type. These are
     // distinguished when the type spec is resolved, e.g. with
     // `ConvertTypeSpecToType`.
@@ -225,7 +232,7 @@ absl::StatusOr<TypeSpec> TypeInfoToTypeSpec(const Config::TypeInfo& type_info) {
   }
   if (type_info.params.size() > max_params) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Type '", type_info.name, "' expects at most ", max_params,
+        absl::StrCat("type '", type_info.name, "' expects at most ", max_params,
                      " type parameter(s), got ", type_info.params.size()));
   }
 

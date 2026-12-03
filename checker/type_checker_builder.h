@@ -151,7 +151,13 @@ class TypeCheckerBuilder {
   // Type providers are used to describe custom types with typed field
   // traversal. This is not needed for built-in types or protobuf messages
   // described by the associated descriptor pool.
-  virtual void AddTypeProvider(std::unique_ptr<TypeIntrospector> provider) = 0;
+  //
+  // Accepts either a `std::shared_ptr<const TypeIntrospector>` or a
+  // `std::unique_ptr` to a `TypeIntrospector` (via implicit conversion to
+  // `std::shared_ptr`). Type providers are shared with any `TypeChecker`
+  // instances built from this builder and must be thread-safe.
+  virtual void AddTypeProvider(
+      absl_nonnull std::shared_ptr<const TypeIntrospector> provider) = 0;
 
   // Set the container for the TypeChecker being built.
   //

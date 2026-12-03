@@ -41,6 +41,9 @@ TEST(FormatTypeNameTest, SpecialTypes) {
   EXPECT_EQ(FormatTypeName(ErrorType()), "*error*");
   EXPECT_EQ(FormatTypeName(UnknownType()), "*unknown*");
   EXPECT_EQ(FormatTypeName(FunctionType()), "*error*");
+  EXPECT_EQ(FormatTypeName(OpaqueType()), "*error*");
+  EXPECT_EQ(FormatTypeName(MessageType()), "*error*");
+  EXPECT_EQ(FormatTypeName(common_internal::BasicStructType()), "*error*");
 }
 
 TEST(FormatTypeNameTest, WellKnownTypes) {
@@ -99,6 +102,10 @@ TEST(FormatTypeNameTest, Opaque) {
       &arena, "tuple", {two_tuple_type, two_tuple_type, two_tuple_type});
   EXPECT_EQ(FormatTypeName(three_tuple_type),
             "tuple(tuple(int, int), tuple(int, int), tuple(int, int))");
+  EXPECT_EQ(
+      FormatTypeName(OpaqueType(&arena, "tuple", {IntType(), OpaqueType()})),
+      "tuple(int, *error*)");
+  EXPECT_EQ(FormatTypeName(ListType(&arena, OpaqueType())), "list(*error*)");
 }
 
 #ifndef __APPLE__

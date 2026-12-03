@@ -15,15 +15,18 @@
 #include "common/type_spec_resolver.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
+#include "absl/types/span.h"
 #include "common/ast.h"
 #include "common/descriptor_pool_type_introspector.h"
 #include "common/type.h"
@@ -36,21 +39,28 @@
 #undef GetMessage
 
 namespace cel {
-namespace {
 
-absl::StatusOr<absl::optional<Type>> ResolveNamedType(
-    absl::string_view name, const TypeIntrospector& type_introspector) {
-  absl::optional<Type> type = FindWellKnownType(name);
+absl::StatusOr<std::optional<Type>> ResolveNamedType(
+    absl::string_view name,
+    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors) {
+  std::optional<Type> type = FindWellKnownType(name);
   if (type.has_value()) {
     return type;
   }
-  return type_introspector.FindType(name);
+  for (const TypeIntrospector* absl_nonnull introspector : type_introspectors) {
+    ABSL_DCHECK(introspector != nullptr);
+    CEL_ASSIGN_OR_RETURN(type, introspector->FindType(name));
+    if (type.has_value()) {
+      return type;
+    }
+  }
+  return std::nullopt;
 }
-}  // namespace
 
 absl::StatusOr<Type> ConvertTypeSpecToType(
-    const TypeSpec& type_spec, const TypeIntrospector& type_introspector,
-    google::protobuf::Arena* arena) {
+    const TypeSpec& type_spec,
+    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors,
+    google::protobuf::Arena* absl_nonnull arena) {
   if (type_spec.has_null()) return Type(NullType{});
   if (type_spec.has_dyn()) return Type(DynType{});
 
@@ -110,7 +120,7 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
     if (type_spec.list_type().elem_type().is_specified()) {
       CEL_ASSIGN_OR_RETURN(
           elem_type, ConvertTypeSpecToType(type_spec.list_type().elem_type(),
-                                           type_introspector, arena));
+                                           type_introspectors, arena));
     }
     return Type(ListType(arena, elem_type));
   }
@@ -120,14 +130,14 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
     if (type_spec.map_type().key_type().is_specified()) {
       CEL_ASSIGN_OR_RETURN(
           key_type, ConvertTypeSpecToType(type_spec.map_type().key_type(),
-                                          type_introspector, arena));
+                                          type_introspectors, arena));
     }
 
     Type value_type;
     if (type_spec.map_type().value_type().is_specified()) {
       CEL_ASSIGN_OR_RETURN(
           value_type, ConvertTypeSpecToType(type_spec.map_type().value_type(),
-                                            type_introspector, arena));
+                                            type_introspectors, arena));
     }
     return Type(MapType(arena, key_type, value_type));
   }
@@ -138,14 +148,14 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
     if (func_spec.result_type().is_specified()) {
       CEL_ASSIGN_OR_RETURN(result_type,
                            ConvertTypeSpecToType(func_spec.result_type(),
-                                                 type_introspector, arena));
+                                                 type_introspectors, arena));
     }
     std::vector<Type> arg_types;
     arg_types.reserve(func_spec.arg_types().size());
     for (const auto& arg_spec : func_spec.arg_types()) {
       CEL_ASSIGN_OR_RETURN(
           auto arg_type,
-          ConvertTypeSpecToType(arg_spec, type_introspector, arena));
+          ConvertTypeSpecToType(arg_spec, type_introspectors, arena));
       arg_types.push_back(std::move(arg_type));
     }
     return Type(FunctionType(arena, result_type, arg_types));
@@ -159,8 +169,8 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
 
   if (type_spec.has_message_type()) {
     const std::string& name = type_spec.message_type().type();
-    CEL_ASSIGN_OR_RETURN(absl::optional<Type> type,
-                         ResolveNamedType(name, type_introspector));
+    CEL_ASSIGN_OR_RETURN(std::optional<Type> type,
+                         ResolveNamedType(name, type_introspectors));
     if (!type.has_value()) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Message type '", name, "' not found in descriptor pool"));
@@ -172,8 +182,8 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
     const std::string& name = type_spec.abstract_type().name();
     const auto& param_specs = type_spec.abstract_type().parameter_types();
 
-    CEL_ASSIGN_OR_RETURN(absl::optional<Type> type,
-                         ResolveNamedType(name, type_introspector));
+    CEL_ASSIGN_OR_RETURN(std::optional<Type> type,
+                         ResolveNamedType(name, type_introspectors));
     if (type.has_value()) {
       if (param_specs.empty()) {
         return *type;
@@ -207,7 +217,7 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
     for (const auto& param_spec : param_specs) {
       CEL_ASSIGN_OR_RETURN(
           auto param,
-          ConvertTypeSpecToType(param_spec, type_introspector, arena));
+          ConvertTypeSpecToType(param_spec, type_introspectors, arena));
       params.push_back(std::move(param));
     }
     absl::string_view resolved_name = type.has_value() ? type->name() : name;
@@ -219,7 +229,7 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
   if (type_spec.has_type()) {
     CEL_ASSIGN_OR_RETURN(
         auto contained_type,
-        ConvertTypeSpecToType(type_spec.type(), type_introspector, arena));
+        ConvertTypeSpecToType(type_spec.type(), type_introspectors, arena));
     return Type(TypeType(arena, contained_type));
   }
 
@@ -230,9 +240,17 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
   return absl::InvalidArgumentError("Unknown TypeSpec kind");
 }
 
+absl::StatusOr<Type> ConvertTypeSpecToType(
+    const TypeSpec& type_spec, const TypeIntrospector& type_introspector,
+    google::protobuf::Arena* absl_nonnull arena) {
+  const TypeIntrospector* absl_nonnull introspector = &type_introspector;
+  return ConvertTypeSpecToType(type_spec, absl::MakeConstSpan(&introspector, 1),
+                               arena);
+}
+
 absl::StatusOr<Type> ConvertTypeSpecToType(const TypeSpec& type_spec,
                                            const google::protobuf::DescriptorPool& pool,
-                                           google::protobuf::Arena* arena) {
+                                           google::protobuf::Arena* absl_nonnull arena) {
   // In this configuration we will only ever reference objects backed by the
   // given DescriptorPool or global constants so it is safe for `introspector`
   // to go out of scope, but this is not sound for arbitrary TypeIntrospectors.
