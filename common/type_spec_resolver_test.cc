@@ -23,6 +23,9 @@
 #include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/optional.h"
 #include "common/ast.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
@@ -39,8 +42,8 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::cel::internal::GetTestingDescriptorPool;
 using ::testing::HasSubstr;
+using ::testing::SizeIs;
 using ::testing::TestWithParam;
-using ::testing::Values;
 
 google::protobuf::Arena* GetTestArena() {
   static absl::NoDestructor<google::protobuf::Arena> arena;
@@ -328,6 +331,157 @@ TEST(TypeSpecResolverTest, WellKnownTypeIntrospector) {
       ConvertTypeSpecToType(custom_spec, introspector, GetTestArena()),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Message type 'custom.UnknownMessage' not found")));
+}
+
+// Serves the opaque types `foo.Baz<~K,string>` (also under alias
+// `foo.BazAlias`) and `foo.Unparameterized`, and list type `custom.IntList`.
+class OpaqueTypeIntrospector : public TypeIntrospector {
+ private:
+  absl::StatusOr<absl::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "foo.Baz" || name == "foo.BazAlias") {
+      return Type(OpaqueType(GetTestArena(), "foo.Baz",
+                             {Type(TypeParamType("K")), Type(StringType())}));
+    }
+    if (name == "foo.Unparameterized") {
+      return Type(OpaqueType(GetTestArena(), "foo.Unparameterized", {}));
+    }
+    if (name == "custom.IntList") {
+      return Type(ListType(GetTestArena(), IntType()));
+    }
+    return absl::nullopt;
+  }
+};
+
+TEST(TypeSpecResolverTest, ResolvedOpaqueTypeWithoutParams) {
+  OpaqueTypeIntrospector introspector;
+  TypeSpec spec(AbstractType("foo.Baz", /*params=*/{}));
+  ASSERT_OK_AND_ASSIGN(
+      Type t, ConvertTypeSpecToType(spec, introspector, GetTestArena()));
+  ASSERT_TRUE(t.IsOpaque());
+  EXPECT_EQ(t.name(), "foo.Baz");
+  ASSERT_THAT(t.GetParameters(), SizeIs(2));
+  ASSERT_TRUE(t.GetParameters()[0].IsTypeParam());
+  EXPECT_EQ(t.GetParameters()[0].GetTypeParam().name(), "K");
+  EXPECT_TRUE(t.GetParameters()[1].IsString());
+}
+
+TEST(TypeSpecResolverTest, ResolvedOpaqueTypeKeepsUseSiteParams) {
+  OpaqueTypeIntrospector introspector;
+  TypeSpec spec(AbstractType("foo.Baz", {TypeSpec(PrimitiveType::kInt64),
+                                         TypeSpec(PrimitiveType::kBytes)}));
+  ASSERT_OK_AND_ASSIGN(
+      Type t, ConvertTypeSpecToType(spec, introspector, GetTestArena()));
+  ASSERT_TRUE(t.IsOpaque());
+  EXPECT_EQ(t.name(), "foo.Baz");
+  ASSERT_THAT(t.GetParameters(), SizeIs(2));
+  EXPECT_TRUE(t.GetParameters()[0].IsInt());
+  EXPECT_TRUE(t.GetParameters()[1].IsBytes());
+}
+
+TEST(TypeSpecResolverTest, ResolvedOpaqueTypeUsesCanonicalName) {
+  OpaqueTypeIntrospector introspector;
+  TypeSpec spec(AbstractType(
+      "foo.BazAlias",
+      {TypeSpec(PrimitiveType::kInt64), TypeSpec(PrimitiveType::kBytes)}));
+  ASSERT_OK_AND_ASSIGN(
+      Type t, ConvertTypeSpecToType(spec, introspector, GetTestArena()));
+  ASSERT_TRUE(t.IsOpaque());
+  EXPECT_EQ(t.name(), "foo.Baz");
+  ASSERT_THAT(t.GetParameters(), SizeIs(2));
+  EXPECT_TRUE(t.GetParameters()[0].IsInt());
+  EXPECT_TRUE(t.GetParameters()[1].IsBytes());
+}
+
+TEST(TypeSpecResolverTest,
+     ResolvedUnparameterizedOpaqueTypeAcceptsUseSiteParams) {
+  OpaqueTypeIntrospector introspector;
+  TypeSpec spec(
+      AbstractType("foo.Unparameterized", {TypeSpec(PrimitiveType::kInt64)}));
+  ASSERT_OK_AND_ASSIGN(
+      Type t, ConvertTypeSpecToType(spec, introspector, GetTestArena()));
+  ASSERT_TRUE(t.IsOpaque());
+  EXPECT_EQ(t.name(), "foo.Unparameterized");
+  ASSERT_THAT(t.GetParameters(), SizeIs(1));
+  EXPECT_TRUE(t.GetParameters()[0].IsInt());
+}
+
+TEST(TypeSpecResolverTest, ResolvedOpaqueTypeTooFewParamsError) {
+  OpaqueTypeIntrospector introspector;
+  EXPECT_THAT(
+      ConvertTypeSpecToType(
+          TypeSpec(AbstractType("foo.Baz", {TypeSpec(PrimitiveType::kInt64)})),
+          introspector, GetTestArena()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Type 'foo.Baz' expects 2 type parameter(s), got 1")));
+}
+
+TEST(TypeSpecResolverTest, ResolvedOpaqueTypeTooManyParamsError) {
+  OpaqueTypeIntrospector introspector;
+  EXPECT_THAT(
+      ConvertTypeSpecToType(
+          TypeSpec(AbstractType("foo.Baz", {TypeSpec(PrimitiveType::kInt64),
+                                            TypeSpec(PrimitiveType::kString),
+                                            TypeSpec(PrimitiveType::kBool)})),
+          introspector, GetTestArena()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Type 'foo.Baz' expects 2 type parameter(s), got 3")));
+}
+
+TEST(TypeSpecResolverTest, ResolvedListTypeWithParamsError) {
+  OpaqueTypeIntrospector introspector;
+  EXPECT_THAT(
+      ConvertTypeSpecToType(
+          TypeSpec(AbstractType("custom.IntList",
+                                {TypeSpec(PrimitiveType::kString)})),
+          introspector, GetTestArena()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Type 'custom.IntList' cannot have type parameters")));
+}
+
+TEST(TypeSpecResolverTest, ResolvedWellKnownTypeWithParamsError) {
+  OpaqueTypeIntrospector introspector;
+  EXPECT_THAT(
+      ConvertTypeSpecToType(
+          TypeSpec(AbstractType("google.protobuf.ListValue",
+                                {TypeSpec(PrimitiveType::kInt64)})),
+          introspector, GetTestArena()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Type 'google.protobuf.ListValue' cannot have type "
+                         "parameters")));
+}
+
+TEST(TypeSpecResolverTest, ResolvedOpaqueTypeAsMessageTypeSpec) {
+  OpaqueTypeIntrospector introspector;
+  TypeSpec spec(MessageTypeSpec("foo.Baz"));
+  ASSERT_OK_AND_ASSIGN(
+      Type t, ConvertTypeSpecToType(spec, introspector, GetTestArena()));
+  ASSERT_TRUE(t.IsOpaque());
+  EXPECT_THAT(t.GetParameters(), SizeIs(2));
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypePrefersWellKnownTypes) {
+  OpaqueTypeIntrospector introspector;
+  ASSERT_OK_AND_ASSIGN(
+      absl::optional<Type> type,
+      ResolveNamedType("google.protobuf.Struct", introspector));
+  ASSERT_TRUE(type.has_value());
+  EXPECT_TRUE(type->IsMap());
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypeFallsBackToIntrospector) {
+  OpaqueTypeIntrospector introspector;
+  ASSERT_OK_AND_ASSIGN(absl::optional<Type> type,
+                       ResolveNamedType("foo.BazAlias", introspector));
+  ASSERT_TRUE(type.has_value());
+  ASSERT_TRUE(type->IsOpaque());
+  EXPECT_EQ(type->name(), "foo.Baz");
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypeNotFound) {
+  OpaqueTypeIntrospector introspector;
+  EXPECT_THAT(ResolveNamedType("foo.Unknown", introspector),
+              IsOkAndHolds(absl::nullopt));
 }
 
 TEST(TypeSpecResolverTest, UnknownTypeSpecKindError) {

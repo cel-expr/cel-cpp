@@ -117,6 +117,56 @@ class Config {
     bool is_type_param = false;
   };
 
+  // A custom type declared in the environment. Declared types are available to
+  // the type checker by name, e.g. as type literals in expressions or when
+  // resolving variable and function types.
+  struct TypeConfig {
+    enum class Kind {
+      // A type without type parameters, e.g. `foo.Bar`.
+      kOpaque,
+      // A type with type parameters, e.g. `foo.Bar<~K,string>`.
+      kAbstract,
+    };
+
+    Kind kind = Kind::kOpaque;
+    // The name and type parameters of the declared type.
+    TypeInfo type_info;
+  };
+
+  // Adds a declared type to the environment.
+  //
+  // The name of a declared type is a dot-separated qualified name, e.g.
+  // `com.example.Foo`, where each segment matches `[A-Za-z_][A-Za-z0-9_]*`.
+  // Segments may be CEL reserved words (e.g. `com.example.package.Foo`), since
+  // protobuf packages and messages may use them; non-leading reserved-word
+  // segments must be escaped with backticks when referenced in CEL expressions
+  // (e.g. ``com.example.`package`.Foo``). Leading reserved-word segments cannot
+  // be referenced directly as type literals in CEL expressions.
+  //
+  // Returns an InvalidArgument error if:
+  //   - the type name is empty;
+  //   - the type is a type parameter (`type_info.is_type_param` is set);
+  //   - the type name is the name of a built-in or well-known type, e.g.
+  //     `int`, `list`, `optional_type` or `google.protobuf.Any`;
+  //   - the type name is not a valid qualified name (see above);
+  //   - an opaque type has type parameters;
+  //   - an abstract type has no type parameters;
+  //   - a type parameter is invalid: type parameter names (`~T`) must be valid
+  //     CEL identifiers (not reserved words) without type parameters of their
+  //     own, type argument names must be valid qualified names, and built-in
+  //     type arguments must have a supported number of type parameters (e.g. at
+  //     most 1 for `list`, 0 or 2 for `map`, exactly 1 for `optional_type`,
+  //     none for `int`), or the type nesting depth exceeds the limit.
+  //
+  // Returns an AlreadyExists error if a type with the same name was already
+  // declared.
+  absl::Status AddTypeConfig(const TypeConfig& type_config);
+
+  // Returns the declared types in the order in which they were added.
+  const std::vector<TypeConfig>& GetTypeConfigs() const {
+    return type_configs_;
+  }
+
   struct VariableConfig {
     std::string name;
     std::string description;
@@ -162,6 +212,7 @@ class Config {
   ContainerConfig container_config_;
   std::vector<ExtensionConfig> extension_configs_;
   StandardLibraryConfig standard_library_config_;
+  std::vector<TypeConfig> type_configs_;
   std::vector<VariableConfig> variable_configs_;
   std::vector<FunctionConfig> function_configs_;
 
