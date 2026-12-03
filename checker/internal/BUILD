@@ -135,6 +135,7 @@ cc_library(
         ":proto_type_mask",
         ":type_check_env",
         ":type_inference_context",
+        ":type_validation",
         "//checker:checker_options",
         "//checker:type_check_issue",
         "//checker:type_checker",
@@ -153,7 +154,6 @@ cc_library(
         "//common:standard_definitions",
         "//common:type",
         "//common:type_kind",
-        "//internal:lexis",
         "//internal:status_macros",
         "//parser:macro",
         "@com_google_absl//absl/base:no_destructor",
@@ -237,6 +237,20 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:optional",
         "@com_google_protobuf//:protobuf",
+    ],
+)
+
+cc_library(
+    name = "type_validation",
+    srcs = ["type_validation.cc"],
+    hdrs = ["type_validation.h"],
+    deps = [
+        "//common:type",
+        "//common:type_kind",
+        "//internal:lexis",
+        "//internal:status_macros",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 

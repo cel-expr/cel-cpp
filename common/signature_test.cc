@@ -645,6 +645,18 @@ TEST(ParseSignatureTest, ParsingErrors) {
                         *GetTestingDescriptorPool()),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("type expects at most 1 parameter")));
+  EXPECT_THAT(
+      ParseType("optional_type", GetTestArena(), *GetTestingDescriptorPool()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("optional_type expects 1 parameter")));
+  EXPECT_THAT(
+      ParseType("optional_type<>", GetTestArena(), *GetTestingDescriptorPool()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("empty type parameter list")));
+  EXPECT_THAT(ParseType("optional_type<int,string>", GetTestArena(),
+                        *GetTestingDescriptorPool()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("optional_type expects 1 parameter")));
 
   // Invalid parameter name validations.
   EXPECT_THAT(ParseType("~", GetTestArena(), *GetTestingDescriptorPool()),

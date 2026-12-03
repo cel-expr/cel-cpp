@@ -62,6 +62,23 @@ class EnvRuntime {
 
   RuntimeOptions& mutable_runtime_options() { return runtime_options_; }
 
+  // Creates a runtime builder configured according to the config.
+  //
+  // Types declared in the config (`Config::GetTypeConfigs()`) are registered
+  // with the runtime type registry so that they can be referenced by name in
+  // expressions, e.g. `type(x) == foo.Bar`, and qualified type identifiers are
+  // enabled. Type parameters are not tracked during evaluation, so declared
+  // types are registered as type-erased opaque types without type parameters:
+  // an abstract type `foo.Baz<K, V>` is registered as `foo.Baz`. Accordingly,
+  // `cel::OpaqueValue`s of declared types should report the erased type (e.g.
+  // `foo.Baz`) as their runtime type for such comparisons to hold.
+  //
+  // Unlike `Env`, `EnvRuntime` does not support custom type introspectors,
+  // because the runtime type registry only accepts concrete types. Custom
+  // types (e.g. those provided to `Env::SetTypeIntrospector`) must be
+  // registered with the `type_registry()` of the returned builder, and
+  // referencing them by qualified name requires
+  // `RuntimeOptions::enable_qualified_type_identifiers`.
   absl::StatusOr<RuntimeBuilder> CreateRuntimeBuilder() const;
   absl::StatusOr<RuntimeBuilder> CreateRuntimeBuilder(
       const RuntimeOptions& options) const;
