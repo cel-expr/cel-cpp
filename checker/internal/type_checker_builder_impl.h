@@ -129,6 +129,14 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
     AddSemantic add_semantic;
   };
 
+  struct AddedDeclarations {
+    std::vector<std::string> variables;
+    std::vector<std::string> functions;
+    bool added_type_provider = false;
+    bool replaced_opaque_type_var = false;
+    bool set_expected_type = false;
+  };
+
   // A record of configuration calls.
   // Used to replay the configuration in calls to Build().
   struct ConfigRecord {
@@ -142,13 +150,14 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
     absl::flat_hash_map<absl::string_view, absl::btree_set<absl::string_view>>
         context_type_fields;
     std::vector<ProtoTypeMask> proto_type_masks;
+    absl::optional<Type> expected_type;
   };
 
   absl::Status BuildLibraryConfig(const CheckerLibrary& library,
                                   ConfigRecord* absl_nonnull config);
 
   absl::Status ApplyConfig(ConfigRecord config, const TypeCheckerSubset* subset,
-                           TypeCheckEnv& env);
+                           TypeCheckEnv& env, AddedDeclarations& added);
 
   absl::Status ConfigureTypeCheckEnv(TypeCheckEnv& env);
 
@@ -165,7 +174,6 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
   absl::flat_hash_map<std::string, TypeCheckerSubset> subsets_;
   absl::flat_hash_set<std::string> library_ids_;
   absl::optional<ExpressionContainer> expression_container_;
-  absl::optional<Type> expected_type_;
 };
 
 }  // namespace cel::checker_internal

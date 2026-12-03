@@ -241,6 +241,14 @@ class TypeCheckEnv {
   // Returns the arena if one was set, nullptr otherwise.
   std::shared_ptr<google::protobuf::Arena> arena() const { return arena_; }
 
+  // Tracks whether all declarations currently in this `TypeCheckEnv` passed
+  // opaque-type validation during the most recent `Build()`. Maintained by
+  // `TypeCheckerBuilderImpl` to allow incremental validation on `ToBuilder()`.
+  bool opaque_types_validated() const { return opaque_types_validated_; }
+  void set_opaque_types_validated(bool validated) {
+    opaque_types_validated_ = validated;
+  }
+
  private:
   absl::StatusOr<absl::optional<VariableDecl>> LookupEnumConstant(
       absl::string_view type, absl::string_view value) const;
@@ -267,6 +275,7 @@ class TypeCheckEnv {
   std::vector<std::shared_ptr<const TypeIntrospector>> type_providers_;
 
   absl::optional<Type> expected_type_;
+  bool opaque_types_validated_ = false;
 };
 
 }  // namespace cel::checker_internal
