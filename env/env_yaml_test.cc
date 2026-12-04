@@ -26,6 +26,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
@@ -2342,6 +2343,18 @@ TEST(EnvYamlTest, RejectsExcessiveNodeCount) {
   EXPECT_THAT(EnvConfigFromYaml(alias_bomb),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("YAML node count exceeds maximum")));
+}
+
+TEST(EnvYamlTest, RejectsExcessiveTypeSignatureNestingDepth) {
+  std::string sig = "int";
+  for (int i = 0; i < 200; ++i) {
+    sig = absl::StrCat("list<", sig, ">");
+  }
+  std::string yaml =
+      absl::StrCat("variables:\n  - name: deep\n    type: \"", sig, "\"\n");
+  EXPECT_THAT(EnvConfigFromYaml(yaml),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
 }
 
 }  // namespace

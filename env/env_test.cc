@@ -708,7 +708,14 @@ constexpr absl::string_view kTestAllTypes =
 // Resolves:
 // - `custom.Int` to `int`;
 // - `custom.Opaque` to an opaque type without type parameters;
-// - `custom.Parameterized` to `custom.Parameterized<~K, string>`;
+// - `custom.Single` to `custom.Single<~T>`;
+// - `custom.Parameterized` to `custom.Parameterized<~K, ~V>`;
+// - `custom.Pair` to `custom.Pair<~T, ~T>`;
+// - `custom.Mixed` to `custom.Mixed<~T, ~U, ~T>`;
+// - `custom.Triple` to `custom.Triple<~T, ~T, ~T>`;
+// - `custom.Distinct3` to `custom.Distinct3<~A, ~B, ~C>`;
+// - `custom.ConcreteParam` to `custom.ConcreteParam<~K, string>`;
+// - `custom.CompositeParam` to `custom.CompositeParam<map<~K, ~K>>`;
 // - `cel.expr.conformance.proto3.TestAllTypes` to `int`, which must be shadowed
 //   by the protobuf message type of the same name;
 // - `custom.Error` to an internal error.
@@ -719,8 +726,26 @@ class CustomTypeIntrospector : public TypeIntrospector {
  public:
   CustomTypeIntrospector()
       : custom_opaque_(OpaqueType(&arena_, "custom.Opaque", {})),
+        custom_single_(
+            OpaqueType(&arena_, "custom.Single", {TypeParamType("T")})),
         custom_param_(OpaqueType(&arena_, "custom.Parameterized",
-                                 {TypeParamType("K"), StringType()})) {}
+                                 {TypeParamType("K"), TypeParamType("V")})),
+        custom_pair_(OpaqueType(&arena_, "custom.Pair",
+                                {TypeParamType("T"), TypeParamType("T")})),
+        custom_mixed_(OpaqueType(
+            &arena_, "custom.Mixed",
+            {TypeParamType("T"), TypeParamType("U"), TypeParamType("T")})),
+        custom_triple_(OpaqueType(
+            &arena_, "custom.Triple",
+            {TypeParamType("T"), TypeParamType("T"), TypeParamType("T")})),
+        custom_distinct3_(OpaqueType(
+            &arena_, "custom.Distinct3",
+            {TypeParamType("A"), TypeParamType("B"), TypeParamType("C")})),
+        custom_concrete_param_(OpaqueType(&arena_, "custom.ConcreteParam",
+                                          {TypeParamType("K"), StringType()})),
+        custom_composite_param_(OpaqueType(
+            &arena_, "custom.CompositeParam",
+            {MapType(&arena_, TypeParamType("K"), TypeParamType("K"))})) {}
 
  private:
   absl::StatusOr<std::optional<Type>> FindTypeImpl(
@@ -731,8 +756,29 @@ class CustomTypeIntrospector : public TypeIntrospector {
     if (name == "custom.Opaque") {
       return custom_opaque_;
     }
+    if (name == "custom.Single") {
+      return custom_single_;
+    }
     if (name == "custom.Parameterized") {
       return custom_param_;
+    }
+    if (name == "custom.Pair") {
+      return custom_pair_;
+    }
+    if (name == "custom.Mixed") {
+      return custom_mixed_;
+    }
+    if (name == "custom.Triple") {
+      return custom_triple_;
+    }
+    if (name == "custom.Distinct3") {
+      return custom_distinct3_;
+    }
+    if (name == "custom.ConcreteParam") {
+      return custom_concrete_param_;
+    }
+    if (name == "custom.CompositeParam") {
+      return custom_composite_param_;
     }
     if (name == "custom.Error") {
       return absl::InternalError("custom type lookup failed");
@@ -742,7 +788,14 @@ class CustomTypeIntrospector : public TypeIntrospector {
 
   google::protobuf::Arena arena_;
   Type custom_opaque_;
+  Type custom_single_;
   Type custom_param_;
+  Type custom_pair_;
+  Type custom_mixed_;
+  Type custom_triple_;
+  Type custom_distinct3_;
+  Type custom_concrete_param_;
+  Type custom_composite_param_;
 };
 
 // Resolves:
@@ -930,15 +983,15 @@ INSTANTIATE_TEST_SUITE_P(
                 {
                     .overload_id = "fn_bytes",
                     .parameters = {MakeTypeInfo("int"),
-                                   MakeTypeInfo("custom.Parameterized",
+                                   MakeTypeInfo("custom.Pair",
                                                 {MakeTypeInfo("int"),
                                                  MakeTypeInfo("bytes")})},
                     .return_type = MakeTypeInfo("bool"),
                 },
             .expected_error =
                 "function 'fn' overload 'fn_bytes' parameter 2: Type "
-                "'custom.Parameterized' expects type parameter 2 to be "
-                "'string', got 'bytes'",
+                "'custom.Pair' expects type parameter 2 to be 'int', got "
+                "'bytes'",
         },
         {
             .test_name = "MismatchedResult",
@@ -952,21 +1005,19 @@ INSTANTIATE_TEST_SUITE_P(
                 "'custom.Parameterized' expects 2 type parameter(s), got 0",
         },
         {
-            // A type parameter at the use site does not match a declared
-            // concrete type parameter.
-            .test_name = "TypeParamForConcreteParameter",
+            .test_name = "NonTypeParamDeclaredParameter",
             .overload_config =
                 {
-                    .overload_id = "fn_type_param",
-                    .parameters = {MakeTypeInfo("custom.Parameterized",
+                    .overload_id = "fn_concrete_param",
+                    .parameters = {MakeTypeInfo("custom.ConcreteParam",
                                                 {MakeTypeInfo("int"),
-                                                 MakeTypeParam("T")})},
+                                                 MakeTypeInfo("string")})},
                     .return_type = MakeTypeInfo("bool"),
                 },
             .expected_error =
-                "function 'fn' overload 'fn_type_param' parameter 1: Type "
-                "'custom.Parameterized' expects type parameter 2 to be "
-                "'string'",
+                "function 'fn' overload 'fn_concrete_param' parameter 1: Type "
+                "'custom.ConcreteParam' declared type parameter 2 ('string') "
+                "must be a type parameter",
         },
     }),
     [](const ::testing::TestParamInfo<FunctionTypeErrorTestCase>& info) {
@@ -1018,23 +1069,137 @@ INSTANTIATE_TEST_SUITE_P(
                               "expects 2 type parameter(s), got 0",
         },
         {
-            .test_name = "ParameterizedMismatchedParameter",
-            .type_info = MakeTypeInfo("custom.Parameterized",
-                                      {MakeTypeInfo("int"),
-                                       MakeTypeInfo("bytes")}),
-            .expected_error = "variable 'v': Type 'custom.Parameterized' "
-                              "expects type parameter 2 to be 'string', got "
-                              "'bytes'",
+            .test_name = "PairMatchingParameters",
+            .type_info = MakeTypeInfo("custom.Pair", {MakeTypeInfo("int"),
+                                                      MakeTypeInfo("int")}),
         },
         {
-            .test_name = "NestedParameterizedMismatchedParameter",
-            .type_info = MakeTypeInfo("list",
-                                      {MakeTypeInfo("custom.Parameterized",
+            .test_name = "PairMismatchedParameters",
+            .type_info = MakeTypeInfo("custom.Pair", {MakeTypeInfo("int"),
+                                                      MakeTypeInfo("string")}),
+            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+                              "parameter 2 to be 'int', got 'string'",
+        },
+        {
+            .test_name = "NestedPairMismatchedParameters",
+            .type_info = MakeTypeInfo(
+                "list", {MakeTypeInfo("custom.Pair", {MakeTypeInfo("int"),
+                                                      MakeTypeInfo("bytes")})}),
+            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+                              "parameter 2 to be 'int', got 'bytes'",
+        },
+        {
+            .test_name = "MixedMatchingParameters",
+            .type_info = MakeTypeInfo("custom.Mixed", {MakeTypeInfo("int"),
+                                                       MakeTypeInfo("string"),
+                                                       MakeTypeInfo("int")}),
+        },
+        {
+            .test_name = "MixedMismatchedParameters",
+            .type_info = MakeTypeInfo("custom.Mixed", {MakeTypeInfo("int"),
+                                                       MakeTypeInfo("string"),
+                                                       MakeTypeInfo("bytes")}),
+            .expected_error = "variable 'v': Type 'custom.Mixed' expects type "
+                              "parameter 3 to be 'int', got 'bytes'",
+        },
+        {
+            .test_name = "PairMatchingTypeParams",
+            .type_info = MakeTypeInfo("custom.Pair",
+                                      {MakeTypeParam("A"), MakeTypeParam("A")}),
+        },
+        {
+            .test_name = "PairMismatchedTypeParams",
+            .type_info = MakeTypeInfo("custom.Pair",
+                                      {MakeTypeParam("A"), MakeTypeParam("B")}),
+            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+                              "parameter 2 to be 'A', got 'B'",
+        },
+        {
+            .test_name = "PairAliasedEquivalentTypes",
+            .type_info = MakeTypeInfo("custom.Pair",
+                                      {MakeTypeInfo("custom.Int"),
+                                       MakeTypeInfo("int")}),
+        },
+        {
+            .test_name = "PairMatchingCompositeTypes",
+            .type_info = MakeTypeInfo(
+                "custom.Pair", {MakeTypeInfo("list", {MakeTypeInfo("int")}),
+                                MakeTypeInfo("list", {MakeTypeInfo("int")})}),
+        },
+        {
+            .test_name = "PairMismatchedCompositeTypes",
+            .type_info =
+                MakeTypeInfo("custom.Pair",
+                             {MakeTypeInfo("list", {MakeTypeInfo("int")}),
+                              MakeTypeInfo("list", {MakeTypeInfo("string")})}),
+            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+                              "parameter 2 to be 'list(int)', got "
+                              "'list(string)'",
+        },
+        {
+            .test_name = "PairMatchingNestedOpaqueTypes",
+            .type_info = MakeTypeInfo(
+                "custom.Pair",
+                {MakeTypeInfo("custom.Pair",
+                              {MakeTypeInfo("int"), MakeTypeInfo("int")}),
+                 MakeTypeInfo("custom.Pair",
+                              {MakeTypeInfo("int"), MakeTypeInfo("int")})}),
+        },
+        {
+            .test_name = "SingleParamMatching",
+            .type_info = MakeTypeInfo("custom.Single", {MakeTypeInfo("int")}),
+        },
+        {
+            .test_name = "Distinct3Matching",
+            .type_info = MakeTypeInfo("custom.Distinct3",
+                                      {MakeTypeInfo("int"),
+                                       MakeTypeInfo("string"),
+                                       MakeTypeInfo("bytes")}),
+        },
+        {
+            .test_name = "TripleMatchingParameters",
+            .type_info = MakeTypeInfo("custom.Triple",
+                                      {MakeTypeInfo("int"), MakeTypeInfo("int"),
+                                       MakeTypeInfo("int")}),
+        },
+        {
+            .test_name = "TripleMismatchedThirdParameter",
+            .type_info = MakeTypeInfo("custom.Triple",
+                                      {MakeTypeInfo("int"), MakeTypeInfo("int"),
+                                       MakeTypeInfo("string")}),
+            .expected_error = "variable 'v': Type 'custom.Triple' expects type "
+                              "parameter 3 to be 'int', got 'string'",
+        },
+        {
+            .test_name = "PairMismatchedNestedOpaqueTypes",
+            .type_info = MakeTypeInfo(
+                "custom.Pair",
+                {MakeTypeInfo("custom.Pair",
+                              {MakeTypeInfo("int"), MakeTypeInfo("int")}),
+                 MakeTypeInfo("custom.Pair", {MakeTypeInfo("string"),
+                                              MakeTypeInfo("string")})}),
+            .expected_error =
+                "variable 'v': Type 'custom.Pair' expects type parameter 2 to "
+                "be 'custom.Pair(int, int)', got 'custom.Pair(string, string)'",
+        },
+        {
+            .test_name = "ConcreteDeclaredParameterRejected",
+            .type_info = MakeTypeInfo("custom.ConcreteParam",
+                                      {MakeTypeInfo("int"),
+                                       MakeTypeInfo("string")}),
+            .expected_error = "variable 'v': Type 'custom.ConcreteParam' "
+                              "declared type parameter 2 ('string') must be a "
+                              "type parameter",
+        },
+        {
+            .test_name = "CompositeDeclaredParameterRejected",
+            .type_info = MakeTypeInfo("custom.CompositeParam",
+                                      {MakeTypeInfo("map",
                                                     {MakeTypeInfo("int"),
-                                                     MakeTypeInfo("bytes")})}),
-            .expected_error = "variable 'v': Type 'custom.Parameterized' "
-                              "expects type parameter 2 to be 'string', got "
-                              "'bytes'",
+                                                     MakeTypeInfo("int")})}),
+            .expected_error = "variable 'v': Type 'custom.CompositeParam' "
+                              "declared type parameter 1 ('map(K, K)') must be "
+                              "a type parameter",
         },
         {
             .test_name = "OpaqueWithParameters",
@@ -1189,5 +1354,370 @@ TEST(TypeIntrospectorTest, AddTypeIntrospectorAcceptsUniquePtr) {
   EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
 }
 
+Config::TypeInfo MakeNestedListTypeInfo(int wrappers, Config::TypeInfo leaf = {
+                                                          .name = "int"}) {
+  Config::TypeInfo nested = std::move(leaf);
+  for (int i = 0; i < wrappers; ++i) {
+    Config::TypeInfo next = {.name = "list"};
+    next.params.push_back(std::move(nested));
+    nested = std::move(next);
+  }
+  return nested;
+}
+
+TEST(TypeLimitsTest, VariableTypeAtNodeLimitSucceeds) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(999, Config::TypeInfo{.name = "int"});
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "wide", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest, VariableTypeExceedingNodeLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(1000, Config::TypeInfo{.name = "int"});
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "wide", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("variable 'wide': type exceeds the maximum of 1000 "
+                         "nodes")));
+}
+
+TEST(TypeLimitsTest, VariableTypeAtNestingLimitSucceeds) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep", .type_info = MakeNestedListTypeInfo(12)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest, VariableTypeExceedingNestingLimitAtBoundaryErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep", .type_info = MakeNestedListTypeInfo(13)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("variable 'deep': type nesting limit of 13 exceeded")));
+}
+
+TEST(TypeLimitsTest, VariableTypeExceedingNestingLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep", .type_info = MakeNestedListTypeInfo(1500)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("variable 'deep': type nesting limit of 13 exceeded")));
+}
+
+TEST(TypeLimitsTest, FunctionParameterTypeExceedingNodeLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(1000, Config::TypeInfo{.name = "int"});
+  Config::FunctionOverloadConfig overload_config;
+  overload_config.overload_id = "f_wide";
+  overload_config.parameters.push_back(std::move(type_info));
+  overload_config.return_type = {.name = "bool"};
+  Config::FunctionConfig function_config;
+  function_config.name = "f";
+  function_config.overload_configs.push_back(std::move(overload_config));
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(function_config), IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("function 'f' overload 'f_wide' parameter 1: type "
+                         "exceeds the maximum of 1000 nodes")));
+}
+
+TEST(TypeLimitsTest, FunctionReturnTypeExceedingNodeLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(1000, Config::TypeInfo{.name = "int"});
+  Config::FunctionOverloadConfig overload_config;
+  overload_config.overload_id = "f_wide_ret";
+  overload_config.return_type = std::move(type_info);
+  Config::FunctionConfig function_config;
+  function_config.name = "f";
+  function_config.overload_configs.push_back(std::move(overload_config));
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(function_config), IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("function 'f' overload 'f_wide_ret' result: type "
+                         "exceeds the maximum of 1000 nodes")));
+}
+
+TEST(TypeLimitsTest, FunctionParameterTypeExceedingNestingLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::FunctionOverloadConfig overload_config;
+  overload_config.overload_id = "f_deep_param";
+  overload_config.parameters.push_back(MakeNestedListTypeInfo(13));
+  overload_config.return_type = {.name = "bool"};
+  Config::FunctionConfig function_config;
+  function_config.name = "f";
+  function_config.overload_configs.push_back(std::move(overload_config));
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(function_config), IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("function 'f' overload 'f_deep_param' parameter 1: "
+                         "type nesting limit of 13 exceeded")));
+}
+
+TEST(TypeLimitsTest, FunctionTypeExceedingNestingLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::FunctionOverloadConfig overload_config;
+  overload_config.overload_id = "f_deep";
+  overload_config.return_type = MakeNestedListTypeInfo(13);
+  Config::FunctionConfig function_config;
+  function_config.name = "f";
+  function_config.overload_configs.push_back(std::move(overload_config));
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(function_config), IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("function 'f' overload 'f_deep' result: type nesting "
+                         "limit of 13 exceeded")));
+}
+
+TEST(TypeLimitsTest, CustomMaxTypeDeclNestingAcceptsAtLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.max_type_decl_nesting = 3;
+
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep", .type_info = MakeNestedListTypeInfo(2)}),
+              IsOk());
+  env.SetConfig(config);
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest, CustomMaxTypeDeclNestingRejectsExceedingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.max_type_decl_nesting = 3;
+
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep", .type_info = MakeNestedListTypeInfo(3)}),
+              IsOk());
+  env.SetConfig(config);
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("variable 'deep': type nesting limit of 3 exceeded")));
+}
+
+TEST(TypeLimitsTest, ZeroMaxTypeDeclNestingRejectsScalarType) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.max_type_decl_nesting = 0;
+
+  Config config;
+  ASSERT_THAT(
+      config.AddVariableConfig({.name = "v", .type_info = {.name = "int"}}),
+      IsOk());
+  env.SetConfig(config);
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("variable 'v': type nesting limit of 0 exceeded")));
+}
+
+using TypeLimitsShorthandTest = ::testing::TestWithParam<std::string>;
+
+TEST_P(TypeLimitsShorthandTest, AcceptsAtNestingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig({.name = "deep",
+                                        .type_info = MakeNestedListTypeInfo(
+                                            11, {.name = GetParam()})}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST_P(TypeLimitsShorthandTest, RejectsExceedingNestingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig({.name = "deep",
+                                        .type_info = MakeNestedListTypeInfo(
+                                            12, {.name = GetParam()})}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("variable 'deep': type nesting limit of 13 exceeded")));
+}
+
+INSTANTIATE_TEST_SUITE_P(TypeLimitsShorthandTest, TypeLimitsShorthandTest,
+                         Values("list", "map", "type",
+                                "google.protobuf.ListValue",
+                                "google.protobuf.Struct"));
+
+TEST(TypeLimitsTest, TypeParamNamedLikeShorthandDoesNotExpand) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig({.name = "deep",
+                                        .type_info = MakeNestedListTypeInfo(
+                                            12, MakeTypeParam("list"))}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest, BareListShorthandImplicitChildrenAcceptedAtNodeLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(499, Config::TypeInfo{.name = "list"});
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "wide", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest,
+     BareListShorthandImplicitChildrenRejectedExceedingNodeLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(500, Config::TypeInfo{.name = "list"});
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "wide", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("variable 'wide': type exceeds the maximum of 1000 "
+                         "nodes")));
+}
+
+TEST(TypeLimitsTest, OneArgMapShorthandImplicitChildrenAcceptedAtNodeLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(333, MakeTypeInfo("map", {MakeTypeInfo("int")}));
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "wide", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest,
+     OneArgMapShorthandImplicitChildrenRejectedExceedingNodeLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.resize(334, MakeTypeInfo("map", {MakeTypeInfo("int")}));
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "wide", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("variable 'wide': type exceeds the maximum of 1000 "
+                         "nodes")));
+}
+
+TEST(TypeLimitsTest, OneArgMapShorthandAcceptsAtNestingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep",
+                   .type_info = MakeNestedListTypeInfo(
+                       11, MakeTypeInfo("map", {MakeTypeInfo("int")}))}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest, OneArgMapShorthandRejectsExceedingNestingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep",
+                   .type_info = MakeNestedListTypeInfo(
+                       12, MakeTypeInfo("map", {MakeTypeInfo("int")}))}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("variable 'deep': type nesting limit of 13 exceeded")));
+}
 }  // namespace
 }  // namespace cel

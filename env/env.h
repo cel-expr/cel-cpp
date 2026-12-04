@@ -72,12 +72,12 @@ class Env {
   // treated as opaque types.
   //
   // Type references in the config are validated against opaque types returned
-  // by the registered type introspectors: a use of such a type must provide
-  // exactly the declared number of type parameters, and each parameter must
-  // match the declared one unless the latter is a type parameter (e.g. given
-  // `foo.Baz<~K, string>`, `foo.Baz<int, string>` is valid while `foo.Baz`,
-  // `foo.Baz<int>` and `foo.Baz<int, bytes>` are not). Violations are reported
-  // by `NewCompilerBuilder` and `NewCompiler`.
+  // by the registered type introspectors: registered opaque type parameters
+  // must be type parameters (`TypeKind::kTypeParam`; concrete or composite
+  // declared parameters are rejected), uses must provide the declared number
+  // of type parameters, and repeated type parameters (e.g.
+  // `foo.Pair<~T, ~T>`) must be bound consistently. Violations are reported by
+  // `NewCompilerBuilder` and `NewCompiler`.
   //
   // Accepts either a `std::shared_ptr<const TypeIntrospector>` or a
   // `std::unique_ptr` to a `TypeIntrospector` (via implicit conversion to

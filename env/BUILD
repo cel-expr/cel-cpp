@@ -51,6 +51,7 @@ cc_library(
     hdrs = ["env.h"],
     deps = [
         ":config",
+        "//checker:checker_options",
         "//checker:type_checker_builder",
         "//common:ast",
         "//common:constant",
@@ -60,7 +61,6 @@ cc_library(
         "//common:format_type_name",
         "//common:signature",
         "//common:type",
-        "//common:type_kind",
         "//common:type_spec_resolver",
         "//compiler",
         "//compiler:compiler_factory",
@@ -70,6 +70,7 @@ cc_library(
         "//parser:macro",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",

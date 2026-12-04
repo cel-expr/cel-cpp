@@ -152,6 +152,12 @@ std::vector<TestCase> GetTestCases() {
           .expected_type_pb = "type: { well_known: DURATION }",
       },
       TestCase{
+          .type_info = {.name = "optional_type",
+                        .params = {Config::TypeInfo{.name = "int"}}},
+          .expected_type_pb = "abstract_type { name: 'optional_type' "
+                              "parameter_types { primitive: INT64 } }",
+      },
+      TestCase{
           .type_info = {.name = "parameterized",
                         .params = {{.name = "A", .is_type_param = true},
                                    {.name = "double"}}},
@@ -280,6 +286,12 @@ std::vector<TypeSpecTestCase> GetTypeSpecTestCases() {
                                  .params = {Config::TypeInfo{.name = "dyn"},
                                             Config::TypeInfo{.name = "int"}}},
       },
+      TypeSpecTestCase{
+          .type_spec = TypeSpec(
+              AbstractType("optional_type", {TypeSpec(PrimitiveType::kInt64)})),
+          .expected_type_info = {.name = "optional_type",
+                                 .params = {Config::TypeInfo{.name = "int"}}},
+      },
   };
 }
 
@@ -367,6 +379,15 @@ INSTANTIATE_TEST_SUITE_P(
                                       .params = {{.name = "string"}}}}},
             .expected_error =
                 "Type 'int' expects at most 0 type parameter(s), got 1",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "optional_type"},
+            .expected_error = "Invalid type: optional_type expects 1 parameter",
+        },
+        TypeInfoToTypeSpecErrorTestCase{
+            .type_info = {.name = "optional_type",
+                          .params = {{.name = "int"}, {.name = "string"}}},
+            .expected_error = "Invalid type: optional_type expects 1 parameter",
         }));
 
 TEST(TypeSpecToTypeInfoTest, ErrorConversions) {
@@ -379,6 +400,25 @@ TEST(TypeSpecToTypeInfoTest, ErrorConversions) {
   EXPECT_THAT(
       TypeSpecToTypeInfo(TypeSpec(UnsetTypeSpec())),
       StatusIs(absl::StatusCode::kInvalidArgument, "Unknown TypeSpec kind"));
+}
+
+TEST(TypeInfoToTypeTest, InvalidOptionalTypeParamCount) {
+  google::protobuf::Arena arena;
+  const google::protobuf::DescriptorPool* descriptor_pool =
+      cel::internal::GetTestingDescriptorPool();
+
+  EXPECT_THAT(TypeInfoToType(Config::TypeInfo{.name = "optional_type"},
+                             descriptor_pool, &arena),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("optional_type expects 1 parameter")));
+  EXPECT_THAT(
+      TypeInfoToType(
+          Config::TypeInfo{.name = "optional_type",
+                           .params = {Config::TypeInfo{.name = "int"},
+                                      Config::TypeInfo{.name = "string"}}},
+          descriptor_pool, &arena),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("optional_type expects 1 parameter")));
 }
 
 }  // namespace
