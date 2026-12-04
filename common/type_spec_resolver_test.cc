@@ -15,17 +15,19 @@
 #include "common/type_spec_resolver.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "absl/base/no_destructor.h"
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
+#include "absl/types/span.h"
 #include "common/ast.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
@@ -337,7 +339,7 @@ TEST(TypeSpecResolverTest, WellKnownTypeIntrospector) {
 // `foo.BazAlias`) and `foo.Unparameterized`, and list type `custom.IntList`.
 class OpaqueTypeIntrospector : public TypeIntrospector {
  private:
-  absl::StatusOr<absl::optional<Type>> FindTypeImpl(
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
       absl::string_view name) const override {
     if (name == "foo.Baz" || name == "foo.BazAlias") {
       return Type(OpaqueType(GetTestArena(), "foo.Baz",
@@ -349,7 +351,27 @@ class OpaqueTypeIntrospector : public TypeIntrospector {
     if (name == "custom.IntList") {
       return Type(ListType(GetTestArena(), IntType()));
     }
-    return absl::nullopt;
+    return std::nullopt;
+  }
+};
+
+// Serves `foo.Unparameterized` as `int` (to test precedence when chained after
+// `OpaqueTypeIntrospector`), `bar.Custom` as an opaque type, and `bar.Error`
+// as an internal error.
+class SecondaryOpaqueTypeIntrospector : public TypeIntrospector {
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "foo.Unparameterized") {
+      return Type(IntType());
+    }
+    if (name == "bar.Custom") {
+      return Type(OpaqueType(GetTestArena(), "bar.Custom", {}));
+    }
+    if (name == "bar.Error") {
+      return absl::InternalError("secondary error");
+    }
+    return std::nullopt;
   }
 };
 
@@ -458,6 +480,113 @@ TEST(TypeSpecResolverTest, ResolvedOpaqueTypeAsMessageTypeSpec) {
       Type t, ConvertTypeSpecToType(spec, introspector, GetTestArena()));
   ASSERT_TRUE(t.IsOpaque());
   EXPECT_THAT(t.GetParameters(), SizeIs(2));
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypePrefersWellKnownTypes) {
+  OpaqueTypeIntrospector introspector;
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<Type> type,
+      ResolveNamedType("google.protobuf.Struct", {&introspector}));
+  ASSERT_TRUE(type.has_value());
+  EXPECT_TRUE(type->IsMap());
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypeFallsBackToIntrospector) {
+  OpaqueTypeIntrospector introspector;
+  ASSERT_OK_AND_ASSIGN(std::optional<Type> type,
+                       ResolveNamedType("foo.BazAlias", {&introspector}));
+  ASSERT_TRUE(type.has_value());
+  ASSERT_TRUE(type->IsOpaque());
+  EXPECT_EQ(type->name(), "foo.Baz");
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypeNotFound) {
+  OpaqueTypeIntrospector introspector;
+  EXPECT_THAT(ResolveNamedType("foo.Unknown", {&introspector}),
+              IsOkAndHolds(std::nullopt));
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypeSpanPrecedenceAndFallback) {
+  OpaqueTypeIntrospector first;
+  SecondaryOpaqueTypeIntrospector second;
+  const std::vector<const TypeIntrospector* absl_nonnull> introspectors = {
+      &first, &second};
+
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<Type> well_known,
+      ResolveNamedType("google.protobuf.Struct", introspectors));
+  ASSERT_TRUE(well_known.has_value());
+  EXPECT_TRUE(well_known->IsMap());
+
+  ASSERT_OK_AND_ASSIGN(std::optional<Type> shadowed,
+                       ResolveNamedType("foo.Unparameterized", introspectors));
+  ASSERT_TRUE(shadowed.has_value());
+  EXPECT_TRUE(shadowed->IsOpaque());
+
+  ASSERT_OK_AND_ASSIGN(std::optional<Type> fallback,
+                       ResolveNamedType("bar.Custom", introspectors));
+  ASSERT_TRUE(fallback.has_value());
+  ASSERT_TRUE(fallback->IsOpaque());
+  EXPECT_EQ(fallback->name(), "bar.Custom");
+
+  EXPECT_THAT(ResolveNamedType("bar.Unknown", introspectors),
+              IsOkAndHolds(std::nullopt));
+  EXPECT_THAT(
+      ResolveNamedType("bar.Error", introspectors),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("secondary error")));
+}
+
+TEST(TypeSpecResolverTest, ResolveNamedTypeEmptySpan) {
+  absl::Span<const TypeIntrospector* absl_nonnull const> empty;
+  ASSERT_OK_AND_ASSIGN(std::optional<Type> well_known,
+                       ResolveNamedType("google.protobuf.Struct", empty));
+  ASSERT_TRUE(well_known.has_value());
+  EXPECT_TRUE(well_known->IsMap());
+
+  EXPECT_THAT(ResolveNamedType("foo.Unknown", empty),
+              IsOkAndHolds(std::nullopt));
+}
+
+TEST(TypeSpecResolverTest, ConvertTypeSpecToTypeSpanComposite) {
+  OpaqueTypeIntrospector first;
+  SecondaryOpaqueTypeIntrospector second;
+  const std::vector<const TypeIntrospector* absl_nonnull> introspectors = {
+      &first, &second};
+
+  // Combines `foo.BazAlias` from `first` with `bar.Custom` from `second`, and
+  // verifies `foo.Unparameterized` from `first` shadows `second`.
+  std::vector<TypeSpec> params;
+  params.push_back(TypeSpec(AbstractType("bar.Custom", /*params=*/{})));
+  params.push_back(
+      TypeSpec(AbstractType("foo.Unparameterized", /*params=*/{})));
+  TypeSpec spec(AbstractType("foo.BazAlias", std::move(params)));
+
+  ASSERT_OK_AND_ASSIGN(
+      Type t, ConvertTypeSpecToType(spec, introspectors, GetTestArena()));
+  ASSERT_TRUE(t.IsOpaque());
+  EXPECT_EQ(t.name(), "foo.Baz");
+  ASSERT_THAT(t.GetParameters(), SizeIs(2));
+  ASSERT_TRUE(t.GetParameters()[0].IsOpaque());
+  EXPECT_EQ(t.GetParameters()[0].name(), "bar.Custom");
+  ASSERT_TRUE(t.GetParameters()[1].IsOpaque());
+  EXPECT_EQ(t.GetParameters()[1].name(), "foo.Unparameterized");
+}
+
+TEST(TypeSpecResolverTest, ConvertTypeSpecToTypeEmptySpan) {
+  absl::Span<const TypeIntrospector* absl_nonnull const> empty;
+  ASSERT_OK_AND_ASSIGN(
+      Type timestamp,
+      ConvertTypeSpecToType(
+          TypeSpec(MessageTypeSpec("google.protobuf.Timestamp")), empty,
+          GetTestArena()));
+  EXPECT_TRUE(timestamp.IsTimestamp());
+
+  ASSERT_OK_AND_ASSIGN(
+      Type unknown_opaque,
+      ConvertTypeSpecToType(TypeSpec(AbstractType("my.Opaque", /*params=*/{})),
+                            empty, GetTestArena()));
+  EXPECT_TRUE(unknown_opaque.IsOpaque());
+  EXPECT_EQ(unknown_opaque.name(), "my.Opaque");
 }
 
 TEST(TypeSpecResolverTest, UnknownTypeSpecKindError) {

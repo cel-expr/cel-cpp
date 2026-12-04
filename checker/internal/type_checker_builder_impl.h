@@ -86,7 +86,8 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
 
   void SetExpectedType(const Type& type) override;
 
-  void AddTypeProvider(std::unique_ptr<TypeIntrospector> provider) override;
+  void AddTypeProvider(
+      absl_nonnull std::shared_ptr<const TypeIntrospector> provider) override;
 
   void set_container(absl::string_view container) override;
 

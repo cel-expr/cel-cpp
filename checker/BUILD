@@ -254,3 +254,36 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
     ],
 )
+
+cc_library(
+    name = "type_validation",
+    srcs = ["type_validation.cc"],
+    hdrs = ["type_validation.h"],
+    deps = [
+        "//common:format_type_name",
+        "//common:type",
+        "//common:type_kind",
+        "//internal:lexis",
+        "//internal:status_macros",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "type_validation_test",
+    srcs = ["type_validation_test.cc"],
+    deps = [
+        ":type_validation",
+        "//common:type",
+        "//internal:testing",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_protobuf//:protobuf",
+    ],
+)

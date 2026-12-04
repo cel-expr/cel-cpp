@@ -101,11 +101,15 @@ void FormatImpl(const Type& cur, int offset,
     case TypeKind::kOpaque: {
       OpaqueType opaque = *cur.AsOpaque();
       if (offset == 0) {
-        absl::StrAppend(out, cur.AsOpaque()->name());
+        if (!static_cast<bool>(opaque)) {
+          absl::StrAppend(out, "*error*");
+          return;
+        }
+        absl::StrAppend(out, opaque.name());
         if (!opaque.GetParameters().empty()) {
           absl::StrAppend(out, "(");
           stack.push_back({cur, 1});
-          stack.push_back({cur.AsOpaque()->GetParameters()[0], 0});
+          stack.push_back({opaque.GetParameters()[0], 0});
         }
         return;
       }
@@ -115,7 +119,7 @@ void FormatImpl(const Type& cur, int offset,
       }
       absl::StrAppend(out, ", ");
       stack.push_back({cur, offset + 1});
-      stack.push_back({cur.AsOpaque()->GetParameters()[offset], 0});
+      stack.push_back({opaque.GetParameters()[offset], 0});
       return;
     }
     case TypeKind::kString:
@@ -124,9 +128,15 @@ void FormatImpl(const Type& cur, int offset,
     case TypeKind::kStringWrapper:
       absl::StrAppend(out, "wrapper(string)");
       return;
-    case TypeKind::kStruct:
-      absl::StrAppend(out, cur.AsStruct()->name());
+    case TypeKind::kStruct: {
+      StructType struct_type = *cur.AsStruct();
+      if (!static_cast<bool>(struct_type)) {
+        absl::StrAppend(out, "*error*");
+        return;
+      }
+      absl::StrAppend(out, struct_type.name());
       return;
+    }
     case TypeKind::kTimestamp:
       absl::StrAppend(out, "google.protobuf.Timestamp");
       return;

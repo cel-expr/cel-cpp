@@ -25,7 +25,6 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 #include "checker/checker_options.h"
 #include "checker/internal/test_ast_helpers.h"
 #include "checker/type_checker.h"
@@ -543,6 +542,144 @@ TEST(TypeCheckerBuilderImplTest, ErrorOnUnspecifiedMessageType) {
                "an empty message type cannot be used in a type declaration"));
 }
 
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyOpaqueTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(MakeVariableDecl("x", OpaqueType())),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyOpaqueTypeFunction) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f",
+                       MakeOverloadDecl("f_empty", OpaqueType(), IntType())));
+  ASSERT_THAT(
+      builder.AddFunction(decl),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnNestedEmptyOpaqueTypeVariable) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(
+          MakeVariableDecl("x", ListType(&arena, OpaqueType()))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+  ASSERT_THAT(
+      builder.AddVariable(
+          MakeVariableDecl("y", OpaqueType(&arena, "foo", {OpaqueType()}))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty opaque type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyEnumTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(MakeVariableDecl("x", EnumType())),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty enum type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyEnumTypeFunction) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f",
+                       MakeOverloadDecl("f_empty", EnumType(), IntType())));
+  ASSERT_THAT(
+      builder.AddFunction(decl),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty enum type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyBasicStructTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddVariable(
+          MakeVariableDecl("x", common_internal::BasicStructType())),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               "an empty struct type cannot be used in a type declaration"));
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "y", common_internal::MakeBasicStructType("foo.Bar"))),
+              IsOk());
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyFunctionTypeVariable) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x", FunctionType())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnEmptyFunctionTypeFunction) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f",
+                       MakeOverloadDecl("f_empty", FunctionType(), IntType())));
+  ASSERT_THAT(builder.AddFunction(decl),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnFunctionTypeVariable) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "x", FunctionType(&arena, IntType(), {StringType()}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnFunctionTypeFunction) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  FunctionType func_type(&arena, IntType(), {StringType()});
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl_res,
+      MakeFunctionDecl("f", MakeOverloadDecl("f_res", func_type, IntType())));
+  ASSERT_THAT(builder.AddFunction(decl_res),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl_arg,
+      MakeFunctionDecl("f", MakeOverloadDecl("f_arg", IntType(), func_type)));
+  ASSERT_THAT(builder.AddFunction(decl_arg),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
+TEST(TypeCheckerBuilderImplTest, ErrorOnNestedFunctionTypeVariable) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "x", ListType(&arena, FunctionType(&arena, IntType(),
+                                                     {StringType()})))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "y", OpaqueType(&arena, "foo", {FunctionType()}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "a function type cannot be used in a type declaration"));
+}
+
 TEST(TypeCheckerBuilderImplTest, ErrorOnInvalidTypeParamNameVariable) {
   CheckerOptions options;
   options.enable_type_parameter_name_validation = true;
@@ -707,6 +844,72 @@ TEST(TypeCheckerBuilderImplTest, MergeFunctionRejectsSameIdDifferentSignature) {
   ASSERT_THAT(builder.MergeFunction(fn_string), IsOk());
 
   EXPECT_THAT(builder.Build(), StatusIs(absl::StatusCode::kAlreadyExists));
+}
+
+class TestCustomTypeProvider : public cel::TypeIntrospector {
+ public:
+  TestCustomTypeProvider()
+      : custom_type_(OpaqueType(&arena_, "com.example.CustomType", {})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "com.example.CustomType") {
+      return custom_type_;
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type custom_type_;
+};
+
+TEST(TypeCheckerBuilderImplTest, AddTypeProviderSharedPtr) {
+  auto provider = std::make_shared<const TestCustomTypeProvider>();
+  auto builder1 = std::make_unique<TypeCheckerBuilderImpl>(
+      internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+  auto builder2 = std::make_unique<TypeCheckerBuilderImpl>(
+      internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+
+  TypeCheckerBuilder& interface1 = *builder1;
+  TypeCheckerBuilder& interface2 = *builder2;
+  interface1.AddTypeProvider(provider);
+  interface2.AddTypeProvider(provider);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker1,
+                       builder1->Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker2,
+                       builder2->Build());
+  builder1.reset();
+  builder2.reset();
+  provider.reset();
+
+  for (const TypeChecker* checker : {checker1.get(), checker2.get()}) {
+    ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("com.example.CustomType"));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                         checker->Check(std::move(ast)));
+    ASSERT_TRUE(result.IsValid()) << result.FormatError();
+    EXPECT_EQ(result.GetAst()->GetReturnType(),
+              TypeSpec(std::make_unique<TypeSpec>(
+                  AbstractType("com.example.CustomType", {}))));
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, AddTypeProviderUniquePtr) {
+  auto builder = std::make_unique<TypeCheckerBuilderImpl>(
+      internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+  TypeCheckerBuilder& interface = *builder;
+  interface.AddTypeProvider(std::make_unique<TestCustomTypeProvider>());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder->Build());
+  builder.reset();
+
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("com.example.CustomType"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, checker->Check(std::move(ast)));
+  ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_EQ(result.GetAst()->GetReturnType(),
+            TypeSpec(std::make_unique<TypeSpec>(
+                AbstractType("com.example.CustomType", {}))));
 }
 
 }  // namespace

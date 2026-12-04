@@ -139,6 +139,7 @@ cc_library(
         "//checker:type_check_issue",
         "//checker:type_checker",
         "//checker:type_checker_builder",
+        "//checker:type_validation",
         "//checker:validation_result",
         "//common:ast",
         "//common:ast_rewrite",
@@ -153,7 +154,6 @@ cc_library(
         "//common:standard_definitions",
         "//common:type",
         "//common:type_kind",
-        "//internal:lexis",
         "//internal:status_macros",
         "//parser:macro",
         "@com_google_absl//absl/base:no_destructor",
@@ -235,7 +235,6 @@ cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:optional",
         "@com_google_protobuf//:protobuf",
     ],
 )

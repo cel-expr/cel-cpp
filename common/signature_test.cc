@@ -22,6 +22,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "common/ast.h"
 #include "common/type.h"
 #include "common/type_kind.h"
@@ -33,11 +34,20 @@
 namespace cel {
 namespace {
 
+using absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::cel::internal::GetTestingDescriptorPool;
 using ::testing::HasSubstr;
+using ::testing::Values;
 using ::testing::ValuesIn;
+
+std::string WrapList(std::string inner, int wrappers) {
+  for (int i = 0; i < wrappers; ++i) {
+    inner = absl::StrCat("list<", inner, ">");
+  }
+  return inner;
+}
 
 google::protobuf::Arena* GetTestArena() {
   static absl::NoDestructor<google::protobuf::Arena> arena;
@@ -248,6 +258,11 @@ std::vector<TypeSignatureTestCase> GetTypeSignatureTestCases() {
       {
           .type = TypeSpec(FunctionTypeSpec(nullptr, {})),
           .expected_signature = "function<dyn>",
+      },
+      {
+          .type = TypeSpec(
+              AbstractType("optional_type", {TypeSpec(PrimitiveType::kInt64)})),
+          .expected_signature = "optional_type<int>",
       },
   };
 }
@@ -562,6 +577,10 @@ TEST(ParseSignatureTest, ProtoParsing) {
                                  *GetTestingDescriptorPool()));
   EXPECT_TRUE(gp_struct.IsMap());
 
+  EXPECT_THAT(ParseTypeSpec("optional_type<int>"),
+              IsOkAndHolds(TypeSpec(AbstractType(
+                  "optional_type", {TypeSpec(PrimitiveType::kInt64)}))));
+
   // Legal whitespace handling tests
   ASSERT_OK_AND_ASSIGN(auto ws_type1,
                        ParseType("map <  int ,  string   > ", GetTestArena(),
@@ -645,6 +664,18 @@ TEST(ParseSignatureTest, ParsingErrors) {
                         *GetTestingDescriptorPool()),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("type expects at most 1 parameter")));
+  EXPECT_THAT(
+      ParseType("optional_type", GetTestArena(), *GetTestingDescriptorPool()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("optional_type expects 1 parameter")));
+  EXPECT_THAT(
+      ParseType("optional_type<>", GetTestArena(), *GetTestingDescriptorPool()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("empty type parameter list")));
+  EXPECT_THAT(ParseType("optional_type<int,string>", GetTestArena(),
+                        *GetTestingDescriptorPool()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("optional_type expects 1 parameter")));
 
   // Invalid parameter name validations.
   EXPECT_THAT(ParseType("~", GetTestArena(), *GetTestingDescriptorPool()),
@@ -802,6 +833,47 @@ TEST(OverloadSignatureTest, ArgumentTypeVector) {
             "foo(int,string,list<int>,cel.expr.conformance.proto3.TestAllTypes,"
             "Foo<~T>)");
 }
+
+TEST(ParseSignatureTest, NestingDepthLimit) {
+  std::string max_depth_sig = WrapList("int", 127);
+  ASSERT_OK_AND_ASSIGN(TypeSpec max_depth_spec, ParseTypeSpec(max_depth_sig));
+  ASSERT_OK_AND_ASSIGN(std::string max_depth_roundtrip,
+                       MakeTypeSpecSignature(max_depth_spec));
+  EXPECT_THAT(ParseTypeSpec(max_depth_roundtrip), IsOk());
+
+  std::string over_depth_sig = WrapList("int", 128);
+  EXPECT_THAT(ParseTypeSpec(over_depth_sig),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
+  EXPECT_THAT(ParseFunctionSignature(absl::StrCat("f(", over_depth_sig, ")")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
+  EXPECT_THAT(ParseFunctionSignature(absl::StrCat(over_depth_sig, ".f()")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
+}
+
+using ParseSignatureShorthandDepthTest = testing::TestWithParam<std::string>;
+
+TEST_P(ParseSignatureShorthandDepthTest, AcceptsAndRoundTripsAtMaxDepth) {
+  std::string ok_shorthand = WrapList(GetParam(), 126);
+  ASSERT_OK_AND_ASSIGN(TypeSpec spec, ParseTypeSpec(ok_shorthand));
+  ASSERT_OK_AND_ASSIGN(std::string roundtrip, MakeTypeSpecSignature(spec));
+  EXPECT_THAT(ParseTypeSpec(roundtrip), IsOk());
+}
+
+TEST_P(ParseSignatureShorthandDepthTest, RejectsExceedingMaxDepth) {
+  std::string over_shorthand = WrapList(GetParam(), 127);
+  EXPECT_THAT(ParseTypeSpec(over_shorthand),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
+}
+
+INSTANTIATE_TEST_SUITE_P(ParseSignatureShorthandDepthTest,
+                         ParseSignatureShorthandDepthTest,
+                         Values("list", "map", "type", "function",
+                                "google.protobuf.ListValue",
+                                "google.protobuf.Struct"));
 
 }  // namespace
 }  // namespace cel
