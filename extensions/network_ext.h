@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Type declarations, opaque types, and compile-time literal validator for the
-// CEL network extension library (`cel.lib.ext.network`), matching `cel-go`'s
+// Type declarations, opaque types, compile-time literal validator, runtime
+// bindings, and `net.IP` opaque value registration for the CEL network
+// extension library (`cel.lib.ext.network`), matching `cel-go`'s
 // `ext.Network()` semantics.
 //
 // IP addresses and CIDR prefixes are parsed strictly: leading zeros, IPv6 zone
@@ -57,10 +58,19 @@
 #ifndef THIRD_PARTY_CEL_CPP_EXTENSIONS_NETWORK_EXT_H_
 #define THIRD_PARTY_CEL_CPP_EXTENSIONS_NETWORK_EXT_H_
 
+#include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "checker/type_checker_builder.h"
 #include "common/type.h"
+#include "common/value.h"
 #include "compiler/compiler.h"
+#include "runtime/runtime_builder.h"
+#include "runtime/runtime_options.h"
 #include "validator/validator.h"
+#include "google/protobuf/arena.h"
 
 namespace cel::extensions {
 
@@ -88,6 +98,32 @@ CompilerLibrary NetworkCompilerLibrary(
 // this explicitly via
 // `CompilerBuilder::GetValidator().AddValidation(NetworkValidator())`.
 const Validation& NetworkValidator();
+
+// Registers the pure-string and `net.IP` network extension runtime functions
+// and the `net.IP` type with `builder`.
+//
+// Requires `options.enable_qualified_type_identifiers` and
+// `options.enable_heterogeneous_equality` to be enabled. Parse-only
+// (unchecked) evaluation of `ip.isCanonical(...)` and `net.IP` type
+// identifiers also requires
+// `EnableReferenceResolver(builder, ReferenceResolverEnabled::kAlways)`.
+absl::Status RegisterNetworkFunctions(
+    RuntimeBuilder& builder, const RuntimeOptions& options,
+    int version = kNetworkExtensionLatestVersion);
+
+// Parses `ip` and creates an arena-allocated `net.IP` opaque value suitable
+// for binding into `cel::Activation`. `arena` must be non-null and must
+// outlive the returned `OpaqueValue` and any copies of it.
+//
+// The underlying C++ IP representation is intentionally hidden from clients
+// behind `cel::OpaqueValue` to avoid exposing a dependency on an internal
+// representation for now (until a standard Abseil IP representation is
+// available).
+// TODO(b/587502954): Provide an accessor that writes out a `net.IP`
+// `cel::Value` to a string or byte representation.
+absl::StatusOr<OpaqueValue> CreateNetIpValue(absl::string_view ip,
+                                             google::protobuf::Arena* absl_nonnull arena
+                                                 ABSL_ATTRIBUTE_LIFETIME_BOUND);
 
 }  // namespace cel::extensions
 

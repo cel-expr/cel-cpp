@@ -19,8 +19,11 @@
 #include <utility>
 #include <vector>
 
+#include "cel/expr/syntax.pb.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord_test_helpers.h"
 #include "absl/strings/string_view.h"
 #include "checker/standard_library.h"
 #include "checker/validation_result.h"
@@ -28,30 +31,75 @@
 #include "common/decl.h"
 #include "common/source.h"
 #include "common/type.h"
+#include "common/value.h"
+#include "common/value_testing.h"
 #include "compiler/compiler.h"
 #include "compiler/compiler_factory.h"
+#include "compiler/optional.h"
+#include "extensions/protobuf/runtime_adapter.h"
 #include "internal/status_macros.h"
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
+#include "internal/testing_message_factory.h"
+#include "parser/parser.h"
+#include "runtime/activation.h"
+#include "runtime/constant_folding.h"
+#include "runtime/optional_types.h"
+#include "runtime/reference_resolver.h"
+#include "runtime/runtime.h"
+#include "runtime/runtime_builder.h"
+#include "runtime/runtime_options.h"
+#include "runtime/standard_runtime_builder_factory.h"
 #include "validator/validator.h"
+#include "google/protobuf/arena.h"
 
 namespace cel::extensions {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::cel::test::BoolValueIs;
+using ::cel::test::ErrorValueIs;
+using ::cel::test::IntValueIs;
+using ::cel::test::StringValueIs;
+using ::cel::test::ValueMatcher;
+using ::google::api::expr::parser::Parse;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::TestWithParam;
 using ::testing::ValuesIn;
 
 absl::StatusOr<std::unique_ptr<Compiler>> CreateTestCompiler(
-    int version = kNetworkExtensionLatestVersion) {
+    int version = kNetworkExtensionLatestVersion,
+    bool enable_optional = false) {
   CEL_ASSIGN_OR_RETURN(
       std::unique_ptr<CompilerBuilder> builder,
       NewCompilerBuilder(internal::GetTestingDescriptorPool()));
   CEL_RETURN_IF_ERROR(builder->AddLibrary(StandardCheckerLibrary()));
+  if (enable_optional) {
+    CEL_RETURN_IF_ERROR(builder->AddLibrary(OptionalCompilerLibrary()));
+  }
   CEL_RETURN_IF_ERROR(builder->AddLibrary(NetworkCompilerLibrary(version)));
   return std::move(*builder).Build();
+}
+
+absl::StatusOr<std::unique_ptr<const Runtime>> CreateTestRuntime(
+    int version = kNetworkExtensionLatestVersion,
+    bool enable_constant_folding = false) {
+  RuntimeOptions options;
+  options.enable_qualified_type_identifiers = true;
+  CEL_ASSIGN_OR_RETURN(RuntimeBuilder builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  if (enable_constant_folding) {
+    CEL_RETURN_IF_ERROR(EnableConstantFolding(builder));
+  }
+  CEL_RETURN_IF_ERROR(
+      EnableReferenceResolver(builder, ReferenceResolverEnabled::kAlways));
+  CEL_RETURN_IF_ERROR(EnableOptionalTypes(builder));
+  CEL_RETURN_IF_ERROR(RegisterNetworkFunctions(builder, options, version));
+  return std::move(builder).Build();
 }
 
 TEST(NetworkExtTest, TypeNamesAndIds) {
@@ -187,6 +235,318 @@ TEST(NetworkExtValidatorRawAstTest, IgnoresNonStringAndMemberCalls) {
   EXPECT_TRUE(output.valid);
   EXPECT_THAT(output.issues, IsEmpty());
 }
+
+TEST(NetworkExtTest, VersionedRegistration) {
+  for (int version : {0, kNetworkExtensionLatestVersion}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                         CreateTestCompiler(version));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
+                         CreateTestRuntime(version));
+    ASSERT_OK_AND_ASSIGN(
+        ValidationResult validation_result,
+        compiler->Compile("isIP('10.1.2.3') && ip('10.1.2.3').family() == 4"));
+    ASSERT_TRUE(validation_result.IsValid()) << validation_result.FormatError();
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                         validation_result.ReleaseAst());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                         runtime->CreateProgram(std::move(ast)));
+    google::protobuf::Arena arena;
+    Activation activation;
+    EXPECT_THAT(program->Evaluate(&arena, activation),
+                IsOkAndHolds(BoolValueIs(true)));
+  }
+}
+
+TEST(NetworkExtTest, BuildFailsWithoutQualifiedTypeIdentifiers) {
+  RuntimeOptions options;
+  options.enable_qualified_type_identifiers = false;
+
+  ASSERT_OK_AND_ASSIGN(RuntimeBuilder builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  EXPECT_THAT(RegisterNetworkFunctions(builder, options),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("enable_qualified_type_identifiers")));
+}
+
+TEST(NetworkExtTest, BuildFailsWithoutHeterogeneousEquality) {
+  RuntimeOptions options;
+  options.enable_qualified_type_identifiers = true;
+  // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+  options.enable_heterogeneous_equality = false;
+
+  ASSERT_OK_AND_ASSIGN(RuntimeBuilder builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  EXPECT_THAT(RegisterNetworkFunctions(builder, options),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("enable_heterogeneous_equality")));
+}
+
+TEST(NetworkExtTest, StringConversionDisabled) {
+  RuntimeOptions options;
+  options.enable_qualified_type_identifiers = true;
+  options.enable_string_conversion = false;
+
+  ASSERT_OK_AND_ASSIGN(RuntimeBuilder builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  ASSERT_THAT(RegisterNetworkFunctions(builder, options), IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
+                       std::move(builder).Build());
+
+  ASSERT_OK_AND_ASSIGN(cel::expr::ParsedExpr parsed,
+                       Parse("string(ip('192.168.0.1'))"));
+  EXPECT_THAT(ProtobufRuntimeAdapter::CreateProgram(*runtime, parsed),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(NetworkExtTest, OpaqueValueInterfaceCloningAndConstantFolding) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                       CreateTestCompiler());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
+                       CreateTestRuntime(kNetworkExtensionLatestVersion,
+                                         /*enable_constant_folding=*/true));
+
+  auto compile_program = [&](absl::string_view expr_str)
+      -> absl::StatusOr<std::unique_ptr<Program>> {
+    CEL_ASSIGN_OR_RETURN(ValidationResult validation_result,
+                         compiler->Compile(expr_str));
+    if (!validation_result.IsValid()) {
+      return absl::InvalidArgumentError(validation_result.FormatError());
+    }
+    CEL_ASSIGN_OR_RETURN(std::unique_ptr<Ast> ast,
+                         validation_result.ReleaseAst());
+    return runtime->CreateProgram(std::move(ast));
+  };
+
+  google::protobuf::Arena arena1;
+  google::protobuf::Arena arena2;
+  Activation activation;
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> ip_program,
+                       compile_program("ip('2001:0DB8::1')"));
+  ASSERT_OK_AND_ASSIGN(Value ip_val, ip_program->Evaluate(&arena1, activation));
+  ASSERT_TRUE(ip_val.IsOpaque());
+  EXPECT_EQ(ip_val.DebugString(), "2001:db8::1");
+  EXPECT_EQ(ip_val.GetTypeName(), "net.IP");
+  EXPECT_EQ(ip_val.GetOpaque().GetRuntimeType(), NetIpType());
+
+  OpaqueValue cloned_ip = ip_val.GetOpaque().Clone(&arena2);
+  EXPECT_EQ(cloned_ip.DebugString(), "2001:db8::1");
+  EXPECT_EQ(cloned_ip.GetTypeName(), "net.IP");
+  EXPECT_EQ(cloned_ip.GetRuntimeType(), NetIpType());
+
+  EXPECT_THAT(ip_val.Equal(cloned_ip, internal::GetTestingDescriptorPool(),
+                           internal::GetTestingMessageFactory(), &arena2),
+              IsOkAndHolds(BoolValueIs(true)));
+}
+
+TEST(NetworkExtTest, FragmentedCordStringValues) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CompilerBuilder> builder,
+      NewCompilerBuilder(internal::GetTestingDescriptorPool()));
+  ASSERT_THAT(builder->AddLibrary(StandardCheckerLibrary()), IsOk());
+  ASSERT_THAT(builder->AddLibrary(NetworkCompilerLibrary()), IsOk());
+  ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(
+                  MakeVariableDecl("ip_var", StringType())),
+              IsOk());
+  ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(
+                  MakeVariableDecl("cidr_var", StringType())),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                       std::move(*builder).Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
+                       CreateTestRuntime());
+
+  const std::string expr =
+      "isIP(ip_var) && isCIDR(cidr_var) && ip.isCanonical(ip_var) && "
+      "string(ip(ip_var)) == '2001:db8::1'";
+
+  ASSERT_OK_AND_ASSIGN(ValidationResult validation_result,
+                       compiler->Compile(expr));
+  ASSERT_TRUE(validation_result.IsValid()) << validation_result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                       validation_result.ReleaseAst());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  Activation activation;
+  activation.InsertOrAssignValue(
+      "ip_var",
+      StringValue::From(absl::MakeFragmentedCord({"2001:", "db8", "::", "1"}),
+                        &arena));
+  activation.InsertOrAssignValue(
+      "cidr_var",
+      StringValue::From(absl::MakeFragmentedCord({"2001:db", "8::/", "32"}),
+                        &arena));
+
+  EXPECT_THAT(program->Evaluate(&arena, activation),
+              IsOkAndHolds(BoolValueIs(true)));
+}
+
+TEST(NetworkExtTest, HostBoundNetIpValue) {
+  google::protobuf::Arena arena;
+  google::protobuf::Arena* null_arena = nullptr;
+  EXPECT_THAT(CreateNetIpValue("192.168.1.42", null_arena),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(CreateNetIpValue("invalid", &arena),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ASSERT_OK_AND_ASSIGN(OpaqueValue client_ip,
+                       CreateNetIpValue("192.168.1.42", &arena));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CompilerBuilder> builder,
+      NewCompilerBuilder(internal::GetTestingDescriptorPool()));
+  ASSERT_THAT(builder->AddLibrary(StandardCheckerLibrary()), IsOk());
+  ASSERT_THAT(builder->AddLibrary(NetworkCompilerLibrary()), IsOk());
+  ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(
+                  MakeVariableDecl("client_ip", NetIpType())),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                       std::move(*builder).Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
+                       CreateTestRuntime());
+
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult validation_result,
+      compiler->Compile(
+          "client_ip.family() == 4 && string(client_ip) == '192.168.1.42'"));
+  ASSERT_TRUE(validation_result.IsValid()) << validation_result.FormatError();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                       validation_result.ReleaseAst());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  Activation activation;
+  activation.InsertOrAssignValue("client_ip", client_ip);
+  EXPECT_THAT(program->Evaluate(&arena, activation),
+              IsOkAndHolds(BoolValueIs(true)));
+}
+
+struct NetworkEvalCase {
+  std::string expr;
+  ValueMatcher expected;
+  bool test_checked = true;
+};
+
+class NetworkExtEvalTest : public TestWithParam<NetworkEvalCase> {
+ public:
+  void SetUp() override {
+    ASSERT_OK_AND_ASSIGN(compiler_,
+                         CreateTestCompiler(kNetworkExtensionLatestVersion,
+                                            /*enable_optional=*/true));
+    ASSERT_OK_AND_ASSIGN(runtime_, CreateTestRuntime());
+  }
+
+  absl::StatusOr<Value> EvalChecked(absl::string_view expr_str) {
+    CEL_ASSIGN_OR_RETURN(ValidationResult validation_result,
+                         compiler_->Compile(expr_str));
+    if (!validation_result.IsValid()) {
+      return absl::InvalidArgumentError(validation_result.FormatError());
+    }
+    CEL_ASSIGN_OR_RETURN(std::unique_ptr<cel::Ast> ast,
+                         validation_result.ReleaseAst());
+    CEL_ASSIGN_OR_RETURN(std::unique_ptr<cel::Program> program,
+                         runtime_->CreateProgram(std::move(ast)));
+    Activation activation;
+    return program->Evaluate(&arena_, activation);
+  }
+
+  absl::StatusOr<Value> EvalParseOnly(absl::string_view expr_str) {
+    CEL_ASSIGN_OR_RETURN(cel::expr::ParsedExpr parsed_expr,
+                         Parse(expr_str));
+    CEL_ASSIGN_OR_RETURN(
+        std::unique_ptr<cel::Program> program,
+        ProtobufRuntimeAdapter::CreateProgram(*runtime_, parsed_expr));
+    Activation activation;
+    return program->Evaluate(&arena_, activation);
+  }
+
+ protected:
+  google::protobuf::Arena arena_;
+  std::unique_ptr<Compiler> compiler_;
+  std::unique_ptr<const Runtime> runtime_;
+};
+
+TEST_P(NetworkExtEvalTest, CheckedAndParseOnly) {
+  const NetworkEvalCase& test_case = GetParam();
+  if (test_case.test_checked) {
+    EXPECT_THAT(EvalChecked(test_case.expr), IsOkAndHolds(test_case.expected))
+        << "checked: " << test_case.expr;
+  }
+  EXPECT_THAT(EvalParseOnly(test_case.expr), IsOkAndHolds(test_case.expected))
+      << "parse-only: " << test_case.expr;
+}
+
+ValueMatcher InvalidArgError(absl::string_view substr) {
+  return ErrorValueIs(
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(substr)));
+}
+
+ValueMatcher NoMatchingOverloadError() {
+  return ErrorValueIs(
+      StatusIs(absl::StatusCode::kUnknown, HasSubstr("No matching overloads")));
+}
+
+std::vector<NetworkEvalCase> NetworkEvalCases() {
+  return {
+      // IPv4 parsing, string formatting, type, and predicates.
+      {"string(ip('192.168.0.1'))", StringValueIs("192.168.0.1")},
+      {"string(ip('0.0.0.0'))", StringValueIs("0.0.0.0")},
+      {"type(ip('192.168.0.1')) == net.IP", BoolValueIs(true)},
+      {"ip('192.168.0.1').family()", IntValueIs(4)},
+      {"ip('0.0.0.0').isUnspecified()", BoolValueIs(true)},
+      {"ip('127.0.0.1').isUnspecified()", BoolValueIs(false)},
+      {"ip('127.0.0.1').isLoopback()", BoolValueIs(true)},
+      {"ip('1.2.3.4').isLoopback()", BoolValueIs(false)},
+      {"ip('169.254.169.254').isLinkLocalUnicast()", BoolValueIs(true)},
+      {"ip('192.168.0.1').isLinkLocalUnicast()", BoolValueIs(false)},
+      {"ip('224.0.0.1').isLinkLocalMulticast()", BoolValueIs(true)},
+      {"ip('224.0.1.1').isLinkLocalMulticast()", BoolValueIs(false)},
+      {"ip('8.8.8.8').isGlobalUnicast()", BoolValueIs(true)},
+      {"ip('255.255.255.255').isGlobalUnicast()", BoolValueIs(false)},
+
+      // IPv6 parsing, RFC 5952 formatting, and predicates.
+      {"string(ip('2001:0DB8:0000:0000:0008:0800:200C:417A'))",
+       StringValueIs("2001:db8::8:800:200c:417a")},
+      {"ip('2001:db8::68').family()", IntValueIs(6)},
+      {"ip('::').isUnspecified()", BoolValueIs(true)},
+      {"ip('::1').isLoopback()", BoolValueIs(true)},
+      {"ip('fe80::1').isLinkLocalUnicast()", BoolValueIs(true)},
+      {"ip('ff02::1').isLinkLocalMulticast()", BoolValueIs(true)},
+      {"ip('2001:db8::abcd').isGlobalUnicast()", BoolValueIs(true)},
+
+      // isIP / isCIDR / ip.isCanonical.
+      {"isIP('192.168.0.1')", BoolValueIs(true)},
+      {"isIP('01.2.3.4')", BoolValueIs(false)},
+      {"isIP('::ffff:192.168.0.1')", BoolValueIs(false)},
+      {"isCIDR('2001:db8::/32')", BoolValueIs(true)},
+      {"isCIDR('192.168.0.0/08')", BoolValueIs(false)},
+      {"ip.isCanonical('2001:db8::68')", BoolValueIs(true)},
+      {"ip.isCanonical('2001:DB8::68')", BoolValueIs(false)},
+
+      // Equality, inequality, & heterogeneous equality.
+      {"ip('2001:db8::1') == ip('2001:DB8::1')", BoolValueIs(true)},
+      {"ip('2001:db8::1') != ip('2001:db8::2')", BoolValueIs(true)},
+      {"dyn(ip('192.168.0.1')) == optional.of(1)", BoolValueIs(false)},
+
+      // Runtime parse error propagation across all string-parsing functions.
+      {"ip('invalid')", InvalidArgError("parse error")},
+      {"ip.isCanonical('127.0.0.1.0')", InvalidArgError("parse error")},
+
+      // Parse-only runtime overload safety for wrong opaque types.
+      {"string(optional.none())", NoMatchingOverloadError(),
+       /*test_checked=*/false},
+      {"optional.none().family()", NoMatchingOverloadError(),
+       /*test_checked=*/false},
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(NetworkExtEvalTest, NetworkExtEvalTest,
+                         ValuesIn(NetworkEvalCases()));
 
 }  // namespace
 }  // namespace cel::extensions
