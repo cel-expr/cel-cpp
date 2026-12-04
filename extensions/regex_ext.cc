@@ -15,7 +15,9 @@
 #include "extensions/regex_ext.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -37,6 +39,7 @@
 #include "internal/casts.h"
 #include "internal/re2_options.h"
 #include "internal/status_macros.h"
+#include "internal/utf8.h"
 #include "runtime/function_adapter.h"
 #include "runtime/function_registry.h"
 #include "runtime/internal/runtime_friend_access.h"
@@ -110,29 +113,33 @@ Value ExtractAll(int regex_max_program_size, const StringValue& target,
   }
 
   auto builder = NewListValueBuilder(arena);
-  absl::string_view temp_target = target_view;
+  size_t pos = 0;
 
   // Space for the full match (\0) and the first capture group (\1).
   absl::string_view submatches[2];
   const int group_to_extract = (group_count == 1) ? 1 : 0;
 
-  while (re2.Match(temp_target, 0, temp_target.length(), RE2::UNANCHORED,
+  while (pos <= target_view.length() &&
+         re2.Match(target_view, pos, target_view.length(), RE2::UNANCHORED,
                    submatches, group_count + 1)) {
     const absl::string_view& full_match = submatches[0];
     const absl::string_view& desired_capture = submatches[group_to_extract];
+    const size_t match_end =
+        static_cast<size_t>(full_match.data() - target_view.data()) +
+        full_match.length();
 
-    // Avoid infinite loops on zero-length matches
+    // Avoid infinite loops on zero-length matches.
     if (full_match.empty()) {
-      if (temp_target.empty()) {
+      if (match_end >= target_view.length()) {
         break;
       }
-      temp_target.remove_prefix(1);
+      pos = match_end + cel::internal::Utf8Decode(target_view.substr(match_end),
+                                                  /*code_point=*/nullptr);
       continue;
     }
 
     if (group_count == 1 && desired_capture.empty()) {
-      temp_target.remove_prefix(full_match.data() - temp_target.data() +
-                                full_match.length());
+      pos = match_end;
       continue;
     }
 
@@ -141,8 +148,7 @@ Value ExtractAll(int regex_max_program_size, const StringValue& target,
     if (!status.ok()) {
       return ErrorValue::From(status, arena);
     }
-    temp_target.remove_prefix(full_match.data() - temp_target.data() +
-                              full_match.length());
+    pos = match_end;
   }
 
   return std::move(*builder).Build();
@@ -210,18 +216,39 @@ Value ReplaceN(int regex_max_program_size, const StringValue& target,
   }
 
   std::string output;
-  absl::string_view temp_target = target_view;
-  int replaced_count = 0;
+  size_t pos = 0;
+  std::optional<size_t> last_end;
+  int64_t replaced_count = 0;
   // RE2's Rewrite only supports substitutions for groups \0 through \9.
   absl::string_view match[10];
-  int nmatch = std::min(9, re2.NumberOfCapturingGroups()) + 1;
+  const int nmatch = std::min(9, re2.NumberOfCapturingGroups()) + 1;
 
-  while (replaced_count < count &&
-         re2.Match(temp_target, 0, temp_target.length(), RE2::UNANCHORED, match,
-                   nmatch)) {
-    absl::string_view full_match = match[0];
+  while (replaced_count < count && pos <= target_view.length() &&
+         re2.Match(target_view, pos, target_view.length(), RE2::UNANCHORED,
+                   match, nmatch)) {
+    const absl::string_view full_match = match[0];
+    const size_t match_start =
+        static_cast<size_t>(full_match.data() - target_view.data());
+    const size_t match_end = match_start + full_match.length();
 
-    output.append(temp_target.data(), full_match.data() - temp_target.data());
+    if (pos < match_start) {
+      output.append(target_view, pos, match_start - pos);
+    }
+
+    if (last_end.has_value() && match_start == *last_end &&
+        full_match.empty()) {
+      // Disallow an empty match immediately following the previous match:
+      // advance past one UTF-8 code point without rewriting or counting it
+      // (matching RE2::GlobalReplace behavior).
+      if (pos >= target_view.length()) {
+        break;
+      }
+      const size_t code_units = cel::internal::Utf8Decode(
+          target_view.substr(pos), /*code_point=*/nullptr);
+      output.append(target_view, pos, code_units);
+      pos += code_units;
+      continue;
+    }
 
     if (!re2.Rewrite(&output, replacement_view, match, nmatch)) {
       // This should ideally not happen given CheckRewriteString passed
@@ -229,12 +256,14 @@ Value ReplaceN(int regex_max_program_size, const StringValue& target,
           absl::InternalError("rewrite failed unexpectedly"), arena);
     }
 
-    temp_target.remove_prefix(full_match.data() - temp_target.data() +
-                              full_match.length());
-    replaced_count++;
+    pos = match_end;
+    last_end = match_end;
+    ++replaced_count;
   }
 
-  output.append(temp_target.data(), temp_target.length());
+  if (pos < target_view.length()) {
+    output.append(target_view, pos);
+  }
 
   return StringValue::From(std::move(output), arena);
 }

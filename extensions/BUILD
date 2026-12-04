@@ -793,6 +793,7 @@ cc_library(
         "//internal:casts",
         "//internal:re2_options",
         "//internal:status_macros",
+        "//internal:utf8",
         "//runtime:function_adapter",
         "//runtime:function_registry",
         "//runtime:runtime_builder",
@@ -829,6 +830,7 @@ cc_test(
         "//eval/public:cel_expression",
         "//eval/public:cel_function_registry",
         "//eval/public:cel_options",
+        "//eval/public/testing:matchers",
         "//extensions/protobuf:runtime_adapter",
         "//internal:status_macros",
         "//internal:testing",
@@ -845,6 +847,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
         "@com_google_protobuf//:protobuf",
     ],
 )
