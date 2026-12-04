@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "cel/expr/syntax.pb.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -35,6 +36,7 @@
 #include "eval/public/cel_expression.h"
 #include "eval/public/cel_function_registry.h"
 #include "eval/public/cel_options.h"
+#include "eval/public/testing/matchers.h"
 #include "extensions/protobuf/runtime_adapter.h"
 #include "internal/status_macros.h"
 #include "internal/testing.h"
@@ -61,11 +63,14 @@ using ::cel::test::ErrorValueIs;
 using ::cel::test::OptionalValueIs;
 using ::cel::test::OptionalValueIsEmpty;
 using ::cel::test::StringValueIs;
+using ::cel::expr::ParsedExpr;
 using ::google::api::expr::parser::Parse;
+using ::google::api::expr::runtime::CelExpression;
 using ::google::api::expr::runtime::CelExpressionBuilder;
 using ::google::api::expr::runtime::CelFunctionRegistry;
 using ::google::api::expr::runtime::CreateCelExpressionBuilder;
 using ::google::api::expr::runtime::InterpreterOptions;
+using ::google::api::expr::runtime::test::IsCelString;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::SizeIs;
@@ -116,6 +121,31 @@ TEST(RegexExtTest, LegacyRuntimeSmokeTest) {
   ASSERT_EQ(result.ListOrDie()->size(), 1);
   ASSERT_TRUE(result.ListOrDie()->Get(&arena, 0).IsString());
   EXPECT_EQ(result.ListOrDie()->Get(&arena, 0).StringOrDie().value(), "world");
+}
+
+TEST(RegexExtTest, LegacyRuntimeReplaceZeroLengthMatch) {
+  InterpreterOptions options;
+  options.enable_regex = true;
+  options.enable_qualified_type_identifiers = true;
+  options.enable_qualified_identifier_rewrites = true;
+
+  std::unique_ptr<CelExpressionBuilder> builder =
+      CreateCelExpressionBuilder(internal::GetTestingDescriptorPool(),
+                                 /*message_factory=*/nullptr, options);
+
+  ASSERT_THAT(RegisterRegexExtensionFunctions(builder->GetRegistry(), options),
+              IsOk());
+
+  ASSERT_OK_AND_ASSIGN(
+      ParsedExpr expr,
+      Parse("regex.replace('abc', 'x*', 'Z', 9223372036854775807)"));
+  LegacyActivation activation;
+  google::protobuf::Arena arena;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CelExpression> program,
+      builder->CreateExpression(&expr.expr(), &expr.source_info()));
+  EXPECT_THAT(program->Evaluate(activation, &arena),
+              IsOkAndHolds(IsCelString("ZaZbZcZ")));
 }
 
 TEST(RegexExtTest, DoesNotRegisterExtractForLegacy) {
@@ -362,6 +392,50 @@ std::vector<RegexExtTestCase> regexTestCases() {
        R"(regex.replace('123456789ABC',
        '(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\w)(\\w)(\\w)',
        r'\1-\9-X', 1) == '1-9-X')"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'x*', 'Z', 10) == 'ZaZbZcZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'x*', 'Z', 9223372036854775807) == 'ZaZbZcZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'x*', '', 9223372036854775807) == 'abc'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', '(?:)', 'Z', 9223372036854775807) == 'ZaZbZcZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'x*', 'Z', -9223372036854775808) == 'ZaZbZcZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'x*', 'Z', 1) == 'Zabc'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'x*', 'Z', 2) == 'ZaZbc'"},
+      {EvaluationType::kBoolTrue, "regex.replace('', 'x*', 'Z', 10) == 'Z'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('', 'x*', 'Z', 9223372036854775807) == 'Z'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'a*', 'Z', 10) == 'ZbZcZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'b*', 'Z', 10) == 'ZaZcZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'c?$', 'Z', 10) == 'abZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', 'a*', 'Z', 10) == regex.replace('abc', 'a*', "
+       "'Z')"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', '^', 'start_', 10) == 'start_abc'"},
+      {EvaluationType::kBoolTrue, "regex.replace('aa', '^a', 'X', 10) == 'Xa'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('abc', '$', '_end', 2) == 'abc_end'"},
+      {EvaluationType::kBoolTrue,
+       R"(regex.replace('a-b', r'\b', '|', 10) == '|a|-|b|')"},
+      {EvaluationType::kBoolTrue,
+       R"(regex.replace('a-b', r'\b', '|', 2) == '|a|-b')"},
+      {EvaluationType::kBoolTrue,
+       R"(regex.replace('hello', r'\b\w', 'X', 10) == 'Xello')"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('a😀b', 'x*', 'Z', 10) == 'ZaZ😀ZbZ'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('héllo', 'x*', '-', 3) == '-h-é-llo'"},
+      {EvaluationType::kBoolTrue,
+       "regex.replace('a😀b', 'x*', 'Z', 9223372036854775807) == "
+       "regex.replace('a😀b', 'x*', 'Z')"},
 
       // Static Errors
       {EvaluationType::kUnknownStaticError, "regex.replace('abc', '^', 1)",
