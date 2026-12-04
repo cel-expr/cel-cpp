@@ -14,13 +14,10 @@
 
 #include "extensions/network_ext.h"
 
-#include <cstdint>
 #include <string>
 #include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/base/no_destructor.h"
-#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -31,26 +28,13 @@
 #include "common/constant.h"
 #include "common/decl.h"
 #include "common/expr.h"
-#include "common/native_type.h"
 #include "common/navigable_ast.h"
 #include "common/standard_definitions.h"
 #include "common/type.h"
-#include "common/typeinfo.h"
-#include "common/value.h"
 #include "compiler/compiler.h"
 #include "internal/network_addr.h"
 #include "internal/status_macros.h"
-#include "runtime/function.h"
-#include "runtime/function_adapter.h"
-#include "runtime/function_registry.h"
-#include "runtime/internal/errors.h"
-#include "runtime/runtime_builder.h"
-#include "runtime/runtime_options.h"
-#include "runtime/type_registry.h"
 #include "validator/validator.h"
-#include "google/protobuf/arena.h"
-#include "google/protobuf/descriptor.h"
-#include "google/protobuf/message.h"
 
 namespace cel::extensions {
 namespace {
@@ -195,141 +179,6 @@ bool ValidateNetworkLiterals(ValidationContext& context) {
   return valid;
 }
 
-struct IpOpaqueTraits {
-  using Rep = internal::IpAddr;
-  static absl::string_view TypeName() { return kNetIpTypeName; }
-  static OpaqueType RuntimeType() { return NetIpType(); }
-};
-
-template <typename Traits>
-class NetworkOpaqueValue final : public OpaqueValueInterface {
- public:
-  using Rep = typename Traits::Rep;
-
-  explicit NetworkOpaqueValue(const Rep& rep) : rep_(rep) {}
-
-  static const Rep* absl_nullable Unwrap(const OpaqueValue& val) {
-    if (val.GetTypeId() != cel::TypeId<NetworkOpaqueValue<Traits>>() ||
-        val.interface() == nullptr) {
-      return nullptr;
-    }
-    const auto* self =
-        static_cast<const NetworkOpaqueValue<Traits>*>(val.interface());
-    return &self->rep_;
-  }
-
-  static OpaqueValue Make(const Rep& rep, google::protobuf::Arena* absl_nonnull arena) {
-    return OpaqueValue(
-        google::protobuf::Arena::Create<NetworkOpaqueValue<Traits>>(arena, rep), arena);
-  }
-
- private:
-  std::string DebugString() const override { return rep_.ToCanonicalString(); }
-
-  absl::string_view GetTypeName() const override { return Traits::TypeName(); }
-
-  OpaqueType GetRuntimeType() const override { return Traits::RuntimeType(); }
-
-  absl::Status Equal(
-      const OpaqueValue& other,
-      const google::protobuf::DescriptorPool* absl_nonnull /*descriptor_pool*/,
-      google::protobuf::MessageFactory* absl_nonnull /*message_factory*/,
-      google::protobuf::Arena* absl_nonnull /*arena*/,
-      Value* absl_nonnull result) const override {
-    const Rep* other_rep = Unwrap(other);
-    *result = BoolValue(other_rep != nullptr && rep_ == *other_rep);
-    return absl::OkStatus();
-  }
-
-  OpaqueValue Clone(google::protobuf::Arena* absl_nonnull arena) const override {
-    return Make(rep_, arena);
-  }
-
-  NativeTypeId GetNativeTypeId() const override {
-    return cel::TypeId<NetworkOpaqueValue<Traits>>();
-  }
-
-  Rep rep_;
-};
-
-using IpOpaqueValue = NetworkOpaqueValue<IpOpaqueTraits>;
-
-Value NoMatchingOverload(absl::string_view fn,
-                         google::protobuf::Arena* absl_nonnull arena) {
-  return ErrorValue::From(runtime_internal::CreateNoMatchingOverloadError(fn),
-                          arena);
-}
-
-template <typename Traits, typename Fn>
-absl::Status RegisterOpaqueUnaryMember(FunctionRegistry& registry,
-                                       absl::string_view fn_name, Fn fn) {
-  return UnaryFunctionAdapter<Value, const OpaqueValue&>::
-      RegisterMemberOverload(
-          fn_name,
-          [fn_name = std::string(fn_name), fn = std::move(fn)](
-              const OpaqueValue& val,
-              const Function::InvokeContext& context) -> Value {
-            const auto* rep = NetworkOpaqueValue<Traits>::Unwrap(val);
-            if (rep == nullptr) {
-              return NoMatchingOverload(fn_name, context.arena());
-            }
-            return fn(*rep, context.arena());
-          },
-          registry);
-}
-
-absl::StatusOr<internal::IpAddr> ParseIpValue(const StringValue& raw) {
-  std::string scratch;
-  return internal::ParseIp(raw.ToStringView(&scratch));
-}
-
-absl::StatusOr<internal::CidrPrefix> ParseCidrValue(const StringValue& raw) {
-  std::string scratch;
-  return internal::ParseCidr(raw.ToStringView(&scratch));
-}
-
-Value IpFromString(const StringValue& raw,
-                   const Function::InvokeContext& context) {
-  CEL_ASSIGN_OR_RETURN(internal::IpAddr ip, ParseIpValue(raw),
-                       _.With(ErrorValueReturn(context.arena())));
-  return IpOpaqueValue::Make(ip, context.arena());
-}
-
-// TODO(b/587502954): Dispatch opaque overloads by overload ID.
-Value StringFromOpaque(const OpaqueValue& val,
-                       const Function::InvokeContext& context) {
-  if (const internal::IpAddr* ip = IpOpaqueValue::Unwrap(val); ip != nullptr) {
-    return StringValue::From(ip->ToCanonicalString(), context.arena());
-  }
-  return NoMatchingOverload(StandardFunctions::kString, context.arena());
-}
-
-bool IsIpString(const StringValue& raw) { return ParseIpValue(raw).ok(); }
-
-bool IsCidrString(const StringValue& raw) { return ParseCidrValue(raw).ok(); }
-
-Value IpIsCanonicalString(const StringValue& raw,
-                          const Function::InvokeContext& context) {
-  std::string scratch;
-  absl::string_view raw_view = raw.ToStringView(&scratch);
-  CEL_ASSIGN_OR_RETURN(internal::IpAddr ip, internal::ParseIp(raw_view),
-                       _.With(ErrorValueReturn(context.arena())));
-  return BoolValue(ip.ToCanonicalString() == raw_view);
-}
-
-absl::Status RegisterStringNetworkFunctions(FunctionRegistry& registry) {
-  CEL_RETURN_IF_ERROR(
-      (UnaryFunctionAdapter<bool, const StringValue&>::RegisterGlobalOverload(
-          "isIP", &IsIpString, registry)));
-  CEL_RETURN_IF_ERROR(
-      (UnaryFunctionAdapter<bool, const StringValue&>::RegisterGlobalOverload(
-          "isCIDR", &IsCidrString, registry)));
-  CEL_RETURN_IF_ERROR(
-      (UnaryFunctionAdapter<Value, const StringValue&>::RegisterGlobalOverload(
-          "ip.isCanonical", &IpIsCanonicalString, registry)));
-  return absl::OkStatus();
-}
-
 }  // namespace
 
 OpaqueType NetIpType() {
@@ -358,79 +207,6 @@ const Validation& NetworkValidator() {
   static const absl::NoDestructor<Validation> kInstance(
       &ValidateNetworkLiterals, kNetworkValidatorId);
   return *kInstance;
-}
-
-absl::Status RegisterNetworkFunctions(RuntimeBuilder& builder,
-                                      const RuntimeOptions& options,
-                                      int /*version*/) {
-  // Versions 0 and 1 expose the same initial function set.
-  if (!options.enable_qualified_type_identifiers) {
-    return absl::FailedPreconditionError(
-        "network_ext requires "
-        "RuntimeOptions.enable_qualified_type_identifiers");
-  }
-  // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
-  if (!options.enable_heterogeneous_equality) {
-    return absl::FailedPreconditionError(
-        "network_ext requires RuntimeOptions.enable_heterogeneous_equality");
-  }
-
-  CEL_RETURN_IF_ERROR(builder.type_registry().RegisterType(NetIpType()));
-
-  FunctionRegistry& registry = builder.function_registry();
-  CEL_RETURN_IF_ERROR(RegisterStringNetworkFunctions(registry));
-
-  CEL_RETURN_IF_ERROR(
-      (UnaryFunctionAdapter<Value, const StringValue&>::RegisterGlobalOverload(
-          "ip", &IpFromString, registry)));
-  if (options.enable_string_conversion) {
-    CEL_RETURN_IF_ERROR((
-        UnaryFunctionAdapter<Value, const OpaqueValue&>::RegisterGlobalOverload(
-            StandardFunctions::kString, &StringFromOpaque, registry)));
-  }
-
-  CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "family",
-      [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
-        return IntValue(static_cast<int64_t>(ip.family()));
-      }));
-  CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isUnspecified",
-      [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
-        return BoolValue(ip.IsUnspecified());
-      }));
-  CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isLoopback",
-      [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
-        return BoolValue(ip.IsLoopback());
-      }));
-  CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isGlobalUnicast",
-      [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
-        return BoolValue(ip.IsGlobalUnicast());
-      }));
-  CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isLinkLocalMulticast",
-      [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
-        return BoolValue(ip.IsLinkLocalMulticast());
-      }));
-  CEL_RETURN_IF_ERROR(RegisterOpaqueUnaryMember<IpOpaqueTraits>(
-      registry, "isLinkLocalUnicast",
-      [](const internal::IpAddr& ip, google::protobuf::Arena* absl_nonnull) {
-        return BoolValue(ip.IsLinkLocalUnicast());
-      }));
-
-  return absl::OkStatus();
-}
-
-absl::StatusOr<OpaqueValue> CreateNetIpValue(
-    absl::string_view ip,
-    google::protobuf::Arena* absl_nonnull arena ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  if (arena == nullptr) {
-    return absl::InvalidArgumentError("arena must not be null");
-  }
-  CEL_ASSIGN_OR_RETURN(internal::IpAddr parsed, internal::ParseIp(ip));
-  return IpOpaqueValue::Make(parsed, arena);
 }
 
 }  // namespace cel::extensions
