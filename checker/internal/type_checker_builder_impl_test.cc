@@ -25,7 +25,6 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 #include "checker/checker_options.h"
 #include "checker/internal/test_ast_helpers.h"
 #include "checker/type_checker.h"
@@ -707,6 +706,72 @@ TEST(TypeCheckerBuilderImplTest, MergeFunctionRejectsSameIdDifferentSignature) {
   ASSERT_THAT(builder.MergeFunction(fn_string), IsOk());
 
   EXPECT_THAT(builder.Build(), StatusIs(absl::StatusCode::kAlreadyExists));
+}
+
+class TestCustomTypeProvider : public cel::TypeIntrospector {
+ public:
+  TestCustomTypeProvider()
+      : custom_type_(OpaqueType(&arena_, "com.example.CustomType", {})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "com.example.CustomType") {
+      return custom_type_;
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type custom_type_;
+};
+
+TEST(TypeCheckerBuilderImplTest, AddTypeProviderSharedPtr) {
+  auto provider = std::make_shared<const TestCustomTypeProvider>();
+  auto builder1 = std::make_unique<TypeCheckerBuilderImpl>(
+      internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+  auto builder2 = std::make_unique<TypeCheckerBuilderImpl>(
+      internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+
+  TypeCheckerBuilder& interface1 = *builder1;
+  TypeCheckerBuilder& interface2 = *builder2;
+  interface1.AddTypeProvider(provider);
+  interface2.AddTypeProvider(provider);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker1,
+                       builder1->Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker2,
+                       builder2->Build());
+  builder1.reset();
+  builder2.reset();
+  provider.reset();
+
+  for (const TypeChecker* checker : {checker1.get(), checker2.get()}) {
+    ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("com.example.CustomType"));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                         checker->Check(std::move(ast)));
+    ASSERT_TRUE(result.IsValid()) << result.FormatError();
+    EXPECT_EQ(result.GetAst()->GetReturnType(),
+              TypeSpec(std::make_unique<TypeSpec>(
+                  AbstractType("com.example.CustomType", {}))));
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, AddTypeProviderUniquePtr) {
+  auto builder = std::make_unique<TypeCheckerBuilderImpl>(
+      internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+  TypeCheckerBuilder& interface = *builder;
+  interface.AddTypeProvider(std::make_unique<TestCustomTypeProvider>());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder->Build());
+  builder.reset();
+
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("com.example.CustomType"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, checker->Check(std::move(ast)));
+  ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_EQ(result.GetAst()->GetReturnType(),
+            TypeSpec(std::make_unique<TypeSpec>(
+                AbstractType("com.example.CustomType", {}))));
 }
 
 }  // namespace

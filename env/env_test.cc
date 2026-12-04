@@ -15,6 +15,7 @@
 #include "env/env.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "common/decl.h"
 #include "common/expr.h"
 #include "common/type.h"
+#include "common/type_introspector.h"
 #include "common/value.h"
 #include "compiler/compiler.h"
 #include "env/config.h"
@@ -55,6 +57,8 @@ namespace cel {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Property;
@@ -697,6 +701,493 @@ std::vector<FunctionConfigTestCase> GetFunctionConfigTestCases() {
 
 INSTANTIATE_TEST_SUITE_P(FunctionConfigTest, FunctionConfigTest,
                          ::testing::ValuesIn(GetFunctionConfigTestCases()));
+
+constexpr absl::string_view kTestAllTypes =
+    "cel.expr.conformance.proto3.TestAllTypes";
+
+// Resolves:
+// - `custom.Int` to `int`;
+// - `custom.Opaque` to an opaque type without type parameters;
+// - `custom.Parameterized` to `custom.Parameterized<~K, string>`;
+// - `cel.expr.conformance.proto3.TestAllTypes` to `int`, which must be shadowed
+//   by the protobuf message type of the same name;
+// - `custom.Error` to an internal error.
+//
+// The opaque types are allocated on an arena owned by
+// the introspector, so its types are only valid while it is alive.
+class CustomTypeIntrospector : public TypeIntrospector {
+ public:
+  CustomTypeIntrospector()
+      : custom_opaque_(OpaqueType(&arena_, "custom.Opaque", {})),
+        custom_param_(OpaqueType(&arena_, "custom.Parameterized",
+                                 {TypeParamType("K"), StringType()})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "custom.Int" || name == kTestAllTypes) {
+      return IntType();
+    }
+    if (name == "custom.Opaque") {
+      return custom_opaque_;
+    }
+    if (name == "custom.Parameterized") {
+      return custom_param_;
+    }
+    if (name == "custom.Error") {
+      return absl::InternalError("custom type lookup failed");
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type custom_opaque_;
+  Type custom_param_;
+};
+
+// Resolves:
+// - `custom.Int` to `string` (must be shadowed by `CustomTypeIntrospector`);
+// - `custom.Opaque` to `int` (must be shadowed by `CustomTypeIntrospector`);
+// - `secondary.String` to `string`;
+// - `secondary.Opaque` to an opaque type without type parameters;
+// - `secondary.Error` to an internal error.
+class SecondaryTypeIntrospector : public TypeIntrospector {
+ public:
+  SecondaryTypeIntrospector()
+      : secondary_opaque_(OpaqueType(&arena_, "secondary.Opaque", {})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "custom.Int") {
+      return StringType();
+    }
+    if (name == "custom.Opaque") {
+      return IntType();
+    }
+    if (name == "secondary.String") {
+      return StringType();
+    }
+    if (name == "secondary.Opaque") {
+      return secondary_opaque_;
+    }
+    if (name == "secondary.Error") {
+      return absl::InternalError("secondary type lookup failed");
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type secondary_opaque_;
+};
+
+Config::TypeInfo MakeTypeInfo(std::string name,
+                              std::vector<Config::TypeInfo> params = {}) {
+  return {.name = std::move(name), .params = std::move(params)};
+}
+
+Config::TypeInfo MakeTypeParam(std::string name) {
+  return {.name = std::move(name), .is_type_param = true};
+}
+
+TEST(TypeIntrospectorTest, CustomTypeIntrospectorChainedWithProtoTypes) {
+  auto custom_introspector = std::make_shared<CustomTypeIntrospector>();
+  std::unique_ptr<Compiler> compiler;
+  {
+    Env env;
+    env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+    Config config;
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "x", .type_info = MakeTypeInfo("custom.Int")}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "c", .type_info = MakeTypeInfo("custom.Opaque")}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "msg",
+                     .type_info = MakeTypeInfo(std::string(kTestAllTypes))}),
+                IsOk());
+    env.SetConfig(config);
+
+    EXPECT_THAT(env.GetTypeIntrospectors(), IsEmpty());
+    env.AddTypeIntrospector(custom_introspector);
+    EXPECT_THAT(env.GetTypeIntrospectors(), ElementsAre(custom_introspector));
+    ASSERT_OK_AND_ASSIGN(compiler, env.NewCompiler());
+  }
+  // Drop our reference so the compiler must keep `custom_introspector` alive.
+  custom_introspector.reset();
+
+  // `msg.single_int64` only type checks if `msg` resolves to the protobuf
+  // message type rather than to the custom `int` type of the same name.
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile("x + 1 == 2 && type(c) == custom.Opaque && "
+                        "msg.single_int64 == x"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+TEST(TypeIntrospectorTest, ProtoEnumResolvesToEnumType) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "e",
+                   .type_info = MakeTypeInfo(
+                       "cel.expr.conformance.proto3.TestAllTypes.NestedEnum")}),
+              IsOk());
+  ASSERT_THAT(config.AddFunctionConfig(
+                  {.name = "is_gar",
+                   .overload_configs = {{
+                       .overload_id = "is_gar_global_enum",
+                       .parameters = {MakeTypeInfo(
+                           "cel.expr.conformance.proto3.GlobalEnum")},
+                       .return_type = MakeTypeInfo("bool"),
+                   }}}),
+              IsOk());
+  env.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+
+  // Enum types are assignable to and from `int`, unlike the opaque types that
+  // enum names used to resolve to.
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile(
+          "e == cel.expr.conformance.proto3.TestAllTypes.NestedEnum.BAR && "
+          "e == 1 && is_gar(cel.expr.conformance.proto3.GlobalEnum.GAR) && "
+          "is_gar(1)"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+TEST(TypeIntrospectorTest, CustomTypesInFunctionDeclarations) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<CustomTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "c", .type_info = MakeTypeInfo("custom.Opaque")}),
+              IsOk());
+  ASSERT_THAT(config.AddFunctionConfig(
+                  {.name = "make_param",
+                   .overload_configs = {{
+                       .overload_id = "make_param_opaque_int",
+                       .parameters = {MakeTypeInfo("custom.Opaque"),
+                                      MakeTypeInfo("custom.Int")},
+                       .return_type = MakeTypeInfo(
+                           "custom.Parameterized",
+                           {MakeTypeInfo("int"), MakeTypeInfo("string")}),
+                   }}}),
+              IsOk());
+  // A type parameter at the use site matches a declared type parameter.
+  ASSERT_THAT(config.AddFunctionConfig(
+                  {.name = "param_key",
+                   .overload_configs = {{
+                       .overload_id = "param_key_parameterized",
+                       .parameters = {MakeTypeInfo(
+                           "custom.Parameterized",
+                           {MakeTypeParam("T"), MakeTypeInfo("string")})},
+                       .return_type = MakeTypeParam("T"),
+                   }}}),
+              IsOk());
+  env.SetConfig(config);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile("param_key(make_param(c, 1)) + 1 == 2"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+struct FunctionTypeErrorTestCase {
+  std::string test_name;
+  Config::FunctionOverloadConfig overload_config;
+  std::string expected_error;
+};
+
+using FunctionTypeErrorTest =
+    ::testing::TestWithParam<FunctionTypeErrorTestCase>;
+
+TEST_P(FunctionTypeErrorTest, ReportsErrorWithContext) {
+  const FunctionTypeErrorTestCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<CustomTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(
+                  {.name = "fn", .overload_configs = {param.overload_config}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                          HasSubstr(param.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FunctionTypeErrorTest, FunctionTypeErrorTest,
+    ValuesIn(std::vector<FunctionTypeErrorTestCase>{
+        {
+            .test_name = "MismatchedParameter",
+            .overload_config =
+                {
+                    .overload_id = "fn_bytes",
+                    .parameters = {MakeTypeInfo("int"),
+                                   MakeTypeInfo("custom.Parameterized",
+                                                {MakeTypeInfo("int"),
+                                                 MakeTypeInfo("bytes")})},
+                    .return_type = MakeTypeInfo("bool"),
+                },
+            .expected_error =
+                "function 'fn' overload 'fn_bytes' parameter 2: Type "
+                "'custom.Parameterized' expects type parameter 2 to be "
+                "'string', got 'bytes'",
+        },
+        {
+            .test_name = "MismatchedResult",
+            .overload_config =
+                {
+                    .overload_id = "fn_result",
+                    .return_type = MakeTypeInfo("custom.Parameterized"),
+                },
+            .expected_error =
+                "function 'fn' overload 'fn_result' result: Type "
+                "'custom.Parameterized' expects 2 type parameter(s), got 0",
+        },
+        {
+            // A type parameter at the use site does not match a declared
+            // concrete type parameter.
+            .test_name = "TypeParamForConcreteParameter",
+            .overload_config =
+                {
+                    .overload_id = "fn_type_param",
+                    .parameters = {MakeTypeInfo("custom.Parameterized",
+                                                {MakeTypeInfo("int"),
+                                                 MakeTypeParam("T")})},
+                    .return_type = MakeTypeInfo("bool"),
+                },
+            .expected_error =
+                "function 'fn' overload 'fn_type_param' parameter 1: Type "
+                "'custom.Parameterized' expects type parameter 2 to be "
+                "'string'",
+        },
+    }),
+    [](const ::testing::TestParamInfo<FunctionTypeErrorTestCase>& info) {
+      return info.param.test_name;
+    });
+
+struct VariableTypeTestCase {
+  std::string test_name;
+  Config::TypeInfo type_info;
+  // Empty if the type is expected to resolve successfully.
+  std::string expected_error;
+  absl::StatusCode expected_code = absl::StatusCode::kInvalidArgument;
+};
+
+using VariableTypeTest = ::testing::TestWithParam<VariableTypeTestCase>;
+
+TEST_P(VariableTypeTest, ResolvesVariableType) {
+  const VariableTypeTestCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<CustomTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(
+      config.AddVariableConfig({.name = "v", .type_info = param.type_info}),
+      IsOk());
+  env.SetConfig(config);
+
+  if (param.expected_error.empty()) {
+    EXPECT_THAT(env.NewCompiler(), IsOk());
+  } else {
+    EXPECT_THAT(env.NewCompiler(),
+                StatusIs(param.expected_code, HasSubstr(param.expected_error)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    VariableTypeTest, VariableTypeTest,
+    ValuesIn(std::vector<VariableTypeTestCase>{
+        {
+            .test_name = "ParameterizedMatchingParameters",
+            .type_info = MakeTypeInfo("custom.Parameterized",
+                                      {MakeTypeInfo("int"),
+                                       MakeTypeInfo("string")}),
+        },
+        {
+            .test_name = "ParameterizedMissingParameters",
+            .type_info = MakeTypeInfo("custom.Parameterized"),
+            .expected_error = "variable 'v': Type 'custom.Parameterized' "
+                              "expects 2 type parameter(s), got 0",
+        },
+        {
+            .test_name = "ParameterizedMismatchedParameter",
+            .type_info = MakeTypeInfo("custom.Parameterized",
+                                      {MakeTypeInfo("int"),
+                                       MakeTypeInfo("bytes")}),
+            .expected_error = "variable 'v': Type 'custom.Parameterized' "
+                              "expects type parameter 2 to be 'string', got "
+                              "'bytes'",
+        },
+        {
+            .test_name = "NestedParameterizedMismatchedParameter",
+            .type_info = MakeTypeInfo("list",
+                                      {MakeTypeInfo("custom.Parameterized",
+                                                    {MakeTypeInfo("int"),
+                                                     MakeTypeInfo("bytes")})}),
+            .expected_error = "variable 'v': Type 'custom.Parameterized' "
+                              "expects type parameter 2 to be 'string', got "
+                              "'bytes'",
+        },
+        {
+            .test_name = "OpaqueWithParameters",
+            .type_info = MakeTypeInfo("custom.Opaque", {MakeTypeInfo("int")}),
+            .expected_error =
+                "variable 'v': Type 'custom.Opaque' cannot have type "
+                "parameters",
+        },
+        {
+            .test_name = "MessageWithParameters",
+            .type_info = MakeTypeInfo(std::string(kTestAllTypes),
+                                      {MakeTypeInfo("int")}),
+            .expected_error = "variable 'v': Type "
+                              "'cel.expr.conformance.proto3.TestAllTypes' "
+                              "cannot have type parameters",
+        },
+        {
+            .test_name = "ListWithTooManyParameters",
+            .type_info = MakeTypeInfo("list", {MakeTypeInfo("int"),
+                                               MakeTypeInfo("int")}),
+            .expected_error = "variable 'v': Type 'list' expects at most 1 "
+                              "type parameter(s), got 2",
+        },
+        {
+            .test_name = "MapWithTooManyParameters",
+            .type_info = MakeTypeInfo("map",
+                                      {MakeTypeInfo("int"), MakeTypeInfo("int"),
+                                       MakeTypeInfo("int")}),
+            .expected_error = "variable 'v': Type 'map' expects at most 2 "
+                              "type parameter(s), got 3",
+        },
+        {
+            .test_name = "IntrospectorError",
+            .type_info = MakeTypeInfo("custom.Error"),
+            .expected_error = "variable 'v': custom type lookup failed",
+            .expected_code = absl::StatusCode::kInternal,
+        },
+    }),
+    [](const ::testing::TestParamInfo<VariableTypeTestCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(TypeIntrospectorTest, MultipleTypeIntrospectorsResolvedInOrder) {
+  auto first = std::make_shared<CustomTypeIntrospector>();
+  auto second = std::make_shared<SecondaryTypeIntrospector>();
+  std::unique_ptr<Compiler> compiler;
+  {
+    Env env;
+    env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+    Config config;
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "x", .type_info = MakeTypeInfo("custom.Int")}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "c1", .type_info = MakeTypeInfo("custom.Opaque")}),
+                IsOk());
+    ASSERT_THAT(
+        config.AddVariableConfig(
+            {.name = "s", .type_info = MakeTypeInfo("secondary.String")}),
+        IsOk());
+    ASSERT_THAT(
+        config.AddVariableConfig(
+            {.name = "c2", .type_info = MakeTypeInfo("secondary.Opaque")}),
+        IsOk());
+    ASSERT_THAT(config.AddVariableConfig({.name = "p",
+                                          .type_info = MakeTypeInfo(
+                                              "custom.Parameterized",
+                                              {MakeTypeInfo("secondary.Opaque"),
+                                               MakeTypeInfo("string")})}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "m",
+                     .type_info = MakeTypeInfo(
+                         "map", {MakeTypeInfo("custom.Int"),
+                                 MakeTypeInfo(std::string(kTestAllTypes))})}),
+                IsOk());
+    ASSERT_THAT(
+        config.AddFunctionConfig(
+            {.name = "use_param",
+             .overload_configs = {{
+                 .overload_id = "use_param_custom",
+                 .parameters = {MakeTypeInfo("custom.Parameterized",
+                                             {MakeTypeInfo("secondary.Opaque"),
+                                              MakeTypeInfo("string")})},
+                 .return_type = MakeTypeInfo("secondary.String"),
+             }}}),
+        IsOk());
+    env.SetConfig(config);
+
+    env.AddTypeIntrospector(first);
+    env.AddTypeIntrospector(second);
+    EXPECT_THAT(env.GetTypeIntrospectors(), ElementsAre(first, second));
+    ASSERT_OK_AND_ASSIGN(compiler, env.NewCompiler());
+  }
+  // Drop our references so the compiler must keep both introspectors alive.
+  first.reset();
+  second.reset();
+
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile("x + 1 == 2 && type(c1) == custom.Opaque && s == 'hi' "
+                        "&& type(c2) == secondary.Opaque && "
+                        "m[x].single_int64 == 1 && use_param(p) == s"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+
+  ASSERT_OK_AND_ASSIGN(ValidationResult custom_int_type,
+                       compiler->Compile("custom.Int"));
+  ASSERT_THAT(custom_int_type.GetIssues(), IsEmpty())
+      << custom_int_type.FormatError();
+  EXPECT_EQ(custom_int_type.GetAst()->GetReturnType(),
+            TypeSpec(std::make_unique<TypeSpec>(PrimitiveType::kInt64)));
+
+  ASSERT_OK_AND_ASSIGN(ValidationResult secondary_opaque_type,
+                       compiler->Compile("secondary.Opaque"));
+  ASSERT_THAT(secondary_opaque_type.GetIssues(), IsEmpty())
+      << secondary_opaque_type.FormatError();
+  EXPECT_EQ(secondary_opaque_type.GetAst()->GetReturnType(),
+            TypeSpec(std::make_unique<TypeSpec>(
+                AbstractType("secondary.Opaque", {}))));
+}
+
+TEST(TypeIntrospectorTest, MultipleTypeIntrospectorsPropagatesLaterError) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<CustomTypeIntrospector>());
+  env.AddTypeIntrospector(std::make_shared<SecondaryTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "v", .type_info = MakeTypeInfo("secondary.Error")}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("variable 'v': secondary type lookup failed")));
+}
+
+TEST(TypeIntrospectorTest, AddTypeIntrospectorAcceptsUniquePtr) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_unique<CustomTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "c", .type_info = MakeTypeInfo("custom.Opaque")}),
+              IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("type(c) == custom.Opaque"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
 
 }  // namespace
 }  // namespace cel

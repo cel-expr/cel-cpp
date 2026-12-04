@@ -27,6 +27,7 @@
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -293,7 +294,7 @@ absl::Status ValidateVariableDecl(const VariableDecl& decl,
 
 absl::Status TypeCheckerBuilderImpl::BuildLibraryConfig(
     const CheckerLibrary& library,
-    TypeCheckerBuilderImpl::ConfigRecord* config) {
+    TypeCheckerBuilderImpl::ConfigRecord* absl_nonnull config) {
   target_config_ = config;
   absl::Cleanup reset([this] { target_config_ = &default_config_; });
 
@@ -530,7 +531,8 @@ absl::Status TypeCheckerBuilderImpl::MergeFunction(const FunctionDecl& decl) {
 }
 
 void TypeCheckerBuilderImpl::AddTypeProvider(
-    std::unique_ptr<TypeIntrospector> provider) {
+    absl_nonnull std::shared_ptr<const TypeIntrospector> provider) {
+  ABSL_DCHECK(provider != nullptr);
   target_config_->type_providers.push_back(std::move(provider));
 }
 

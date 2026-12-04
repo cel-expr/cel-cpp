@@ -105,7 +105,6 @@ absl::StatusOr<Type> TypeInfoToType(
         return Type::Message(type);
       }
     }
-    // TODO(uncreated-issue/88): use a TypeIntrospector to validate opaque types
     std::vector<Type> parameter_types;
     for (const Config::TypeInfo& param : type_info.params) {
       CEL_ASSIGN_OR_RETURN(Type parameter_type,
