@@ -21,14 +21,23 @@
 #include <utility>
 #include <variant>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/overload.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "common/ast.h"
 #include "common/constant.h"
+#include "common/type.h"
+#include "common/type_introspector.h"
+#include "env/type_info.h"
+#include "internal/lexis.h"
 #include "internal/status_macros.h"
 
 namespace cel {
@@ -55,6 +64,69 @@ const char* ConstantKindToTypeName(const ConstantKind& kind) {
                     },
                     kind);
 }
+
+bool IsBuiltinOrWellKnownTypeName(absl::string_view name) {
+  if (name == OptionalType::kName || name == "function" ||
+      FindWellKnownType(name).has_value()) {
+    return true;
+  }
+  absl::StatusOr<TypeSpec> type_spec =
+      TypeInfoToTypeSpec(Config::TypeInfo{.name = std::string(name)});
+  return type_spec.ok() && !type_spec->has_abstract_type();
+}
+
+// Returns true if `text` matches `[A-Za-z_][A-Za-z0-9_]*`.
+//
+// Unlike `internal::LexisIsIdentifier`, CEL reserved words (e.g. `in` or
+// `package`) are accepted: protobuf packages, messages and fields may use them
+// and they can be referenced in CEL expressions by escaping them with
+// backticks.
+bool IsIdentifierSyntax(absl::string_view text) {
+  if (text.empty()) {
+    return false;
+  }
+  if (!absl::ascii_isalpha(text.front()) && text.front() != '_') {
+    return false;
+  }
+  return absl::c_all_of(
+      text, [](char c) { return absl::ascii_isalnum(c) || c == '_'; });
+}
+
+bool IsValidQualifiedTypeName(absl::string_view name) {
+  if (name.empty()) {
+    return false;
+  }
+  for (absl::string_view segment : absl::StrSplit(name, '.')) {
+    if (!IsIdentifierSyntax(segment)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns an error if `param` is not a valid type parameter of the declared
+// type `declared_type_name`.
+absl::Status ValidateDeclaredTypeParam(absl::string_view declared_type_name,
+                                       const Config::TypeInfo& param) {
+  if (!param.is_type_param) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Declared type '", declared_type_name, "' parameter '",
+                     param.name, "' is not a type parameter (e.g. '~T')."));
+  }
+  if (param.name.empty()) {
+    return absl::InvalidArgumentError("Type parameter name is empty.");
+  }
+  if (!internal::LexisIsIdentifier(param.name)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Type parameter '", param.name, "' is not a valid identifier."));
+  }
+  if (!param.params.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Type parameter '", param.name, "' cannot have type parameters."));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::Status Config::AddExtensionConfig(std::string name, int version) {
@@ -120,6 +192,45 @@ absl::Status Config::SetStandardLibraryConfig(
   }
 
   standard_library_config_ = standard_library_config;
+  return absl::OkStatus();
+}
+
+absl::Status Config::AddTypeConfig(const TypeConfig& type_config) {
+  const TypeInfo& type_info = type_config.type_info;
+  if (type_info.name.empty()) {
+    return absl::InvalidArgumentError("Declared type name is empty.");
+  }
+  if (type_info.is_type_param) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Declared type '", type_info.name, "' cannot be a type parameter."));
+  }
+  if (IsBuiltinOrWellKnownTypeName(type_info.name)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Built-in type '", type_info.name, "' cannot be declared."));
+  }
+  if (!IsValidQualifiedTypeName(type_info.name)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Declared type '", type_info.name, "' is not a valid type name."));
+  }
+  if (type_config.kind != TypeConfig::Kind::kOpaque) {
+    return absl::InvalidArgumentError("Unsupported type declaration kind.");
+  }
+  absl::flat_hash_set<absl::string_view> param_names;
+  for (const TypeInfo& param : type_info.params) {
+    CEL_RETURN_IF_ERROR(ValidateDeclaredTypeParam(type_info.name, param));
+    if (!param_names.insert(param.name).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Declared type '", type_info.name,
+                       "' has duplicate type parameter '~", param.name, "'."));
+    }
+  }
+  for (const TypeConfig& existing_type_config : type_configs_) {
+    if (existing_type_config.type_info.name == type_info.name) {
+      return absl::AlreadyExistsError(
+          absl::StrCat("Type '", type_info.name, "' is already declared."));
+    }
+  }
+  type_configs_.push_back(type_config);
   return absl::OkStatus();
 }
 

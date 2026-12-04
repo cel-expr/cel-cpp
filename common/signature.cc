@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,7 +27,6 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
-#include "absl/types/optional.h"
 #include "common/ast.h"
 #include "common/type.h"
 #include "common/type_spec_resolver.h"
@@ -282,7 +282,7 @@ std::string StripUnescapedWhitespace(std::string_view str) {
   return result;
 }
 
-absl::optional<TypeSpec> ParseBuiltinOrWrapper(std::string_view name_str) {
+std::optional<TypeSpec> ParseBuiltinOrWrapper(std::string_view name_str) {
   if (name_str == "null" || name_str == "null_type" ||
       name_str == "google.protobuf.NullValue")
     return TypeSpec(NullTypeSpec());
@@ -451,60 +451,13 @@ absl::StatusOr<std::vector<std::string_view>> SplitTypeList(
   return SignatureScanner(params, "Invalid type signature").SplitTopLevel(',');
 }
 
-absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
-  if (signature.empty()) {
-    return absl::InvalidArgumentError("Empty type signature");
-  }
+constexpr int kMaxTypeSignatureDepth = 128;
+constexpr std::string_view kNestingDepthExceededError =
+    "Invalid type signature: nesting depth exceeds maximum";
 
-  if (signature[0] == '~') {
-    std::string_view param_name = signature.substr(1);
-    if (param_name.empty()) {
-      return absl::InvalidArgumentError(
-          "Invalid type signature: invalid type parameter name");
-    }
-    CEL_ASSIGN_OR_RETURN(size_t less_idx,
-                         SignatureScanner(param_name)
-                             .FindTopLevelChar('<', /*find_last=*/false));
-    CEL_ASSIGN_OR_RETURN(size_t comma_idx,
-                         SignatureScanner(param_name)
-                             .FindTopLevelChar(',', /*find_last=*/false));
-    if (less_idx != std::string_view::npos ||
-        comma_idx != std::string_view::npos) {
-      return absl::InvalidArgumentError(
-          "Invalid type signature: invalid type parameter name");
-    }
-    return TypeSpec(ParamTypeSpec(Unescape(param_name)));
-  }
-
-  CEL_ASSIGN_OR_RETURN(size_t less_idx,
-                       SignatureScanner(signature, "Invalid type signature")
-                           .FindTopLevelChar('<', /*find_last=*/false));
-
-  std::string name_str;
-  std::vector<TypeSpec> params;
-
-  if (less_idx != std::string_view::npos) {
-    // If the signature contains a '<', it must also contain a matching '>'.
-    if (signature.back() != '>') {
-      return absl::InvalidArgumentError(
-          "Invalid type signature: missing closing >");
-    }
-    name_str = Unescape(signature.substr(0, less_idx));
-    std::string_view params_str =
-        signature.substr(less_idx + 1, signature.size() - less_idx - 2);
-    if (params_str.empty()) {
-      return absl::InvalidArgumentError(
-          "Invalid type signature: empty type parameter list");
-    }
-    CEL_ASSIGN_OR_RETURN(auto param_list, SplitTypeList(params_str));
-    for (std::string_view param_str : param_list) {
-      CEL_ASSIGN_OR_RETURN(auto param, ParseTypeSignature(param_str));
-      params.push_back(std::move(param));
-    }
-  } else {
-    name_str = Unescape(signature);
-  }
-
+absl::StatusOr<TypeSpec> BuildTypeSpec(std::string name_str,
+                                       std::vector<TypeSpec> params,
+                                       int remaining_depth) {
   auto read_param_or_dyn = [&params](size_t index) {
     auto spec = std::make_unique<TypeSpec>(DynTypeSpec());
     if (params.size() > index) {
@@ -521,6 +474,10 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
     }
   } else {
     if (auto builtin = ParseBuiltinOrWrapper(name_str); builtin.has_value()) {
+      if ((builtin->has_list_type() || builtin->has_map_type()) &&
+          remaining_depth <= 1) {
+        return absl::InvalidArgumentError(kNestingDepthExceededError);
+      }
       return *builtin;
     }
   }
@@ -530,6 +487,9 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
       return absl::InvalidArgumentError(
           "Invalid type signature: type expects at most 1 parameter");
     }
+    if (params.empty() && remaining_depth <= 1) {
+      return absl::InvalidArgumentError(kNestingDepthExceededError);
+    }
     return TypeSpec(read_param_or_dyn(0));
   }
 
@@ -537,6 +497,9 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
     if (params.size() > 1) {
       return absl::InvalidArgumentError(
           "Invalid type signature: list expects at most 1 parameter");
+    }
+    if (params.empty() && remaining_depth <= 1) {
+      return absl::InvalidArgumentError(kNestingDepthExceededError);
     }
     return TypeSpec(ListTypeSpec(read_param_or_dyn(0)));
   }
@@ -546,14 +509,31 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
       return absl::InvalidArgumentError(
           "Invalid type signature: map expects 0 or 2 parameters");
     }
+    if (params.empty() && remaining_depth <= 1) {
+      return absl::InvalidArgumentError(kNestingDepthExceededError);
+    }
     auto key = read_param_or_dyn(0);
     auto value = read_param_or_dyn(1);
     return TypeSpec(MapTypeSpec(std::move(key), std::move(value)));
   }
 
+  if (name_str == OptionalType::kName) {
+    if (params.size() != 1) {
+      return absl::InvalidArgumentError(
+          "Invalid type signature: optional_type expects 1 parameter");
+    }
+    return TypeSpec(AbstractType(std::move(name_str), std::move(params)));
+  }
+
   if (name_str == "function") {
+    if (params.empty() && remaining_depth <= 1) {
+      return absl::InvalidArgumentError(kNestingDepthExceededError);
+    }
     auto result_type = read_param_or_dyn(0);
     std::vector<TypeSpec> arg_types;
+    if (params.size() > 1) {
+      arg_types.reserve(params.size() - 1);
+    }
     for (size_t i = 1; i < params.size(); ++i) {
       arg_types.push_back(std::move(params[i]));
     }
@@ -566,7 +546,99 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
         "Invalid type signature: invalid identifier");
   }
 
-  return TypeSpec(AbstractType(name_str, std::move(params)));
+  return TypeSpec(AbstractType(std::move(name_str), std::move(params)));
+}
+
+struct ParseFrame {
+  std::string name_str;
+  std::vector<std::string_view> param_list;
+  std::vector<TypeSpec> params;
+  size_t next_param = 0;
+  int remaining_depth = 0;
+};
+
+absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
+  std::vector<ParseFrame> stack;
+  std::string_view current_sig = signature;
+  int remaining_depth = kMaxTypeSignatureDepth;
+
+  while (true) {
+    if (remaining_depth <= 0) {
+      return absl::InvalidArgumentError(kNestingDepthExceededError);
+    }
+    if (current_sig.empty()) {
+      return absl::InvalidArgumentError("Empty type signature");
+    }
+
+    TypeSpec completed;
+    if (current_sig[0] == '~') {
+      std::string_view param_name = current_sig.substr(1);
+      if (param_name.empty()) {
+        return absl::InvalidArgumentError(
+            "Invalid type signature: invalid type parameter name");
+      }
+      CEL_ASSIGN_OR_RETURN(size_t less_idx,
+                           SignatureScanner(param_name)
+                               .FindTopLevelChar('<', /*find_last=*/false));
+      CEL_ASSIGN_OR_RETURN(size_t comma_idx,
+                           SignatureScanner(param_name)
+                               .FindTopLevelChar(',', /*find_last=*/false));
+      if (less_idx != std::string_view::npos ||
+          comma_idx != std::string_view::npos) {
+        return absl::InvalidArgumentError(
+            "Invalid type signature: invalid type parameter name");
+      }
+      completed = TypeSpec(ParamTypeSpec(Unescape(param_name)));
+    } else {
+      CEL_ASSIGN_OR_RETURN(
+          size_t less_idx,
+          SignatureScanner(current_sig, "Invalid type signature")
+              .FindTopLevelChar('<', /*find_last=*/false));
+      if (less_idx != std::string_view::npos) {
+        // If the signature contains a '<', it must also contain a matching '>'.
+        if (current_sig.back() != '>') {
+          return absl::InvalidArgumentError(
+              "Invalid type signature: missing closing >");
+        }
+        std::string_view params_str =
+            current_sig.substr(less_idx + 1, current_sig.size() - less_idx - 2);
+        if (params_str.empty()) {
+          return absl::InvalidArgumentError(
+              "Invalid type signature: empty type parameter list");
+        }
+        CEL_ASSIGN_OR_RETURN(auto param_list, SplitTypeList(params_str));
+        ParseFrame frame;
+        frame.name_str = Unescape(current_sig.substr(0, less_idx));
+        frame.param_list = std::move(param_list);
+        frame.params.reserve(frame.param_list.size());
+        frame.next_param = 1;
+        frame.remaining_depth = remaining_depth;
+        current_sig = frame.param_list[0];
+        remaining_depth = frame.remaining_depth - 1;
+        stack.push_back(std::move(frame));
+        continue;
+      }
+      CEL_ASSIGN_OR_RETURN(
+          completed, BuildTypeSpec(Unescape(current_sig), {}, remaining_depth));
+    }
+
+    while (true) {
+      if (stack.empty()) {
+        return completed;
+      }
+      stack.back().params.push_back(std::move(completed));
+      if (stack.back().next_param < stack.back().param_list.size()) {
+        current_sig = stack.back().param_list[stack.back().next_param++];
+        remaining_depth = stack.back().remaining_depth - 1;
+        break;
+      }
+      ParseFrame frame = std::move(stack.back());
+      stack.pop_back();
+      CEL_ASSIGN_OR_RETURN(completed, BuildTypeSpec(std::move(frame.name_str),
+                                                    std::move(frame.params),
+                                                    frame.remaining_depth));
+    }
+  }
 }
 
 }  // namespace
