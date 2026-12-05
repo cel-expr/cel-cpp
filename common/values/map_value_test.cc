@@ -15,12 +15,15 @@
 #include <cstdint>
 #include <memory>
 #include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
+#include "absl/strings/cord_test_helpers.h"
 #include "absl/types/optional.h"
 #include "common/value.h"
 #include "common/value_testing.h"
@@ -33,8 +36,11 @@ using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::cel::test::ErrorValueIs;
+using ::testing::EndsWith;
 using ::testing::IsEmpty;
+using ::testing::Le;
 using ::testing::Not;
+using ::testing::StartsWith;
 using ::testing::UnorderedElementsAreArray;
 
 TEST(MapValue, CheckKey) {
@@ -151,6 +157,62 @@ TEST_F(MapValueTest, Get) {
   EXPECT_THAT(
       map_value.Get(IntValue(3), descriptor_pool(), message_factory(), arena()),
       IsOkAndHolds(ErrorValueIs(StatusIs(absl::StatusCode::kNotFound))));
+}
+
+TEST_F(MapValueTest, GetMissingLargeStringKeyTruncatesError) {
+  ASSERT_OK_AND_ASSIGN(auto map_value, NewJsonMapValue(std::pair{
+                                           StringValue::WrapUnsafe("present"),
+                                           DoubleValue(1.0)}));
+  // Missing 16 KiB string key (both flat and Cord-backed) must not produce a
+  // multi-KiB heap StatusRep message.
+  std::string large_key(16384, 'a');
+  ASSERT_OK_AND_ASSIGN(
+      Value flat_result,
+      map_value.Get(StringValue::From(large_key, arena()), descriptor_pool(),
+                    message_factory(), arena()));
+  ASSERT_TRUE(flat_result.IsError());
+  EXPECT_TRUE(IsNoSuchKey(flat_result.GetError()));
+  EXPECT_THAT(flat_result.GetError().ToStatus().message().size(), Le(256));
+  EXPECT_THAT(flat_result.GetError().ToStatus().message(),
+              StartsWith("Key not found in map : \""));
+  EXPECT_THAT(flat_result.GetError().ToStatus().message(), EndsWith("\"..."));
+
+  // Key containing bytes that expand 4x under FormatStringLiteral ("\x01")
+  // must be truncated BEFORE escaping so the message remains bounded.
+  std::string control_key(16384, '\x01');
+  ASSERT_OK_AND_ASSIGN(
+      Value escaped_result,
+      map_value.Get(StringValue::From(control_key, arena()), descriptor_pool(),
+                    message_factory(), arena()));
+  ASSERT_TRUE(escaped_result.IsError());
+  EXPECT_THAT(escaped_result.GetError().ToStatus().message().size(), Le(600));
+  EXPECT_THAT(escaped_result.GetError().ToStatus().message(),
+              EndsWith("\"..."));
+
+  // Fragmented Cord-backed key with a 3-byte UTF-8 character ('€') straddling
+  // byte 128 is truncated on a UTF-8 boundary without flattening the Cord.
+  std::string euros_prefix;
+  for (int i = 0; i < 42; ++i) {
+    euros_prefix.append("\xe2\x82\xac");
+  }
+  absl::Cord cord_key = absl::MakeFragmentedCord(
+      {euros_prefix + "\xe2\x82", "\xac" + std::string(16384, 'c')});
+  ASSERT_OK_AND_ASSIGN(
+      Value cord_result,
+      map_value.Get(StringValue::From(cord_key, arena()), descriptor_pool(),
+                    message_factory(), arena()));
+  ASSERT_TRUE(cord_result.IsError());
+  EXPECT_THAT(cord_result.GetError().ToStatus().message().size(), Le(256));
+  EXPECT_THAT(cord_result.GetError().ToStatus().message(),
+              EndsWith("\xe2\x82\xac\"..."));
+
+  // Non-string BytesValue passed to common_internal::MakeNoSuchKeyError is also
+  // bounded without formatting the full 16 KiB payload.
+  absl::Status bytes_err = common_internal::MakeNoSuchKeyError(
+      BytesValue::From(std::string(16384, 'z'), arena()));
+  EXPECT_THAT(bytes_err, StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(bytes_err.message().size(), Le(256));
+  EXPECT_THAT(bytes_err.message(), EndsWith("\"..."));
 }
 
 TEST_F(MapValueTest, Find) {

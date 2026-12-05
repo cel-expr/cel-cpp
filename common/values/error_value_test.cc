@@ -13,12 +13,15 @@
 // limitations under the License.
 
 #include <sstream>
+#include <string>
 
 #include "absl/status/status.h"
 #include "common/native_type.h"
 #include "common/value.h"
 #include "common/value_testing.h"
 #include "internal/testing.h"
+#include "internal/utf8.h"
+#include "runtime/internal/errors.h"
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 
 namespace cel {
@@ -26,8 +29,11 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::EndsWith;
 using ::testing::IsEmpty;
+using ::testing::Le;
 using ::testing::Not;
+using ::testing::StartsWith;
 
 using ErrorValueTest = common_internal::ValueTest<>;
 
@@ -81,6 +87,38 @@ TEST_F(ErrorValueTest, NativeTypeId) {
   EXPECT_EQ(NativeTypeId::Of(
                 Value(ErrorValue::From(absl::CancelledError(), arena()))),
             NativeTypeId::For<ErrorValue>());
+}
+
+TEST_F(ErrorValueTest, NoSuchKeyErrorTruncatesLargeKey) {
+  std::string large_key(16384, 'k');
+  ErrorValue error = NoSuchKeyError(large_key, arena());
+  EXPECT_TRUE(IsNoSuchKey(error));
+  EXPECT_THAT(error.ToStatus(), StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(error.ToStatus().message().size(), Le(256));
+  EXPECT_THAT(error.ToStatus().message(),
+              StartsWith("Key not found in map : "));
+  EXPECT_THAT(error.ToStatus().message(), EndsWith("..."));
+
+  // Runtime internal helper truncates identically.
+  absl::Status runtime_err = runtime_internal::CreateNoSuchKeyError(large_key);
+  EXPECT_THAT(runtime_err, StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(runtime_err.message().size(), Le(256));
+  EXPECT_THAT(runtime_err.message(), EndsWith("..."));
+
+  // Short keys are preserved verbatim without ellipsis.
+  ErrorValue short_err = NoSuchKeyError("short_key", arena());
+  EXPECT_EQ(short_err.ToStatus().message(), "Key not found in map : short_key");
+
+  // Truncation respects multi-byte UTF-8 boundaries (3-byte '€' = 0xe2 0x82
+  // 0xac; 43 * 3 = 129 bytes > 128, so truncates cleanly to 42 * 3 = 126).
+  std::string utf8_key;
+  for (int i = 0; i < 60; ++i) {
+    utf8_key.append("\xe2\x82\xac");
+  }
+  ErrorValue utf8_err = NoSuchKeyError(utf8_key, arena());
+  EXPECT_TRUE(internal::Utf8IsValid(utf8_err.ToStatus().message()));
+  EXPECT_THAT(utf8_err.ToStatus().message(), EndsWith("\xe2\x82\xac..."));
+  EXPECT_THAT(utf8_err.ToStatus().message().size(), Le(256));
 }
 
 }  // namespace

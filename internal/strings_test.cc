@@ -893,5 +893,49 @@ TEST(StringsTest, TestUnescapeErrorMessages) {
       "(0x0010FFFF)"));
 }
 
+TEST(StringsTest, TruncateUtf8Prefix) {
+  EXPECT_EQ(TruncateUtf8Prefix("hello", 10), "hello");
+  EXPECT_EQ(TruncateUtf8Prefix("hello", 5), "hello");
+  EXPECT_EQ(TruncateUtf8Prefix("hello", 3), "hel");
+  EXPECT_EQ(TruncateUtf8Prefix("hello", 0), "");
+
+  // 3-byte UTF-8 sequence '€' (\xe2\x82\xac): truncating mid-sequence backs up
+  // to the preceding code-point boundary.
+  constexpr absl::string_view kEuros = "\xe2\x82\xac\xe2\x82\xac";
+  EXPECT_EQ(TruncateUtf8Prefix(kEuros, 6), kEuros);
+  EXPECT_EQ(TruncateUtf8Prefix(kEuros, 5), "\xe2\x82\xac");
+  EXPECT_EQ(TruncateUtf8Prefix(kEuros, 4), "\xe2\x82\xac");
+  EXPECT_EQ(TruncateUtf8Prefix(kEuros, 3), "\xe2\x82\xac");
+  EXPECT_EQ(TruncateUtf8Prefix(kEuros, 2), "");
+  EXPECT_EQ(TruncateUtf8Prefix(kEuros, 1), "");
+  EXPECT_TRUE(Utf8IsValid(TruncateUtf8Prefix(kEuros, 5)));
+
+  // 4-byte UTF-8 sequence '😀' (\xf0\x9f\x98\x80).
+  constexpr absl::string_view kEmoji = "a\xf0\x9f\x98\x80z";
+  EXPECT_EQ(TruncateUtf8Prefix(kEmoji, 4), "a");
+  EXPECT_EQ(TruncateUtf8Prefix(kEmoji, 5), "a\xf0\x9f\x98\x80");
+  EXPECT_TRUE(Utf8IsValid(TruncateUtf8Prefix(kEmoji, 4)));
+
+  // All continuation bytes degrade safely to empty.
+  EXPECT_EQ(TruncateUtf8Prefix("\x80\x80\x80\x80", 2), "");
+
+  // Fragmented Cord with a 3-byte UTF-8 character ('€') straddling max_bytes
+  // across chunk boundaries (42 * 3 = 126, 43rd '€' spans bytes 126..128).
+  std::string euros_prefix;
+  for (int i = 0; i < 42; ++i) {
+    euros_prefix.append("\xe2\x82\xac");
+  }
+  absl::Cord fragmented_utf8 = absl::MakeFragmentedCord(
+      {euros_prefix + "\xe2\x82", "\xac" + std::string(100, 'a')});
+  std::string truncated_cord = TruncateUtf8Prefix(fragmented_utf8, 128);
+  EXPECT_EQ(truncated_cord, euros_prefix);
+  EXPECT_TRUE(Utf8IsValid(truncated_cord));
+
+  // Fragmented Cord shorter than max_bytes is preserved verbatim.
+  absl::Cord short_cord = absl::MakeFragmentedCord({"hel", "lo"});
+  EXPECT_EQ(TruncateUtf8Prefix(short_cord, 10), "hello");
+  EXPECT_EQ(TruncateUtf8Prefix(short_cord, 0), "");
+}
+
 }  // namespace
 }  // namespace cel::internal
