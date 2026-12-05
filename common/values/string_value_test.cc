@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstddef>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
@@ -33,6 +36,8 @@ namespace cel {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
+using ::cel::test::StringValueIs;
 using ::testing::Eq;
 using ::testing::Optional;
 
@@ -576,10 +581,122 @@ TEST_F(StringValueTest, Reverse) {
 }
 
 TEST_F(StringValueTest, Literal) {
-  using ::cel::test::StringValueIs;
-
   EXPECT_THAT(StringValue::Literal("Hello, World!"),
               StringValueIs("Hello, World!"));
+}
+
+TEST_F(StringValueTest, FragmentedCordStringOps) {
+  // Fragment a multi-byte UTF-8 string across chunk boundaries so every Cord
+  // scan path (IndexOf, LastIndexOf, Split(""), Replace("")) crosses chunks.
+  absl::Cord fragmented = absl::MakeFragmentedCord(
+      {"a\xe2", "\x82\xac", "b\xe2\x82", "\xac", "c\xf0\x9f", "\x98\x80"});
+  StringValue value = StringValue::From(fragmented, arena());
+  StringValue needle_view = StringValue::WrapUnsafe("€b");
+  StringValue needle_cord =
+      StringValue::From(absl::MakeFragmentedCord({"\xe2\x82",
+                                                  "\xac"
+                                                  "b"}),
+                        arena());
+
+  EXPECT_THAT(value.IndexOf(needle_view), Optional(Eq(1)));
+  EXPECT_THAT(value.IndexOf(needle_cord), Optional(Eq(1)));
+  EXPECT_THAT(value.IndexOf("€", 2), Optional(Eq(3)));
+  EXPECT_THAT(value.IndexOf(absl::MakeFragmentedCord({"\xe2", "\x82\xac"}), 2),
+              Optional(Eq(3)));
+  EXPECT_THAT(value.IndexOf(""), Optional(Eq(0)));
+  EXPECT_THAT(value.IndexOf("", 6), Optional(Eq(6)));
+  EXPECT_EQ(value.IndexOf("", 7), std::nullopt);
+  EXPECT_THAT(value.LastIndexOf("€"), Optional(Eq(3)));
+  EXPECT_THAT(value.LastIndexOf(absl::MakeFragmentedCord({"\xe2", "\x82\xac"})),
+              Optional(Eq(3)));
+  EXPECT_THAT(value.LastIndexOf("€", 2), Optional(Eq(1)));
+  EXPECT_THAT(
+      value.LastIndexOf(absl::MakeFragmentedCord({"\xe2", "\x82\xac"}), 2),
+      Optional(Eq(1)));
+  EXPECT_THAT(value.LastIndexOf(""), Optional(Eq(6)));
+  EXPECT_THAT(value.LastIndexOf("", 6), Optional(Eq(6)));
+
+  ASSERT_OK_AND_ASSIGN(Value split_result,
+                       value.Split(StringValue(), /*limit=*/-1, arena()));
+  ASSERT_TRUE(split_result.IsList());
+  EXPECT_THAT(split_result.GetList().Size(), IsOkAndHolds(6));
+  ASSERT_OK_AND_ASSIGN(
+      Value joined,
+      StringValue().Join(split_result.GetList(), descriptor_pool(),
+                         message_factory(), arena()));
+  EXPECT_THAT(joined, StringValueIs("a€b€c\xf0\x9f\x98\x80"));
+
+  ASSERT_OK_AND_ASSIGN(
+      Value replace_result,
+      value.Replace(StringValue(), StringValue::WrapUnsafe("-"), /*limit=*/-1,
+                    arena()));
+  EXPECT_THAT(replace_result, StringValueIs("-a-€-b-€-c-\xf0\x9f\x98\x80-"));
+}
+
+TEST_F(StringValueTest, LargeFragmentedCordOps) {
+  // Slice an unaligned multi-byte UTF-8 stream ("a€😀" = 8 bytes, 3 code
+  // points) into 256 chunks of 509 bytes (~130 KiB) so multi-byte sequences
+  // cross chunk boundaries and absl::Cord forms a multi-level CordRepBtree.
+  constexpr size_t kChunkCount = 256;
+  constexpr size_t kChunkSize = 509;
+  constexpr absl::string_view kPattern = "a\xe2\x82\xac\xf0\x9f\x98\x80";
+  std::string flat;
+  flat.reserve(kChunkCount * kChunkSize + kPattern.size());
+  while (flat.size() < kChunkCount * kChunkSize) {
+    flat.append(kPattern);
+  }
+  const size_t total_code_points = (flat.size() / kPattern.size()) * 3;
+  std::vector<absl::string_view> chunks;
+  chunks.reserve(kChunkCount + 1);
+  for (size_t offset = 0; offset < flat.size(); offset += kChunkSize) {
+    chunks.push_back(absl::string_view(flat).substr(offset, kChunkSize));
+  }
+  absl::Cord cord = absl::MakeFragmentedCord(chunks);
+  StringValue value = StringValue::From(cord, arena());
+
+  EXPECT_EQ(value.IndexOf("z"), std::nullopt);
+  EXPECT_EQ(value.LastIndexOf("z"), std::nullopt);
+  EXPECT_EQ(value.IndexOf(absl::Cord("z")), std::nullopt);
+  EXPECT_EQ(value.LastIndexOf(absl::Cord("z")), std::nullopt);
+  EXPECT_THAT(value.IndexOf("\xf0\x9f\x98\x80"), Optional(Eq(2)));
+  EXPECT_THAT(value.LastIndexOf("\xf0\x9f\x98\x80"),
+              Optional(Eq(total_code_points - 1)));
+
+  ASSERT_OK_AND_ASSIGN(Value limited_split,
+                       value.Split(StringValue(), /*limit=*/64, arena()));
+  ASSERT_TRUE(limited_split.IsList());
+  EXPECT_THAT(limited_split.GetList().Size(), IsOkAndHolds(64));
+
+  ASSERT_OK_AND_ASSIGN(
+      Value replace_result,
+      value.Replace(StringValue(), StringValue(), /*limit=*/-1, arena()));
+  ASSERT_TRUE(replace_result.IsString());
+  EXPECT_EQ(replace_result.GetString().Size(), total_code_points);
+
+  // Unlimited Split("") followed by Join("") verifies inline small StringValue
+  // construction avoids O(N*C) per-element Cord walks.
+  absl::Cord medium_cord =
+      absl::MakeFragmentedCord({absl::string_view(flat).substr(0, 509),
+                                absl::string_view(flat).substr(509, 509),
+                                absl::string_view(flat).substr(1018, 509),
+                                absl::string_view(flat).substr(1527, 509),
+                                absl::string_view(flat).substr(2036, 509),
+                                absl::string_view(flat).substr(2545, 509),
+                                absl::string_view(flat).substr(3054, 509),
+                                absl::string_view(flat).substr(3563, 533)});
+  ASSERT_EQ(medium_cord.size(), 4096);
+  StringValue medium_value = StringValue::From(medium_cord, arena());
+  ASSERT_OK_AND_ASSIGN(
+      Value unlimited_split,
+      medium_value.Split(StringValue(), /*limit=*/-1, arena()));
+  ASSERT_TRUE(unlimited_split.IsList());
+  EXPECT_THAT(unlimited_split.GetList().Size(),
+              IsOkAndHolds((4096 / kPattern.size()) * 3));
+  ASSERT_OK_AND_ASSIGN(
+      Value roundtrip,
+      StringValue().Join(unlimited_split.GetList(), descriptor_pool(),
+                         message_factory(), arena()));
+  EXPECT_THAT(roundtrip, StringValueIs(flat.substr(0, 4096)));
 }
 
 }  // namespace
