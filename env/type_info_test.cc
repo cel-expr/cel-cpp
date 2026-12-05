@@ -342,43 +342,43 @@ INSTANTIATE_TEST_SUITE_P(
             .type_info = {.name = "T",
                           .params = {{.name = "int"}},
                           .is_type_param = true},
-            .expected_error = "Type parameter 'T' cannot have type parameters",
+            .expected_error = "type parameter 'T' cannot have type parameters",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info = {.name = "int", .params = {{.name = "string"}}},
             .expected_error =
-                "Type 'int' expects at most 0 type parameter(s), got 1",
+                "type 'int' expects at most 0 type parameter(s), got 1",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info = {.name = "dyn", .params = {{.name = "string"}}},
             .expected_error =
-                "Type 'dyn' expects at most 0 type parameter(s), got 1",
+                "type 'dyn' expects at most 0 type parameter(s), got 1",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info = {.name = "list",
                           .params = {{.name = "int"}, {.name = "int"}}},
             .expected_error =
-                "Type 'list' expects at most 1 type parameter(s), got 2",
+                "type 'list' expects at most 1 type parameter(s), got 2",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info =
                 {.name = "map",
                  .params = {{.name = "int"}, {.name = "int"}, {.name = "int"}}},
             .expected_error =
-                "Type 'map' expects at most 2 type parameter(s), got 3",
+                "type 'map' expects at most 2 type parameter(s), got 3",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info = {.name = "type",
                           .params = {{.name = "int"}, {.name = "int"}}},
             .expected_error =
-                "Type 'type' expects at most 1 type parameter(s), got 2",
+                "type 'type' expects at most 1 type parameter(s), got 2",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info = {.name = "list",
                           .params = {{.name = "int",
                                       .params = {{.name = "string"}}}}},
             .expected_error =
-                "Type 'int' expects at most 0 type parameter(s), got 1",
+                "type 'int' expects at most 0 type parameter(s), got 1",
         },
         TypeInfoToTypeSpecErrorTestCase{
             .type_info = {.name = "optional_type"},
