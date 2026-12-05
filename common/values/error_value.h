@@ -171,6 +171,20 @@ ErrorValue NoSuchTypeError(absl::string_view type,
 
 ErrorValue DuplicateKeyError();
 
+// Returns an `ErrorValue` signaling that a custom function result is unknown.
+// When unknown function processing is enabled
+// (`UnknownProcessingOptions::kAttributeAndFunction`), the evaluator converts
+// this to an `UnknownValue` recording the function name; otherwise it remains a
+// recoverable CEL `ErrorValue` whose `ToStatus()` has code
+// `absl::StatusCode::kUnavailable` and message including `help_message`
+// (rather than aborting evaluation with a non-OK `absl::Status`).
+//
+// `arena` must outlive the returned `ErrorValue`.
+[[nodiscard]]
+ErrorValue UnknownFunctionResultError(absl::string_view help_message,
+                                      google::protobuf::Arena* absl_nonnull arena
+                                          ABSL_ATTRIBUTE_LIFETIME_BOUND);
+
 ErrorValue TypeConversionError(absl::string_view from, absl::string_view to,
                                google::protobuf::Arena* absl_nonnull arena);
 
