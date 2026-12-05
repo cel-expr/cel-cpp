@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -23,6 +25,7 @@
 
 #include "google/protobuf/wrappers.pb.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "absl/functional/overload.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
@@ -51,6 +54,108 @@ namespace cel {
 namespace {
 
 using ::cel::well_known_types::ValueReflection;
+
+// Returns whether the Cord bytes starting at `it` begin with `prefix`.
+// Caller must guarantee `remaining_bytes >= prefix.size()`.
+bool CordIteratorStartsWith(const absl::Cord::CharIterator& it,
+                            absl::string_view prefix) {
+  if (prefix.empty()) {
+    return true;
+  }
+  absl::string_view chunk = absl::Cord::ChunkRemaining(it);
+  if (ABSL_PREDICT_TRUE(prefix.size() <= chunk.size())) {
+    return absl::StartsWith(chunk, prefix);
+  }
+  if (!absl::StartsWith(prefix, chunk)) {
+    return false;
+  }
+  absl::Cord::CharIterator next = it;
+  absl::Cord::Advance(&next, chunk.size());
+  prefix.remove_prefix(chunk.size());
+  while (!prefix.empty()) {
+    chunk = absl::Cord::ChunkRemaining(next);
+    size_t compare_len = std::min(chunk.size(), prefix.size());
+    if (chunk.substr(0, compare_len) != prefix.substr(0, compare_len)) {
+      return false;
+    }
+    prefix.remove_prefix(compare_len);
+    if (!prefix.empty()) {
+      absl::Cord::Advance(&next, compare_len);
+    }
+  }
+  return true;
+}
+
+// Returns whether the Cord bytes starting at `it` begin with `prefix`.
+// Caller must guarantee `remaining_bytes >= prefix.size()`.
+bool CordIteratorStartsWith(const absl::Cord::CharIterator& it,
+                            const absl::Cord& prefix) {
+  if (auto flat = prefix.TryFlat(); flat.has_value()) {
+    return CordIteratorStartsWith(it, *flat);
+  }
+  absl::Cord::CharIterator next = it;
+  size_t remaining = prefix.size();
+  for (absl::string_view chunk : prefix.Chunks()) {
+    while (!chunk.empty()) {
+      absl::string_view haystack_chunk = absl::Cord::ChunkRemaining(next);
+      size_t compare_len = std::min(haystack_chunk.size(), chunk.size());
+      if (haystack_chunk.substr(0, compare_len) !=
+          chunk.substr(0, compare_len)) {
+        return false;
+      }
+      chunk.remove_prefix(compare_len);
+      remaining -= compare_len;
+      if (remaining > 0) {
+        absl::Cord::Advance(&next, compare_len);
+      }
+    }
+  }
+  return true;
+}
+
+template <typename Needle>
+absl::optional<int64_t> CordIndexOf(const absl::Cord& lhs, const Needle& needle,
+                                    int64_t pos) {
+  int64_t code_points = 0;
+  size_t remaining = lhs.size();
+  absl::Cord::CharIterator it = lhs.char_begin();
+  while (remaining >= needle.size()) {
+    if (code_points >= pos && CordIteratorStartsWith(it, needle)) {
+      return code_points;
+    }
+    if (remaining == needle.size()) {
+      break;
+    }
+    size_t code_units = cel::internal::Utf8Decode(it, /*code_point=*/nullptr);
+    absl::Cord::Advance(&it, code_units);
+    remaining -= code_units;
+    ++code_points;
+  }
+  return std::nullopt;
+}
+
+template <typename Needle>
+absl::optional<int64_t> CordLastIndexOf(const absl::Cord& lhs,
+                                        const Needle& needle, int64_t pos) {
+  int64_t last_index = -1;
+  int64_t code_points = 0;
+  size_t remaining = lhs.size();
+  absl::Cord::CharIterator it = lhs.char_begin();
+  while (remaining >= needle.size()) {
+    if (CordIteratorStartsWith(it, needle)) {
+      last_index = code_points;
+    }
+    if (code_points >= pos || remaining == needle.size()) {
+      break;
+    }
+    size_t code_units = cel::internal::Utf8Decode(it, /*code_point=*/nullptr);
+    absl::Cord::Advance(&it, code_units);
+    remaining -= code_units;
+    ++code_points;
+  }
+  if (last_index < 0) return std::nullopt;
+  return last_index;
+}
 
 template <typename Bytes>
 std::string StringDebugString(const Bytes& value) {
@@ -190,21 +295,8 @@ absl::optional<int64_t> StringValue::IndexOf(absl::string_view string) const {
         }
         return std::nullopt;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (lhs.StartsWith(string)) {
-            return code_points;
-          }
-          if (lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        return std::nullopt;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordIndexOf(lhs, string, /*pos=*/0);
       }));
 }
 
@@ -226,21 +318,8 @@ absl::optional<int64_t> StringValue::IndexOf(const absl::Cord& string) const {
         }
         return std::nullopt;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (lhs.StartsWith(string)) {
-            return code_points;
-          }
-          if (lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        return std::nullopt;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordIndexOf(lhs, string, /*pos=*/0);
       }));
 }
 
@@ -276,21 +355,8 @@ absl::optional<int64_t> StringValue::IndexOf(absl::string_view string,
         }
         return std::nullopt;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (code_points >= pos && lhs.StartsWith(string)) {
-            return code_points;
-          }
-          if (lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        return std::nullopt;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordIndexOf(lhs, string, pos);
       }));
 }
 
@@ -316,21 +382,8 @@ absl::optional<int64_t> StringValue::IndexOf(const absl::Cord& string,
         }
         return std::nullopt;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (code_points >= pos && lhs.StartsWith(string)) {
-            return code_points;
-          }
-          if (lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        return std::nullopt;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordIndexOf(lhs, string, pos);
       }));
 }
 
@@ -366,23 +419,9 @@ absl::optional<int64_t> StringValue::LastIndexOf(
         if (last_index < 0) return std::nullopt;
         return last_index;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t last_index = -1;
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (lhs.StartsWith(string)) {
-            last_index = code_points;
-          }
-          if (lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        if (last_index < 0) return std::nullopt;
-        return last_index;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordLastIndexOf(lhs, string,
+                               std::numeric_limits<int64_t>::max());
       }));
 }
 
@@ -407,23 +446,9 @@ absl::optional<int64_t> StringValue::LastIndexOf(
         if (last_index < 0) return std::nullopt;
         return last_index;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t last_index = -1;
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (lhs.StartsWith(string)) {
-            last_index = code_points;
-          }
-          if (lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        if (last_index < 0) return std::nullopt;
-        return last_index;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordLastIndexOf(lhs, string,
+                               std::numeric_limits<int64_t>::max());
       }));
 }
 
@@ -462,23 +487,8 @@ absl::optional<int64_t> StringValue::LastIndexOf(absl::string_view string,
         if (last_index < 0) return std::nullopt;
         return last_index;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t last_index = -1;
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (lhs.StartsWith(string)) {
-            last_index = code_points;
-          }
-          if (code_points >= pos || lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        if (last_index < 0) return std::nullopt;
-        return last_index;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordLastIndexOf(lhs, string, pos);
       }));
 }
 
@@ -506,23 +516,8 @@ absl::optional<int64_t> StringValue::LastIndexOf(const absl::Cord& string,
         if (last_index < 0) return std::nullopt;
         return last_index;
       },
-      [&](absl::Cord lhs) -> absl::optional<int64_t> {
-        int64_t last_index = -1;
-        int64_t code_points = 0;
-        while (lhs.size() >= string.size()) {
-          if (lhs.StartsWith(string)) {
-            last_index = code_points;
-          }
-          if (code_points >= pos || lhs.size() == string.size()) {
-            break;
-          }
-          size_t code_units = cel::internal::Utf8Decode(lhs.char_begin(),
-                                                        /*code_point=*/nullptr);
-          lhs.RemovePrefix(code_units);
-          ++code_points;
-        }
-        if (last_index < 0) return std::nullopt;
-        return last_index;
+      [&](const absl::Cord& lhs) -> absl::optional<int64_t> {
+        return CordLastIndexOf(lhs, string, pos);
       }));
 }
 
@@ -1274,6 +1269,35 @@ absl::Status StringValue::Split(const StringValue& delimiter, int64_t limit,
   const size_t len = value_.size();
 
   if (delimiter.IsEmpty()) {
+    if (value_.GetKind() == common_internal::ByteStringKind::kLarge) {
+      // Build inline kSmall StringValues (1..4 bytes) directly from
+      // CharIterator so neither Split("") nor subsequent Join("")/ToString()
+      // triggers per-element Cord walks.
+      const absl::Cord cord = value_.GetLarge();
+      absl::Cord::CharIterator it = cord.char_begin();
+      auto builder = NewListValueBuilder(arena);
+      while (pos < len && limit > 1) {
+        size_t char_len = cel::internal::Utf8Decode(it, nullptr);
+        char buf[4];
+        size_t copied = 0;
+        while (copied < char_len) {
+          absl::string_view chunk = absl::Cord::ChunkRemaining(it);
+          size_t to_copy = std::min(char_len - copied, chunk.size());
+          std::memcpy(buf + copied, chunk.data(), to_copy);
+          absl::Cord::Advance(&it, to_copy);
+          copied += to_copy;
+        }
+        builder->UnsafeAdd(
+            StringValue::From(absl::string_view(buf, char_len), arena));
+        pos += char_len;
+        --limit;
+      }
+      if (builder->IsEmpty() || pos < len) {
+        builder->UnsafeAdd(StringValue(value_.Substring(pos, len)));
+      }
+      *result = std::move(*builder).Build();
+      return absl::OkStatus();
+    }
     value_.Visit(absl::Overload(
         [&](absl::string_view s) {
           while (pos < len && limit > 1) {
@@ -1283,15 +1307,7 @@ absl::Status StringValue::Split(const StringValue& delimiter, int64_t limit,
             --limit;
           }
         },
-        [&](const absl::Cord& s) {
-          while (pos < len && limit > 1) {
-            size_t char_len = cel::internal::Utf8Decode(
-                s.Subcord(pos, len - pos).char_begin(), nullptr);
-            splits.push_back({pos, pos + char_len});
-            pos += char_len;
-            --limit;
-          }
-        }));
+        [&](const absl::Cord&) { ABSL_UNREACHABLE(); }));
   } else {
     while (pos < len && limit > 1) {
       absl::optional<size_t> next = value_.Find(delimiter.value_, pos);
@@ -1376,11 +1392,18 @@ absl::Status StringValue::Replace(const StringValue& needle,
           }
         },
         [&](const absl::Cord& s) {
+          absl::Cord::CharIterator it = s.char_begin();
           while (pos < len && limit > 0) {
             replacement.AppendToString(&res_str);
-            size_t char_len = cel::internal::Utf8Decode(
-                s.Subcord(pos, len - pos).char_begin(), nullptr);
-            value_.Substring(pos, pos + char_len).AppendToString(&res_str);
+            size_t char_len = cel::internal::Utf8Decode(it, nullptr);
+            size_t remaining_char = char_len;
+            while (remaining_char > 0) {
+              absl::string_view chunk = absl::Cord::ChunkRemaining(it);
+              size_t to_copy = std::min(remaining_char, chunk.size());
+              res_str.append(chunk.data(), to_copy);
+              absl::Cord::Advance(&it, to_copy);
+              remaining_char -= to_copy;
+            }
             pos += char_len;
             --limit;
           }
