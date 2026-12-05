@@ -23,8 +23,10 @@
 
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "base/attribute.h"
 #include "base/attribute_set.h"
 #include "common/internal/unknowns.h"
 #include "common/type.h"
@@ -108,11 +110,41 @@ class UnknownValue final : private common_internal::ValueMixin<UnknownValue> {
 
   bool IsZeroValue() const { return false; }
 
+  // Matches `attribute` against the unknown attribute set. Returns `FULL` if
+  // `attribute` or any prefix of it is unknown, `PARTIAL` if a strict
+  // descendant of `attribute` is unknown, or `NONE` otherwise (including when
+  // `!attribute.has_variable_name()`).
+  [[nodiscard]]
+  AttributePattern::MatchType MatchAttribute(const Attribute& attribute) const;
+
+  // Returns `true` if `name` is in the unknown function result set.
+  [[nodiscard]]
+  bool ContainsFunction(absl::string_view name) const;
+
+  // Invokes `callback` with each unknown attribute formatted as in
+  // `Attribute::ToString()`, in unspecified order.
+  //
+  // The `absl::string_view` passed to `callback` aliases a temporary buffer and
+  // is only valid for the duration of that callback invocation.
+  void ForEachAttributeString(
+      absl::FunctionRef<void(absl::string_view)> callback) const;
+
+  // Invokes `callback` with the name of each unknown function result, in
+  // unspecified order. The `absl::string_view` passed to `callback` remains
+  // valid as long as the underlying arena outlives it.
+  void ForEachFunction(
+      absl::FunctionRef<void(absl::string_view)> callback) const;
+
   [[nodiscard]]
   AttributeSet ToAttributeSet() const;
 
   [[nodiscard]]
   FunctionResultSet ToFunctionResultSet() const;
+
+  // Returns `true` if `lhs` and `rhs` represent identical sets of unknown
+  // attributes and unknown function names, regardless of evaluation origin or
+  // arena identity. (CEL expression equality `Equal()` always returns `false`.)
+  friend bool operator==(const UnknownValue& lhs, const UnknownValue& rhs);
 
  private:
   friend UnknownValue common_internal::MakeUnknownValue(
@@ -141,6 +173,10 @@ class UnknownValue final : private common_internal::ValueMixin<UnknownValue> {
 
 inline std::ostream& operator<<(std::ostream& out, const UnknownValue& value) {
   return out << value.DebugString();
+}
+
+inline bool operator!=(const UnknownValue& lhs, const UnknownValue& rhs) {
+  return !(lhs == rhs);
 }
 
 namespace common_internal {
