@@ -195,7 +195,7 @@ absl::StatusOr<TypeSpec> TypeInfoToTypeSpec(const Config::TypeInfo& type_info) {
   if (type_info.is_type_param) {
     if (!type_info.params.empty()) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "Type parameter '", type_info.name, "' cannot have type parameters"));
+          "type parameter '", type_info.name, "' cannot have type parameters"));
     }
     return TypeSpec(ParamTypeSpec(type_info.name));
   }
@@ -232,7 +232,7 @@ absl::StatusOr<TypeSpec> TypeInfoToTypeSpec(const Config::TypeInfo& type_info) {
   }
   if (type_info.params.size() > max_params) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Type '", type_info.name, "' expects at most ", max_params,
+        absl::StrCat("type '", type_info.name, "' expects at most ", max_params,
                      " type parameter(s), got ", type_info.params.size()));
   }
 

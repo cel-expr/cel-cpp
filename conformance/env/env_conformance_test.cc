@@ -441,6 +441,8 @@ class EnvConformanceTest : public testing::Test {
     Env env;
     env.SetDescriptorPool(descriptor_pool);
     RegisterStandardExtensions(env);
+    env.GetCompilerOptions().checker_options.enable_opaque_type_validation =
+        true;
     env.SetConfig(config);
 
     absl::StatusOr<std::unique_ptr<Compiler>> compiler_or = env.NewCompiler();
@@ -471,6 +473,8 @@ class EnvConformanceTest : public testing::Test {
     Env env;
     env.SetDescriptorPool(descriptor_pool);
     RegisterStandardExtensions(env);
+    env.GetCompilerOptions().checker_options.enable_opaque_type_validation =
+        true;
     env.SetConfig(config);
 
     EnvRuntime env_runtime;

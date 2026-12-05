@@ -64,12 +64,18 @@ class Env {
 
   // Adds a type introspector used to resolve custom types both in the config
   // (variable and function declarations) and in expressions compiled by the
-  // resulting type checker (e.g. as type literals). Type names are resolved
-  // against the well-known types and the descriptor pool first, and then
-  // against the added type introspectors in registration order; protobuf types
-  // therefore cannot be shadowed by custom type introspectors, and earlier
-  // introspectors take precedence over later ones. Names that are not found are
-  // treated as opaque types.
+  // resulting type checker (e.g. as type literals). Type names are resolved in
+  // order against well-known types and the descriptor pool first, then against
+  // the added type introspectors in registration order, and finally against
+  // types declared in the config; protobuf types therefore cannot be shadowed
+  // by custom type introspectors or the config, earlier introspectors take
+  // precedence over later ones, and custom type introspectors take precedence
+  // over config declarations (though config declarations that conflict with
+  // earlier tiers fail validation). Remaining names that are not found fall
+  // back to opaque types during config resolution; when
+  // `CheckerOptions::enable_opaque_type_validation` is enabled, they are
+  // rejected when building the compiler unless declared via
+  // `Config::AddTypeConfig` or provided by a library.
   //
   // Type references in the config are validated against opaque types returned
   // by the registered type introspectors: registered opaque type parameters
@@ -85,10 +91,12 @@ class Env {
   // it is shared with every compiler built from this `Env` and with the type
   // checkers those compilers build, which may use it concurrently.
   //
-  // Note: added type introspectors only affect compilation. `EnvRuntime` does
-  // not yet register custom types for evaluation, so expressions that depend on
-  // runtime type identity (e.g. `type(x) == custom.Type`) are not yet
-  // supported at evaluation time; runtime support is planned as a follow-up.
+  // Note: added type introspectors only affect compilation. Unlike types
+  // declared in `Config` (which `CreateRuntimeBuilder` registers
+  // automatically), custom types supplied only via `AddTypeIntrospector` are
+  // not registered on `RuntimeBuilder::type_registry()` for evaluation;
+  // register them on the `RuntimeBuilder` if expressions depend on runtime type
+  // identity (e.g. `type(x) == custom.Type`).
   void AddTypeIntrospector(
       absl_nonnull std::shared_ptr<const TypeIntrospector> type_introspector);
 
