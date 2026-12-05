@@ -14,10 +14,12 @@
 
 #include "runtime/regex_precompilation.h"
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "cel/expr/checked.pb.h"
 #include "cel/expr/syntax.pb.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -25,13 +27,22 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "base/function_adapter.h"
+#include "checker/validation_result.h"
+#include "common/ast.h"
+#include "common/ast_proto.h"
+#include "common/decl.h"
+#include "common/type.h"
 #include "common/value.h"
+#include "compiler/compiler.h"
+#include "compiler/compiler_factory.h"
+#include "compiler/standard_library.h"
 #include "extensions/protobuf/runtime_adapter.h"
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
 #include "parser/parser.h"
 #include "runtime/activation.h"
 #include "runtime/constant_folding.h"
+#include "runtime/function.h"
 #include "runtime/register_function_helper.h"
 #include "runtime/runtime_builder.h"
 #include "runtime/runtime_options.h"
@@ -43,6 +54,7 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
+using ::cel::expr::CheckedExpr;
 using ::cel::expr::ParsedExpr;
 using ::google::api::expr::parser::Parse;
 using ::testing::_;
@@ -191,6 +203,111 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<TestCase>& info) {
       return info.param.name;
     });
+
+TEST(RegexPrecompilationCheckedExprTest, GlobalMatchesPrecompiled) {
+  RuntimeOptions options;
+  options.regex_max_program_size = 100;
+  ASSERT_OK_AND_ASSIGN(cel::RuntimeBuilder builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  ASSERT_THAT(EnableRegexPrecompilation(builder), IsOk());
+  ASSERT_OK_AND_ASSIGN(auto runtime, std::move(builder).Build());
+
+  // Valid global matches(subject, pattern) CheckedExpr evaluates accurately.
+  {
+    ASSERT_OK_AND_ASSIGN(ParsedExpr parsed_expr,
+                         Parse(R"(matches(string_var, r's\w+_var'))"));
+    CheckedExpr checked_expr;
+    checked_expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+    checked_expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+    (*checked_expr.mutable_reference_map())[checked_expr.expr().id()]
+        .add_overload_id("matches");
+
+    ASSERT_OK_AND_ASSIGN(auto program, ProtobufRuntimeAdapter::CreateProgram(
+                                           *runtime, checked_expr));
+    google::protobuf::Arena arena;
+    Activation activation;
+    activation.InsertOrAssignValue("string_var",
+                                   StringValue::WrapUnsafe("string_var"));
+    ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+    EXPECT_THAT(value, IsBoolValue(true));
+  }
+
+  // Invalid regex in global matches CheckedExpr fails at plan creation time.
+  {
+    ASSERT_OK_AND_ASSIGN(ParsedExpr parsed_expr,
+                         Parse(R"(matches(string_var, r'(?<!a)123'))"));
+    CheckedExpr checked_expr;
+    checked_expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+    checked_expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+    (*checked_expr.mutable_reference_map())[checked_expr.expr().id()]
+        .add_overload_id("matches");
+
+    EXPECT_THAT(ProtobufRuntimeAdapter::CreateProgram(*runtime, checked_expr),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("invalid regular expression")));
+  }
+
+  // Oversized regex in global matches CheckedExpr fails at plan creation time.
+  {
+    ASSERT_OK_AND_ASSIGN(ParsedExpr parsed_expr,
+                         Parse(R"(matches(string_var, r'(a{50}){5}'))"));
+    CheckedExpr checked_expr;
+    checked_expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+    checked_expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+    (*checked_expr.mutable_reference_map())[checked_expr.expr().id()]
+        .add_overload_id("matches");
+
+    EXPECT_THAT(ProtobufRuntimeAdapter::CreateProgram(*runtime, checked_expr),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("exceeds max allowed size")));
+  }
+
+  // Real type-checked CheckedExpr produced by CompilerBuilder +
+  // StandardCompilerLibrary() precompiles global matches(s, re) end-to-end.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CompilerBuilder> compiler_builder,
+        NewCompilerBuilder(internal::GetTestingDescriptorPool()));
+    ASSERT_THAT(compiler_builder->AddLibrary(StandardCompilerLibrary()),
+                IsOk());
+    ASSERT_THAT(compiler_builder->GetCheckerBuilder().AddVariable(
+                    MakeVariableDecl("string_var", StringType())),
+                IsOk());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                         compiler_builder->Build());
+
+    ASSERT_OK_AND_ASSIGN(
+        ValidationResult valid_result,
+        compiler->Compile(R"(matches(string_var, r's\w+_var'))"));
+    ASSERT_TRUE(valid_result.IsValid());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> valid_ast,
+                         valid_result.ReleaseAst());
+    CheckedExpr checked_valid;
+    ASSERT_THAT(AstToCheckedExpr(*valid_ast, &checked_valid), IsOk());
+    ASSERT_OK_AND_ASSIGN(auto program, ProtobufRuntimeAdapter::CreateProgram(
+                                           *runtime, checked_valid));
+    google::protobuf::Arena arena;
+    Activation activation;
+    activation.InsertOrAssignValue("string_var",
+                                   StringValue::WrapUnsafe("string_var"));
+    ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+    EXPECT_THAT(value, IsBoolValue(true));
+
+    ASSERT_OK_AND_ASSIGN(
+        ValidationResult invalid_re_result,
+        compiler->Compile(R"(matches(string_var, r'(a{50}){5}'))"));
+    ASSERT_TRUE(invalid_re_result.IsValid());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> invalid_re_ast,
+                         invalid_re_result.ReleaseAst());
+    CheckedExpr checked_oversized;
+    ASSERT_THAT(AstToCheckedExpr(*invalid_re_ast, &checked_oversized), IsOk());
+    EXPECT_THAT(
+        ProtobufRuntimeAdapter::CreateProgram(*runtime, checked_oversized),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("exceeds max allowed size")));
+  }
+}
 
 }  // namespace
 }  // namespace cel::extensions
