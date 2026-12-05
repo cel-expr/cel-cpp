@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -31,6 +32,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -40,6 +42,7 @@
 #include "common/value.h"
 #include "common/value_kind.h"
 #include "internal/status_macros.h"
+#include "internal/strings.h"
 #include "runtime/function_adapter.h"
 #include "runtime/function_registry.h"
 #include "runtime/runtime_options.h"
@@ -54,6 +57,23 @@ namespace {
 static constexpr int32_t kNanosPerMillisecond = 1000000;
 static constexpr int32_t kNanosPerMicrosecond = 1000;
 static constexpr int kMaxPrecision = 1000;
+static constexpr size_t kMaxErrorSnippetBytes = 128;
+
+std::string FormatErrorSnippet(const StringValue& string_val) {
+  if (auto flat = string_val.TryFlat(); flat.has_value()) {
+    if (flat->size() <= kMaxErrorSnippetBytes) {
+      return std::string(*flat);
+    }
+    return absl::StrCat(
+        internal::TruncateUtf8Prefix(*flat, kMaxErrorSnippetBytes), "...");
+  }
+  absl::Cord cord = string_val.ToCord();
+  if (cord.size() <= kMaxErrorSnippetBytes) {
+    return std::string(cord);
+  }
+  return absl::StrCat(internal::TruncateUtf8Prefix(cord, kMaxErrorSnippetBytes),
+                      "...");
+}
 
 absl::StatusOr<absl::string_view> FormatString(
     const Value& value,
@@ -403,20 +423,20 @@ absl::StatusOr<absl::string_view> FormatOctal(
   }
 }
 
-absl::StatusOr<double> GetDouble(const Value& value, std::string& scratch) {
+absl::StatusOr<double> GetDouble(const Value& value) {
   if (value.kind() == ValueKind::kString) {
-    auto str = value.GetString().NativeString(scratch);
-    if (str == "NaN") {
+    const StringValue& str = value.GetString();
+    if (str.Equals("NaN")) {
       return std::nan("");
-    } else if (str == "Infinity") {
+    } else if (str.Equals("Infinity")) {
       return std::numeric_limits<double>::infinity();
-    } else if (str == "-Infinity") {
+    } else if (str.Equals("-Infinity")) {
       return -std::numeric_limits<double>::infinity();
     } else {
-      return absl::InvalidArgumentError(
-          absl::StrCat("only \"NaN\", \"Infinity\", and \"-Infinity\" are "
-                       "supported for conversion to double: ",
-                       str));
+      return absl::InvalidArgumentError(absl::StrCat(
+          "only \"NaN\", \"Infinity\", and \"-Infinity\" are supported for "
+          "conversion to double: ",
+          FormatErrorSnippet(str)));
     }
   }
   if (value.kind() == ValueKind::kInt) {
@@ -435,7 +455,7 @@ absl::StatusOr<double> GetDouble(const Value& value, std::string& scratch) {
 absl::StatusOr<absl::string_view> FormatFixed(
     const Value& value, std::optional<int> precision,
     std::string& scratch ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  CEL_ASSIGN_OR_RETURN(auto number, GetDouble(value, scratch));
+  CEL_ASSIGN_OR_RETURN(auto number, GetDouble(value));
   return FormatDouble(number, precision,
                       /*use_scientific_notation=*/false, scratch);
 }
@@ -443,7 +463,7 @@ absl::StatusOr<absl::string_view> FormatFixed(
 absl::StatusOr<absl::string_view> FormatScientific(
     const Value& value, std::optional<int> precision,
     std::string& scratch ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  CEL_ASSIGN_OR_RETURN(auto number, GetDouble(value, scratch));
+  CEL_ASSIGN_OR_RETURN(auto number, GetDouble(value));
   return FormatDouble(number, precision,
                       /*use_scientific_notation=*/true, scratch);
 }

@@ -15,6 +15,7 @@
 #include "extensions/regex_ext.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -37,6 +38,7 @@
 #include "internal/casts.h"
 #include "internal/re2_options.h"
 #include "internal/status_macros.h"
+#include "internal/strings.h"
 #include "runtime/function_adapter.h"
 #include "runtime/function_registry.h"
 #include "runtime/internal/runtime_friend_access.h"
@@ -54,6 +56,18 @@ namespace {
 
 using ::cel::checker_internal::BuiltinsArena;
 
+constexpr size_t kMaxErrorPatternBytes = 128;
+
+absl::Status TooManyCapturingGroupsError(absl::string_view regex_view) {
+  if (regex_view.size() > kMaxErrorPatternBytes) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "regular expression has more than one capturing group: %s...",
+        internal::TruncateUtf8Prefix(regex_view, kMaxErrorPatternBytes)));
+  }
+  return absl::InvalidArgumentError(absl::StrFormat(
+      "regular expression has more than one capturing group: %s", regex_view));
+}
+
 Value Extract(int regex_max_program_size, const StringValue& target,
               const StringValue& regex,
               const google::protobuf::DescriptorPool* absl_nonnull descriptor_pool,
@@ -68,11 +82,7 @@ Value Extract(int regex_max_program_size, const StringValue& target,
       .With(ErrorValueReturn(arena));
   const int group_count = re2.NumberOfCapturingGroups();
   if (group_count > 1) {
-    return ErrorValue::From(
-        absl::InvalidArgumentError(absl::StrFormat(
-            "regular expression has more than one capturing group: %s",
-            regex_view)),
-        arena);
+    return ErrorValue::From(TooManyCapturingGroupsError(regex_view), arena);
   }
 
   // Space for the full match (\0) and the first capture group (\1).
@@ -102,11 +112,7 @@ Value ExtractAll(int regex_max_program_size, const StringValue& target,
       .With(ErrorValueReturn(arena));
   const int group_count = re2.NumberOfCapturingGroups();
   if (group_count > 1) {
-    return ErrorValue::From(
-        absl::InvalidArgumentError(absl::StrFormat(
-            "regular expression has more than one capturing group: %s",
-            regex_view)),
-        arena);
+    return ErrorValue::From(TooManyCapturingGroupsError(regex_view), arena);
   }
 
   auto builder = NewListValueBuilder(arena);
