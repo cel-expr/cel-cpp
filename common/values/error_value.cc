@@ -24,6 +24,7 @@
 #include "absl/strings/string_view.h"
 #include "common/type.h"
 #include "common/value.h"
+#include "runtime/internal/errors.h"
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/io/zero_copy_stream.h"
@@ -125,6 +126,12 @@ ErrorValue DuplicateKeyError() {
   static const absl::NoDestructor<absl::Status> error(
       absl::AlreadyExistsError("duplicate key in map"));
   return ErrorValue(nullptr, &*error);
+}
+
+ErrorValue UnknownFunctionResultError(absl::string_view help_message,
+                                      google::protobuf::Arena* absl_nonnull arena) {
+  return ErrorValue::From(
+      runtime_internal::CreateUnknownFunctionResultError(help_message), arena);
 }
 
 ErrorValue TypeConversionError(absl::string_view from, absl::string_view to,
