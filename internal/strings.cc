@@ -14,6 +14,7 @@
 
 #include "internal/strings.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 
@@ -814,6 +815,41 @@ absl::StatusOr<std::string> ParseIdentifier(absl::string_view str) {
     return absl::InvalidArgumentError("Invalid identifier");
   }
   return std::string(str);
+}
+
+absl::string_view TruncateUtf8Prefix(absl::string_view str, size_t max_bytes) {
+  if (str.size() <= max_bytes) {
+    return str;
+  }
+  size_t len = max_bytes;
+  while (len > 0 && (static_cast<unsigned char>(str[len]) & 0xc0) == 0x80) {
+    --len;
+  }
+  return str.substr(0, len);
+}
+
+std::string TruncateUtf8Prefix(const absl::Cord& str, size_t max_bytes) {
+  if (auto flat = str.TryFlat(); flat.has_value()) {
+    return std::string(TruncateUtf8Prefix(*flat, max_bytes));
+  }
+  if (str.size() <= max_bytes) {
+    return std::string(str);
+  }
+  // Copy `max_bytes + 1` bytes so `TruncateUtf8Prefix(string_view, max_bytes)`
+  // can inspect byte `max_bytes` to detect whether a multi-byte UTF-8 sequence
+  // straddles the boundary.
+  std::string prefix;
+  prefix.reserve(max_bytes + 1);
+  for (absl::string_view chunk : str.Chunks()) {
+    size_t to_copy = std::min(max_bytes + 1 - prefix.size(), chunk.size());
+    prefix.append(chunk.data(), to_copy);
+    if (prefix.size() == max_bytes + 1) {
+      break;
+    }
+  }
+  absl::string_view truncated = TruncateUtf8Prefix(prefix, max_bytes);
+  prefix.resize(truncated.size());
+  return prefix;
 }
 
 }  // namespace cel::internal
