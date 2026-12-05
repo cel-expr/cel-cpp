@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include "absl/status/status.h"
+#include "absl/strings/cord.h"
 #include "common/native_type.h"
 #include "common/value.h"
 #include "common/value_testing.h"
@@ -26,8 +27,10 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
+using testing::Optional;
 
 using ErrorValueTest = common_internal::ValueTest<>;
 
@@ -81,6 +84,14 @@ TEST_F(ErrorValueTest, NativeTypeId) {
   EXPECT_EQ(NativeTypeId::Of(
                 Value(ErrorValue::From(absl::CancelledError(), arena()))),
             NativeTypeId::For<ErrorValue>());
+}
+
+TEST_F(ErrorValueTest, UnknownFunctionResultError) {
+  ErrorValue err = UnknownFunctionResultError("lazy check", arena());
+  EXPECT_THAT(err.ToStatus(), StatusIs(absl::StatusCode::kUnavailable,
+                                       HasSubstr("lazy check")));
+  EXPECT_THAT(err.ToStatus().GetPayload("cel_is_unknown_function_result"),
+              Optional(absl::Cord("true")));
 }
 
 }  // namespace
