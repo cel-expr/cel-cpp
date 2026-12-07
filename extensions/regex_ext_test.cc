@@ -170,6 +170,62 @@ TEST(RegexExtTest, FollowsRegexOption) {
       IsEmpty());
 }
 
+TEST(RegexExtTest, LargeMultiGroupAndInvalidPatternErrorsTruncated) {
+  RuntimeOptions options;
+  options.enable_regex = true;
+  options.enable_qualified_type_identifiers = true;
+
+  ASSERT_OK_AND_ASSIGN(auto builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  ASSERT_THAT(
+      EnableReferenceResolver(builder, ReferenceResolverEnabled::kAlways),
+      IsOk());
+  ASSERT_THAT(EnableOptionalTypes(builder), IsOk());
+  ASSERT_THAT(RegisterRegexExtensionFunctions(builder), IsOk());
+  ASSERT_OK_AND_ASSIGN(auto runtime, std::move(builder).Build());
+
+  std::string large_pattern = "(a)(b)" + std::string(16384, 'c');
+  google::protobuf::Arena arena;
+  Activation activation;
+  activation.InsertOrAssignValue("p", StringValue::From(large_pattern, &arena));
+
+  for (absl::string_view expr_str :
+       {"regex.extract('ab', p)", "regex.extractAll('ab', p)"}) {
+    ASSERT_OK_AND_ASSIGN(auto parsed_expr, Parse(expr_str));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<cel::Program> program,
+        ProtobufRuntimeAdapter::CreateProgram(*runtime, parsed_expr));
+    ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+    ASSERT_TRUE(result.Is<ErrorValue>());
+    EXPECT_LE(result.GetError().ToStatus().message().size(), 256);
+    EXPECT_THAT(
+        result.GetError().ToStatus().message(),
+        HasSubstr("regular expression has more than one capturing group:"));
+    EXPECT_THAT(result.GetError().ToStatus().message(), HasSubstr("..."));
+  }
+
+  // Unmatched '(' causes RE2::error() to echo the entire pattern; CheckRE2
+  // must truncate it for both standard matches() and regex.extract/extractAll.
+  std::string invalid_large_pattern = "(" + std::string(16384, 'd');
+  activation.InsertOrAssignValue(
+      "bad_re", StringValue::From(invalid_large_pattern, &arena));
+  for (absl::string_view expr_str :
+       {"'a'.matches(bad_re)", "matches('a', bad_re)",
+        "regex.extract('a', bad_re)", "regex.extractAll('a', bad_re)"}) {
+    ASSERT_OK_AND_ASSIGN(auto parsed_expr, Parse(expr_str));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<cel::Program> program,
+        ProtobufRuntimeAdapter::CreateProgram(*runtime, parsed_expr));
+    ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+    ASSERT_TRUE(result.Is<ErrorValue>());
+    EXPECT_LE(result.GetError().ToStatus().message().size(), 256);
+    EXPECT_THAT(result.GetError().ToStatus().message(),
+                HasSubstr("invalid regular expression:"));
+    EXPECT_THAT(result.GetError().ToStatus().message(), HasSubstr("..."));
+  }
+}
+
 enum class EvaluationType {
   kBoolTrue,
   kOptionalValue,

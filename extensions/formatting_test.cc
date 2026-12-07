@@ -27,6 +27,8 @@
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/cord.h"
+#include "absl/strings/cord_test_helpers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -38,6 +40,7 @@
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
 #include "internal/testing_message_factory.h"
+#include "internal/utf8.h"
 #include "parser/options.h"
 #include "parser/parser.h"
 #include "runtime/activation.h"
@@ -120,6 +123,48 @@ TEST(StringFormatLimitsTest, MaxPrecisionOption) {
   ASSERT_TRUE(value.Is<ErrorValue>());
   EXPECT_THAT(value.GetError().ToStatus().message(),
               HasSubstr("precision specifier exceeds maximum of 99"));
+}
+
+TEST(StringFormatLimitsTest, LargeInvalidDoubleStringErrorTruncated) {
+  google::protobuf::Arena arena;
+  const RuntimeOptions options;
+  ASSERT_OK_AND_ASSIGN(auto builder,
+                       CreateStandardRuntimeBuilder(
+                           internal::GetTestingDescriptorPool(), options));
+  ASSERT_THAT(
+      RegisterStringFormattingFunctions(builder.function_registry(), options),
+      IsOk());
+  ASSERT_OK_AND_ASSIGN(auto runtime, std::move(builder).Build());
+
+  ASSERT_OK_AND_ASSIGN(ParsedExpr expr,
+                       Parse("'%f'.format([s])", "<input>", ParserOptions{}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       ProtobufRuntimeAdapter::CreateProgram(*runtime, expr));
+  Activation activation;
+  activation.InsertOrAssignValue(
+      "s", StringValue::From(std::string(16384, 'x'), &arena));
+
+  ASSERT_OK_AND_ASSIGN(Value value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(value.Is<ErrorValue>());
+  EXPECT_LE(value.GetError().ToStatus().message().size(), 256);
+  EXPECT_THAT(value.GetError().ToStatus().message(), HasSubstr("..."));
+
+  // Fragmented Cord-backed string with a 3-byte UTF-8 character ('€')
+  // straddling byte 128 across chunk boundaries is truncated cleanly.
+  std::string euros_prefix;
+  for (int i = 0; i < 42; ++i) {
+    euros_prefix.append("\xe2\x82\xac");
+  }
+  absl::Cord fragmented = absl::MakeFragmentedCord(
+      {euros_prefix + "\xe2\x82", "\xac" + std::string(16384, 'z')});
+  activation.InsertOrAssignValue("s", StringValue::From(fragmented, &arena));
+  ASSERT_OK_AND_ASSIGN(Value cord_value, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(cord_value.Is<ErrorValue>());
+  EXPECT_LE(cord_value.GetError().ToStatus().message().size(), 256);
+  EXPECT_TRUE(
+      internal::Utf8IsValid(cord_value.GetError().ToStatus().message()));
+  EXPECT_THAT(cord_value.GetError().ToStatus().message(),
+              HasSubstr("\xe2\x82\xac..."));
 }
 
 INSTANTIATE_TEST_SUITE_P(StringFormatLimitsTest, StringFormatLimitsTest,

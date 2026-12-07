@@ -101,8 +101,10 @@ cc_library(
     name = "re2_options",
     hdrs = ["re2_options.h"],
     deps = [
+        ":strings",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_googlesource_code_re2//:re2",
     ],
 )

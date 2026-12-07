@@ -15,11 +15,17 @@
 #ifndef THIRD_PARTY_CEL_CPP_INTERNAL_RE2_OPTIONS_H_
 #define THIRD_PARTY_CEL_CPP_INTERNAL_RE2_OPTIONS_H_
 
+#include <cstddef>
+
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "internal/strings.h"
 #include "re2/re2.h"
 
 namespace cel::internal {
+
+inline constexpr size_t kMaxRE2ErrorBytes = 128;
 
 inline RE2::Options MakeRE2Options() {
   RE2::Options options;
@@ -29,16 +35,22 @@ inline RE2::Options MakeRE2Options() {
 
 inline absl::Status CheckRE2(const RE2& re, int max_program_size) {
   if (!re.ok()) {
+    absl::string_view error = re.error();
+    absl::string_view suffix = "";
+    if (error.size() > kMaxRE2ErrorBytes) {
+      error = TruncateUtf8Prefix(error, kMaxRE2ErrorBytes);
+      suffix = "...";
+    }
     switch (re.error_code()) {
       case RE2::ErrorInternal:
         return absl::InternalError(
-            absl::StrCat("internal RE2 error: ", re.error()));
+            absl::StrCat("internal RE2 error: ", error, suffix));
       case RE2::ErrorPatternTooLarge:
         return absl::InvalidArgumentError(
-            absl::StrCat("regular expression too large: ", re.error()));
+            absl::StrCat("regular expression too large: ", error, suffix));
       default:
         return absl::InvalidArgumentError(
-            absl::StrCat("invalid regular expression: ", re.error()));
+            absl::StrCat("invalid regular expression: ", error, suffix));
     }
   }
   int program_size = re.ProgramSize();
