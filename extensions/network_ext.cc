@@ -21,6 +21,7 @@
 #include "absl/base/attributes.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -529,9 +530,7 @@ absl::Status RegisterNetworkFunctions(RuntimeBuilder& builder,
 absl::StatusOr<OpaqueValue> CreateNetIpValue(
     absl::string_view ip,
     google::protobuf::Arena* absl_nonnull arena ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  if (arena == nullptr) {
-    return absl::InvalidArgumentError("arena must not be null");
-  }
+  ABSL_DCHECK(arena != nullptr);
   CEL_ASSIGN_OR_RETURN(internal::IpAddr parsed, internal::ParseIp(ip));
   return IpOpaqueValue::Make(parsed, arena);
 }
@@ -539,9 +538,7 @@ absl::StatusOr<OpaqueValue> CreateNetIpValue(
 absl::StatusOr<OpaqueValue> CreateNetCidrValue(
     absl::string_view cidr,
     google::protobuf::Arena* absl_nonnull arena ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  if (arena == nullptr) {
-    return absl::InvalidArgumentError("arena must not be null");
-  }
+  ABSL_DCHECK(arena != nullptr);
   CEL_ASSIGN_OR_RETURN(internal::CidrPrefix parsed, internal::ParseCidr(cidr));
   return CidrOpaqueValue::Make(parsed, arena);
 }

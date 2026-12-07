@@ -421,11 +421,6 @@ TEST(NetworkExtTest, FragmentedCordStringValues) {
 
 TEST(NetworkExtTest, HostBoundNetIpAndNetCidrValues) {
   google::protobuf::Arena arena;
-  google::protobuf::Arena* null_arena = nullptr;
-  EXPECT_THAT(CreateNetIpValue("192.168.1.42", null_arena),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(CreateNetCidrValue("192.168.1.0/24", null_arena),
-              StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(CreateNetIpValue("invalid", &arena),
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(CreateNetCidrValue("invalid/24", &arena),
