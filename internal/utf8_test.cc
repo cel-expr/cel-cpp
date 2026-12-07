@@ -14,7 +14,9 @@
 
 #include "internal/utf8.h"
 
+#include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/strings/cord.h"
@@ -161,6 +163,88 @@ TEST(Utf8Validate, Cord) {
   EXPECT_EQ(Utf8Validate(absl::Cord("a\xe2\x80")).first, 1);
 }
 
+TEST(Utf8Validate, CordFragmentedBoundaryCases) {
+  auto make_byte_fragmented = [](absl::string_view text) {
+    std::vector<std::string> parts;
+    parts.reserve(text.size());
+    for (char c : text) {
+      parts.emplace_back(1, c);
+    }
+    return absl::MakeFragmentedCord(parts);
+  };
+
+  // Multi-byte UTF-8 sequences split across single-byte Cord chunks.
+  const std::string valid_inputs[] = {
+      "",
+      "a",
+      std::string("\x00\x7f", 2),
+      "\xd0\x96\xd0\x96",
+      "\xe2\x98\xba\xe2\x98\xbb\xe2\x98\xb9",
+      "\xf4\x8f\xbf\xbf",
+      "a\xc2\x80\xe2\x98\xba\xf0\x9f\x98\x80z",
+  };
+  for (const std::string& text : valid_inputs) {
+    absl::Cord fragmented = make_byte_fragmented(text);
+    EXPECT_TRUE(Utf8IsValid(fragmented)) << absl::CHexEscape(text);
+    EXPECT_EQ(Utf8CodePointCount(fragmented), Utf8CodePointCount(text))
+        << absl::CHexEscape(text);
+    EXPECT_EQ(Utf8Validate(fragmented), Utf8Validate(text))
+        << absl::CHexEscape(text);
+  }
+
+  // Invalid, overlong, surrogate, out-of-range, and truncated sequences split
+  // across single-byte Cord chunks.
+  const std::string invalid_inputs[] = {
+      "\x80",
+      "\xc0\x80",
+      "\xe0\x80\x80",
+      "\xe2\x80",
+      "a\xe2\x80",
+      std::string("\xe2\x00", 2),
+      "\xed\xa0\x80",
+      "\xf0\x80\x80\x80",
+      "\xf0\x9f\xc2\x80",
+      "\xf4\x90\x80\x80",
+      "abc\xf0\x90\x80",
+      "abc\xf0\x90\x80z",
+  };
+  for (const std::string& text : invalid_inputs) {
+    absl::Cord fragmented = make_byte_fragmented(text);
+    EXPECT_FALSE(Utf8IsValid(fragmented)) << absl::CHexEscape(text);
+    EXPECT_EQ(Utf8CodePointCount(fragmented), Utf8CodePointCount(text))
+        << absl::CHexEscape(text);
+    EXPECT_EQ(Utf8Validate(fragmented), Utf8Validate(text))
+        << absl::CHexEscape(text);
+  }
+}
+
+TEST(Utf8Validate, LargeFragmentedCordUnalignedMultiByteChunks) {
+  // Slice an unaligned multi-byte UTF-8 stream ("a€😀" = 8 bytes, 3 code
+  // points) into 1,024 chunks of 509 bytes (~521 KiB) so multi-byte sequences
+  // cross chunk boundaries and absl::Cord forms a multi-level CordRepBtree.
+  constexpr size_t kChunkCount = 1024;
+  constexpr size_t kChunkSize = 509;
+  constexpr absl::string_view kPattern = "a\xe2\x82\xac\xf0\x9f\x98\x80";
+  std::string flat;
+  flat.reserve(kChunkCount * kChunkSize + kPattern.size());
+  while (flat.size() < kChunkCount * kChunkSize) {
+    flat.append(kPattern);
+  }
+  const size_t expected_code_points = (flat.size() / kPattern.size()) * 3;
+  std::vector<absl::string_view> chunks;
+  chunks.reserve(kChunkCount + 1);
+  for (size_t offset = 0; offset < flat.size(); offset += kChunkSize) {
+    chunks.push_back(absl::string_view(flat).substr(offset, kChunkSize));
+  }
+  absl::Cord cord = absl::MakeFragmentedCord(chunks);
+
+  std::pair<size_t, bool> validated = Utf8Validate(cord);
+  EXPECT_TRUE(validated.second);
+  EXPECT_EQ(validated.first, expected_code_points);
+  EXPECT_TRUE(Utf8IsValid(cord));
+  EXPECT_EQ(Utf8CodePointCount(cord), expected_code_points);
+}
+
 struct Utf8EncodeTestCase final {
   char32_t code_point;
   absl::string_view code_units;
@@ -265,6 +349,8 @@ TEST_P(Utf8DecodeTest, CordFragmented) {
       << absl::CHexEscape(test_case.code_units);
   EXPECT_EQ(code_point, test_case.code_point)
       << absl::CHexEscape(test_case.code_units);
+  it = cord.char_begin();
+  EXPECT_EQ(Utf8Decode(it, nullptr), test_case.code_units.size());
 }
 
 INSTANTIATE_TEST_SUITE_P(Utf8DecodeTest, Utf8DecodeTest,
@@ -416,6 +502,41 @@ void BM_Utf8Validate_Cord_JapaneseTen(benchmark::State& state) {
 }
 
 BENCHMARK(BM_Utf8Validate_Cord_JapaneseTen);
+
+absl::Cord MakeFragmentedBenchmarkCord() {
+  constexpr size_t kChunkCount = 512;
+  constexpr size_t kChunkSize = 509;
+  constexpr absl::string_view kPattern = "a\xe2\x82\xac\xf0\x9f\x98\x80";
+  std::string flat;
+  flat.reserve(kChunkCount * kChunkSize + kPattern.size());
+  while (flat.size() < kChunkCount * kChunkSize) {
+    flat.append(kPattern);
+  }
+  std::vector<absl::string_view> chunks;
+  chunks.reserve(kChunkCount + 1);
+  for (size_t offset = 0; offset < flat.size(); offset += kChunkSize) {
+    chunks.push_back(absl::string_view(flat).substr(offset, kChunkSize));
+  }
+  return absl::MakeFragmentedCord(chunks);
+}
+
+void BM_Utf8Validate_Cord_Fragmented(benchmark::State& state) {
+  absl::Cord value = MakeFragmentedBenchmarkCord();
+  for (auto s : state) {
+    benchmark::DoNotOptimize(Utf8Validate(value));
+  }
+}
+
+BENCHMARK(BM_Utf8Validate_Cord_Fragmented);
+
+void BM_Utf8CodePointCount_Cord_Fragmented(benchmark::State& state) {
+  absl::Cord value = MakeFragmentedBenchmarkCord();
+  for (auto s : state) {
+    benchmark::DoNotOptimize(Utf8CodePointCount(value));
+  }
+}
+
+BENCHMARK(BM_Utf8CodePointCount_Cord_Fragmented);
 
 }  // namespace
 }  // namespace cel::internal

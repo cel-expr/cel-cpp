@@ -128,79 +128,61 @@ class StringReader final {
 class CordReader final {
  public:
   explicit CordReader(const absl::Cord& input)
-      : input_(input), size_(input_.size()), buffer_(), index_(0) {}
+      : it_(input.char_begin()), remaining_(input.size()) {}
 
-  size_t Remaining() const { return size_; }
+  size_t Remaining() const { return remaining_; }
 
-  bool HasRemaining() const { return size_ != 0; }
+  bool HasRemaining() const { return remaining_ != 0; }
 
   absl::string_view Peek(size_t n) {
+    ABSL_ASSERT(n > 0);
     ABSL_ASSERT(n <= Remaining());
-    if (n == 0) {
-      return absl::string_view();
+    ABSL_ASSERT(n <= kUtf8Max - 1);
+    absl::string_view chunk = absl::Cord::ChunkRemaining(it_);
+    if (ABSL_PREDICT_TRUE(n <= chunk.size())) {
+      return chunk.substr(0, n);
     }
-    if (n <= buffer_.size() - index_) {
-      // Enough data remaining in temporary buffer.
-      return absl::string_view(buffer_).substr(index_, n);
-    }
-    // We do not have enough data. See if we can fit it without allocating by
-    // shifting data back to the beginning of the buffer.
-    if (buffer_.capacity() >= n) {
-      // It will fit in the current capacity, see if we need to shift the
-      // existing data to make it fit.
-      if (buffer_.capacity() - buffer_.size() < n && index_ != 0) {
-        // We need to shift.
-        buffer_.erase(buffer_.begin(), buffer_.begin() + index_);
-        index_ = 0;
+    // The requested bytes span multiple chunks. Copy at most kUtf8Max - 1
+    // bytes into a small stack buffer without mutating the underlying Cord.
+    size_t copied = chunk.size();
+    std::memcpy(scratch_, chunk.data(), copied);
+    absl::Cord::CharIterator next = it_;
+    absl::Cord::Advance(&next, copied);
+    while (copied < n) {
+      chunk = absl::Cord::ChunkRemaining(next);
+      size_t to_copy = std::min(n - copied, chunk.size());
+      std::memcpy(scratch_ + copied, chunk.data(), to_copy);
+      copied += to_copy;
+      if (copied < n) {
+        absl::Cord::Advance(&next, to_copy);
       }
     }
-    // Ensure we never reserve less than kUtf8Max.
-    buffer_.reserve(std::max(buffer_.size() + n, kUtf8Max));
-    size_t to_copy = n - (buffer_.size() - index_);
-    absl::CopyCordToString(input_.Subcord(0, to_copy), &buffer_);
-    input_.RemovePrefix(to_copy);
-    return absl::string_view(buffer_).substr(index_, n);
+    return absl::string_view(scratch_, n);
   }
 
   char Read() {
-    char value = Peek(1).front();
-    Advance(1);
+    ABSL_ASSERT(HasRemaining());
+    char value = *it_;
+    ++it_;
+    --remaining_;
     return value;
   }
 
   void Advance(size_t n) {
     ABSL_ASSERT(n <= Remaining());
-    if (n == 0) {
-      return;
-    }
-    if (index_ < buffer_.size()) {
-      size_t count = std::min(n, buffer_.size() - index_);
-      index_ += count;
-      n -= count;
-      size_ -= count;
-      if (index_ < buffer_.size()) {
-        return;
-      }
-      // Temporary buffer is empty, clear it.
-      buffer_.clear();
-      index_ = 0;
-    }
-    input_.RemovePrefix(n);
-    size_ -= n;
+    absl::Cord::Advance(&it_, n);
+    remaining_ -= n;
   }
 
   void Reset(const absl::Cord& input) {
-    input_ = input;
-    size_ = input_.size();
-    buffer_.clear();
-    index_ = 0;
+    it_ = input.char_begin();
+    remaining_ = input.size();
   }
 
  private:
-  absl::Cord input_;
-  size_t size_;
-  std::string buffer_;
-  size_t index_;
+  absl::Cord::CharIterator it_;
+  size_t remaining_ = 0;
+  char scratch_[kUtf8Max - 1];
 };
 
 template <typename BufferedByteReader>
