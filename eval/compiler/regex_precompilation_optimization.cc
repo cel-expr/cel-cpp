@@ -14,7 +14,6 @@
 
 #include "eval/compiler/regex_precompilation_optimization.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -27,10 +26,10 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "base/builtins.h"
 #include "common/ast.h"
 #include "common/expr.h"
 #include "common/native_type.h"
+#include "common/standard_definitions.h"
 #include "common/value.h"
 #include "eval/compiler/flat_expr_builder_extensions.h"
 #include "eval/eval/evaluator_core.h"
@@ -51,17 +50,15 @@ using ::cel::Value;
 
 using ReferenceMap = absl::flat_hash_map<int64_t, Reference>;
 
-bool IsFunctionOverload(const Expr& expr, absl::string_view function,
-                        absl::string_view overload, size_t arity,
-                        const ReferenceMap& reference_map) {
+bool IsMatchesOverload(const Expr& expr, const ReferenceMap& reference_map) {
   if (!expr.has_call_expr()) {
     return false;
   }
   const auto& call_expr = expr.call_expr();
-  if (call_expr.function() != function) {
+  if (call_expr.function() != cel::StandardFunctions::kRegexMatch) {
     return false;
   }
-  if (call_expr.args().size() + (call_expr.has_target() ? 1 : 0) != arity) {
+  if (call_expr.args().size() + (call_expr.has_target() ? 1 : 0) != 2) {
     return false;
   }
 
@@ -72,10 +69,13 @@ bool IsFunctionOverload(const Expr& expr, absl::string_view function,
     return true;
   }
 
+  const absl::string_view expected_overload =
+      call_expr.has_target() ? cel::StandardOverloadIds::kMatchesMember
+                             : cel::StandardOverloadIds::kMatches;
   auto reference = reference_map.find(expr.id());
   if (reference != reference_map.end() &&
       reference->second.overload_id().size() == 1 &&
-      reference->second.overload_id().front() == overload) {
+      reference->second.overload_id().front() == expected_overload) {
     return true;
   }
   return false;
@@ -124,8 +124,7 @@ class RegexPrecompilationOptimization : public ProgramOptimizer {
   absl::Status OnPostVisit(PlannerContext& context, const Expr& node) override {
     // Check that this is the correct matches overload instead of a user defined
     // overload.
-    if (!IsFunctionOverload(node, cel::builtin::kRegexMatch, "matches_string",
-                            2, reference_map_)) {
+    if (!IsMatchesOverload(node, reference_map_)) {
       return absl::OkStatus();
     }
 

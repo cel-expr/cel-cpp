@@ -168,6 +168,28 @@ TEST(OptimizedRuntimeBuilderFactoryTest, RegexPrecompilation) {
     EXPECT_THAT(runtime->CreateProgram(std::move(ast)),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
+
+  // Valid constant regex using global matches() overload succeeds.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                         CompileTestExpr("matches(s, '^a+b+$')"));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                         runtime->CreateProgram(std::move(ast)));
+
+    google::protobuf::Arena arena;
+    Activation activation;
+    activation.InsertOrAssignValue("s", StringValue::From("aaabbb", &arena));
+    ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+    EXPECT_THAT(result, BoolValueIs(true));
+  }
+
+  // Invalid constant regex using global matches() overload fails at plan time.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                         CompileTestExpr("matches(s, '[invalid')"));
+    EXPECT_THAT(runtime->CreateProgram(std::move(ast)),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 struct EvaluateResultTestCase {

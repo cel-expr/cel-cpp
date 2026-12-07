@@ -41,17 +41,17 @@ inline absl::Status CheckRE2(const RE2& re, int max_program_size) {
             absl::StrCat("invalid regular expression: ", re.error()));
     }
   }
-  int program_size = re.ProgramSize();
-  if (max_program_size > 0 && program_size > 0 &&
-      program_size > max_program_size) {
-    return absl::InvalidArgumentError(
-        "regular expression exceeds max allowed size");
-  }
-  int reverse_program_size = re.ReverseProgramSize();
-  if (max_program_size > 0 && reverse_program_size > 0 &&
-      reverse_program_size > max_program_size) {
-    return absl::InvalidArgumentError(
-        "regular expression exceeds max allowed size");
+  if (max_program_size > 0) {
+    int program_size = re.ProgramSize();
+    if (program_size < 0 || program_size > max_program_size) {
+      return absl::InvalidArgumentError(
+          "regular expression exceeds max allowed size");
+    }
+    int reverse_program_size = re.ReverseProgramSize();
+    if (reverse_program_size < 0 || reverse_program_size > max_program_size) {
+      return absl::InvalidArgumentError(
+          "regular expression exceeds max allowed size");
+    }
   }
   return absl::OkStatus();
 }

@@ -23,6 +23,7 @@
 #include "cel/expr/syntax.pb.h"
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "common/ast.h"
 #include "eval/compiler/cel_expression_builder_flat_impl.h"
 #include "eval/compiler/constant_folding.h"
@@ -49,12 +50,14 @@
 namespace google::api::expr::runtime {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::cel::RuntimeIssue;
 using ::cel::runtime_internal::IssueCollector;
 using ::cel::runtime_internal::NewTestingRuntimeEnv;
 using ::cel::runtime_internal::RuntimeEnv;
 using ::google::api::expr::parser::Parse;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 namespace exprpb = cel::expr;
 
@@ -144,6 +147,105 @@ TEST_P(RegexPrecompilationExtensionTest, OptimizeableExpression) {
 
   ASSERT_OK(plan->Trace(activation, &arena, RecordStringValues()));
   EXPECT_THAT(string_values_, ElementsAre("input123"));
+}
+
+TEST_P(RegexPrecompilationExtensionTest, OptimizeableGlobalMatchesExpression) {
+  builder_.flat_expr_builder().AddProgramOptimizer(
+      CreateRegexPrecompilationExtension(options_.regex_max_program_size));
+
+  ASSERT_OK_AND_ASSIGN(exprpb::ParsedExpr parsed_expr,
+                       Parse("matches(input, r'[a-zA-Z]+[0-9]*')"));
+
+  exprpb::CheckedExpr expr;
+  expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+  expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+  (*expr.mutable_reference_map())[expr.expr().id()].add_overload_id("matches");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CelExpression> plan,
+                       builder_.CreateExpression(&expr));
+
+  Activation activation;
+  google::protobuf::Arena arena;
+  activation.InsertValue("input", CelValue::CreateStringView("input123"));
+
+  ASSERT_OK_AND_ASSIGN(CelValue result,
+                       plan->Trace(activation, &arena, RecordStringValues()));
+  ASSERT_TRUE(result.IsBool());
+  EXPECT_TRUE(result.BoolOrDie());
+  EXPECT_THAT(string_values_, ElementsAre("input123"));
+}
+
+TEST_P(RegexPrecompilationExtensionTest,
+       OversizedGlobalMatchesExpressionFailsCompilation) {
+  builder_.flat_expr_builder().AddProgramOptimizer(
+      CreateRegexPrecompilationExtension(options_.regex_max_program_size));
+
+  ASSERT_OK_AND_ASSIGN(exprpb::ParsedExpr parsed_expr,
+                       Parse("matches(input, r'a{150}')"));
+
+  exprpb::CheckedExpr expr;
+  expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+  expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+  (*expr.mutable_reference_map())[expr.expr().id()].add_overload_id("matches");
+
+  EXPECT_THAT(builder_.CreateExpression(&expr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds max allowed size")));
+}
+
+TEST_P(RegexPrecompilationExtensionTest,
+       DoesNotOptimizeMismatchedMemberOverloadId) {
+  builder_.flat_expr_builder().AddProgramOptimizer(
+      CreateRegexPrecompilationExtension(options_.regex_max_program_size));
+
+  ASSERT_OK_AND_ASSIGN(exprpb::ParsedExpr parsed_expr,
+                       Parse("input.matches(r'[a-zA-Z]+[0-9]*')"));
+
+  exprpb::CheckedExpr expr;
+  expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+  expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+  (*expr.mutable_reference_map())[expr.expr().id()].add_overload_id("matches");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CelExpression> plan,
+                       builder_.CreateExpression(&expr));
+
+  Activation activation;
+  google::protobuf::Arena arena;
+  activation.InsertValue("input", CelValue::CreateStringView("input123"));
+
+  ASSERT_OK_AND_ASSIGN(CelValue result,
+                       plan->Trace(activation, &arena, RecordStringValues()));
+  ASSERT_TRUE(result.IsBool());
+  EXPECT_TRUE(result.BoolOrDie());
+  EXPECT_THAT(string_values_, ElementsAre("input123", "[a-zA-Z]+[0-9]*"));
+}
+
+TEST_P(RegexPrecompilationExtensionTest,
+       DoesNotOptimizeMismatchedGlobalOverloadId) {
+  builder_.flat_expr_builder().AddProgramOptimizer(
+      CreateRegexPrecompilationExtension(options_.regex_max_program_size));
+
+  ASSERT_OK_AND_ASSIGN(exprpb::ParsedExpr parsed_expr,
+                       Parse("matches(input, r'[a-zA-Z]+[0-9]*')"));
+
+  exprpb::CheckedExpr expr;
+  expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+  expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+  (*expr.mutable_reference_map())[expr.expr().id()].add_overload_id(
+      "matches_string");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CelExpression> plan,
+                       builder_.CreateExpression(&expr));
+
+  Activation activation;
+  google::protobuf::Arena arena;
+  activation.InsertValue("input", CelValue::CreateStringView("input123"));
+
+  ASSERT_OK_AND_ASSIGN(CelValue result,
+                       plan->Trace(activation, &arena, RecordStringValues()));
+  ASSERT_TRUE(result.IsBool());
+  EXPECT_TRUE(result.BoolOrDie());
+  EXPECT_THAT(string_values_, ElementsAre("input123", "[a-zA-Z]+[0-9]*"));
 }
 
 TEST_P(RegexPrecompilationExtensionTest, OptimizeParsedExpr) {
@@ -246,6 +348,31 @@ TEST_P(RegexConstFoldInteropTest, StringConstantOptimizeable) {
 
   ASSERT_OK(plan->Trace(activation, &arena, RecordStringValues()));
   EXPECT_THAT(string_values_, ElementsAre("input123"));
+}
+
+TEST_P(RegexConstFoldInteropTest, GlobalMatchesStringConstantOptimizeable) {
+  builder_.flat_expr_builder().AddProgramOptimizer(
+      CreateRegexPrecompilationExtension(options_.regex_max_program_size));
+
+  ASSERT_OK_AND_ASSIGN(exprpb::ParsedExpr parsed_expr,
+                       Parse("matches(input, 'abc' + 'def')"));
+
+  exprpb::CheckedExpr expr;
+  expr.mutable_expr()->Swap(parsed_expr.mutable_expr());
+  expr.mutable_source_info()->Swap(parsed_expr.mutable_source_info());
+  (*expr.mutable_reference_map())[expr.expr().id()].add_overload_id("matches");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CelExpression> plan,
+                       builder_.CreateExpression(&expr));
+  Activation activation;
+  google::protobuf::Arena arena;
+  activation.InsertValue("input", CelValue::CreateStringView("abcdef"));
+
+  ASSERT_OK_AND_ASSIGN(CelValue result,
+                       plan->Trace(activation, &arena, RecordStringValues()));
+  ASSERT_TRUE(result.IsBool());
+  EXPECT_TRUE(result.BoolOrDie());
+  EXPECT_THAT(string_values_, ElementsAre("abcdef"));
 }
 
 TEST_P(RegexConstFoldInteropTest, WrongTypeNotOptimized) {
