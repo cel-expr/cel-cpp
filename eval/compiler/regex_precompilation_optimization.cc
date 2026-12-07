@@ -14,7 +14,6 @@
 
 #include "eval/compiler/regex_precompilation_optimization.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -31,6 +30,7 @@
 #include "common/ast.h"
 #include "common/expr.h"
 #include "common/native_type.h"
+#include "common/standard_definitions.h"
 #include "common/value.h"
 #include "eval/compiler/flat_expr_builder_extensions.h"
 #include "eval/eval/evaluator_core.h"
@@ -51,17 +51,17 @@ using ::cel::Value;
 
 using ReferenceMap = absl::flat_hash_map<int64_t, Reference>;
 
-bool IsFunctionOverload(const Expr& expr, absl::string_view function,
-                        absl::string_view overload, size_t arity,
-                        const ReferenceMap& reference_map) {
+bool IsMatchesCall(const Expr& expr, const ReferenceMap& reference_map) {
   if (!expr.has_call_expr()) {
     return false;
   }
-  const auto& call_expr = expr.call_expr();
-  if (call_expr.function() != function) {
+  const CallExpr& call_expr = expr.call_expr();
+  if (call_expr.function() != cel::builtin::kRegexMatch) {
     return false;
   }
-  if (call_expr.args().size() + (call_expr.has_target() ? 1 : 0) != arity) {
+  const bool has_target = call_expr.has_target();
+  if (has_target ? call_expr.args().size() != 1
+                 : call_expr.args().size() != 2) {
     return false;
   }
 
@@ -72,10 +72,17 @@ bool IsFunctionOverload(const Expr& expr, absl::string_view function,
     return true;
   }
 
+  // For CheckedExprs, require an exact match against the standard overload ID
+  // for the call form: member `target.matches(re)` (1 arg) uses kMatchesMember
+  // and global `matches(subject, re)` (2 args) uses kMatches. Custom,
+  // mismatched, or multi-overload references are left untouched.
+  const absl::string_view expected_overload =
+      has_target ? cel::StandardOverloadIds::kMatchesMember
+                 : cel::StandardOverloadIds::kMatches;
   auto reference = reference_map.find(expr.id());
   if (reference != reference_map.end() &&
       reference->second.overload_id().size() == 1 &&
-      reference->second.overload_id().front() == overload) {
+      reference->second.overload_id().front() == expected_overload) {
     return true;
   }
   return false;
@@ -122,10 +129,9 @@ class RegexPrecompilationOptimization : public ProgramOptimizer {
   }
 
   absl::Status OnPostVisit(PlannerContext& context, const Expr& node) override {
-    // Check that this is the correct matches overload instead of a user defined
-    // overload.
-    if (!IsFunctionOverload(node, cel::builtin::kRegexMatch, "matches_string",
-                            2, reference_map_)) {
+    // Check that this is a standard matches overload (member `matches_string`
+    // or global `matches`) instead of a user defined overload.
+    if (!IsMatchesCall(node, reference_map_)) {
       return absl::OkStatus();
     }
 
@@ -173,14 +179,14 @@ class RegexPrecompilationOptimization : public ProgramOptimizer {
       return std::nullopt;
     }
     std::optional<Value> constant;
-      // otherwise stack-machine program.
-      ExecutionPathView re_plan = context.GetSubplan(re_expr);
-      if (re_plan.size() == 1) {
-        cel::Value val;
-        if (GetIfConstant(re_plan[0], val)) {
-          constant = std::move(val);
-        }
+    // otherwise stack-machine program.
+    ExecutionPathView re_plan = context.GetSubplan(re_expr);
+    if (re_plan.size() == 1) {
+      cel::Value val;
+      if (GetIfConstant(re_plan[0], val)) {
+        constant = std::move(val);
       }
+    }
 
     if (constant.has_value() && constant->IsString()) {
       return constant->GetString().ToString();
