@@ -733,7 +733,9 @@ absl::StatusOr<std::unique_ptr<CompilerBuilder>> Env::NewCompilerBuilder()
   // Variable and function types are resolved against the protobuf types first,
   // then against the custom type introspectors in registration order, and
   // finally against the types declared in the config. Names that are not found
-  // are treated as opaque types.
+  // are treated as opaque types here; when
+  // `CheckerOptions::enable_opaque_type_validation` is enabled, the type
+  // checker rejects opaque types that are not declared.
   DescriptorPoolTypeIntrospector proto_type_introspector(
       checker_builder.descriptor_pool());
   std::vector<const TypeIntrospector* absl_nonnull> type_introspectors;
