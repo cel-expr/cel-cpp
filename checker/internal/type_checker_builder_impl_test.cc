@@ -912,5 +912,120 @@ TEST(TypeCheckerBuilderImplTest, AddTypeProviderUniquePtr) {
                 AbstractType("com.example.CustomType", {}))));
 }
 
+TEST(TypeCheckerBuilderImplTest, SetExpectedTypeFromLibrary) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "expected_type_lib",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(IntType());
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder.Build());
+  ASSERT_OK_AND_ASSIGN(auto int_ast, MakeTestParsedAst("1"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult int_result,
+                       checker->Check(std::move(int_ast)));
+  EXPECT_TRUE(int_result.IsValid());
+
+  ASSERT_OK_AND_ASSIGN(auto str_ast, MakeTestParsedAst("'hello'"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult str_result,
+                       checker->Check(std::move(str_ast)));
+  EXPECT_FALSE(str_result.IsValid());
+}
+
+TEST(TypeCheckerBuilderImplTest, DirectSetExpectedTypeOverridesLibrary) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  builder.SetExpectedType(StringType());
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "expected_type_lib",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(IntType());
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder.Build());
+  ASSERT_OK_AND_ASSIGN(auto str_ast, MakeTestParsedAst("'hello'"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult str_result,
+                       checker->Check(std::move(str_ast)));
+  EXPECT_TRUE(str_result.IsValid());
+
+  ASSERT_OK_AND_ASSIGN(auto int_ast, MakeTestParsedAst("1"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult int_result,
+                       checker->Check(std::move(int_ast)));
+  EXPECT_FALSE(int_result.IsValid());
+}
+
+TEST(TypeCheckerBuilderImplTest,
+     SetExpectedTypeAnonymousLibraryBeforeNamedLibrary) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(IntType());
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "named_lib",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(StringType());
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder.Build());
+  ASSERT_OK_AND_ASSIGN(auto str_ast, MakeTestParsedAst("'hello'"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult str_result,
+                       checker->Check(std::move(str_ast)));
+  EXPECT_TRUE(str_result.IsValid());
+
+  ASSERT_OK_AND_ASSIGN(auto int_ast, MakeTestParsedAst("1"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult int_result,
+                       checker->Check(std::move(int_ast)));
+  EXPECT_FALSE(int_result.IsValid());
+}
+
+TEST(TypeCheckerBuilderImplTest,
+     SetExpectedTypeNamedLibraryBeforeAnonymousLibrary) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "named_lib",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(IntType());
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(StringType());
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder.Build());
+  ASSERT_OK_AND_ASSIGN(auto str_ast, MakeTestParsedAst("'hello'"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult str_result,
+                       checker->Check(std::move(str_ast)));
+  EXPECT_TRUE(str_result.IsValid());
+
+  ASSERT_OK_AND_ASSIGN(auto int_ast, MakeTestParsedAst("1"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult int_result,
+                       checker->Check(std::move(int_ast)));
+  EXPECT_FALSE(int_result.IsValid());
+}
+
 }  // namespace
 }  // namespace cel::checker_internal

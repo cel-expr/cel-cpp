@@ -309,6 +309,10 @@ absl::Status TypeCheckerBuilderImpl::ApplyConfig(
 
   CEL_RETURN_IF_ERROR(env.CreateProtoTypeMaskRegistry(config.proto_type_masks));
 
+  if (config.expected_type.has_value()) {
+    env.set_expected_type(*config.expected_type);
+  }
+
   return absl::OkStatus();
 }
 
@@ -323,26 +327,20 @@ absl::Status TypeCheckerBuilderImpl::ConfigureTypeCheckEnv(TypeCheckEnv& env) {
   if (expression_container_.has_value()) {
     env.set_container(*expression_container_);
   }
-  if (expected_type_.has_value()) {
-    env.set_expected_type(*expected_type_);
-  }
 
-  ConfigRecord anonymous_config;
   std::vector<ConfigRecord> configs;
+  configs.reserve(libraries_.size());
   for (const auto& library : libraries_) {
-    ConfigRecord* config = &anonymous_config;
-    if (!library.id.empty()) {
-      configs.emplace_back();
-      config = &configs.back();
-      config->id = library.id;
-    }
+    configs.emplace_back();
+    ConfigRecord* config = &configs.back();
+    config->id = library.id;
     CEL_RETURN_IF_ERROR(BuildLibraryConfig(library, config));
   }
 
   env.proto_type_introspector().set_use_json_name(
       options_.use_json_field_names);
 
-  for (const ConfigRecord& config : configs) {
+  for (ConfigRecord& config : configs) {
     TypeCheckerSubset* subset = nullptr;
     if (!config.id.empty()) {
       auto it = subsets_.find(config.id);
@@ -352,8 +350,6 @@ absl::Status TypeCheckerBuilderImpl::ConfigureTypeCheckEnv(TypeCheckEnv& env) {
     }
     CEL_RETURN_IF_ERROR(ApplyConfig(std::move(config), subset, env));
   }
-  CEL_RETURN_IF_ERROR(ApplyConfig(std::move(anonymous_config),
-                                  /*subset=*/nullptr, env));
 
   CEL_RETURN_IF_ERROR(ApplyConfig(default_config_, /*subset=*/nullptr, env));
   if (type_arena_ != nullptr) {
@@ -486,7 +482,7 @@ void TypeCheckerBuilderImpl::SetExpressionContainer(
 }
 
 void TypeCheckerBuilderImpl::SetExpectedType(const Type& type) {
-  expected_type_ = type;
+  target_config_->expected_type = type;
 }
 
 }  // namespace cel::checker_internal
