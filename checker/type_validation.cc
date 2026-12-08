@@ -56,16 +56,32 @@ absl::Status ValidateType(const Type& t, bool check_type_param_name,
       return ValidateType(value_type, check_type_param_name, depth_limit,
                           remaining_depth);
     }
+    case TypeKind::kEnum: {
+      EnumType enum_type = t.GetEnum();
+      if (!static_cast<bool>(enum_type)) {
+        return absl::InvalidArgumentError(
+            "an empty enum type cannot be used in a type declaration");
+      }
+      return absl::OkStatus();
+    }
     case TypeKind::kStruct: {
       auto message_type = t.AsMessage();
       if (message_type.has_value() && !static_cast<bool>(*message_type)) {
         return absl::InvalidArgumentError(
             "an empty message type cannot be used in a type declaration");
       }
+      if (!static_cast<bool>(t.GetStruct())) {
+        return absl::InvalidArgumentError(
+            "an empty struct type cannot be used in a type declaration");
+      }
       return absl::OkStatus();
     }
     case TypeKind::kOpaque: {
       OpaqueType opaque_type = t.GetOpaque();
+      if (!static_cast<bool>(opaque_type)) {
+        return absl::InvalidArgumentError(
+            "an empty opaque type cannot be used in a type declaration");
+      }
       for (Type type_param : opaque_type.GetParameters()) {
         CEL_RETURN_IF_ERROR(ValidateType(type_param, check_type_param_name,
                                          depth_limit, remaining_depth));
@@ -80,6 +96,9 @@ absl::Status ValidateType(const Type& t, bool check_type_param_name,
       }
       return absl::OkStatus();
     }
+    case TypeKind::kFunction:
+      return absl::InvalidArgumentError(
+          "a function type cannot be used in a type declaration");
     default:
       break;
   }

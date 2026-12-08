@@ -25,7 +25,8 @@ namespace cel {
 //
 // Returns an error if `type` is nested deeper than `depth_limit`, if
 // `check_type_param_name` is true and a type parameter name is not a valid
-// identifier, or if `type` contains an empty message type.
+// identifier, if `type` contains an empty message, struct, enum, or opaque
+// type, or if `type` contains a function type.
 //
 // The validation walks `type` as a tree, so callers must bound the expanded
 // size of types that share nested type handles.
