@@ -21,7 +21,6 @@
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -39,7 +38,6 @@
 #include "common/container.h"
 #include "common/decl.h"
 #include "common/descriptor_pool_type_introspector.h"
-#include "common/format_type_name.h"
 #include "common/signature.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
@@ -161,6 +159,7 @@ class DeclaredTypeIntrospector : public TypeIntrospector {
 
   absl::flat_hash_map<std::string, Type> types_;
 };
+
 // Returns an error if the type described by `type_info` exceeds
 // `kMaxTypeNodeCount` nodes or `depth_limit` nesting levels. Uses an explicit
 // heap stack to avoid overflowing small fiber stacks on deeply nested types.
@@ -211,138 +210,157 @@ absl::Status CheckTypeNodeCountAndDepth(const Config::TypeInfo& type_info,
   return absl::OkStatus();
 }
 
-// Validates the declared and use-site type parameters of a registered opaque
-// type, including consistent binding of repeated type parameters. Isolated in
-// a non-inlined helper so hash containers and `google::protobuf::Arena` are not
-// allocated inside recursive `ValidateTypeSpecParameters` frames.
-ABSL_ATTRIBUTE_NOINLINE absl::Status ValidateRegisteredOpaqueTypeParams(
-    absl::string_view name, const TypeParameters& declared_params,
-    const std::vector<TypeSpec>& param_specs,
-    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors) {
-  if (declared_params.empty()) {
-    if (!param_specs.empty()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Type '", name, "' cannot have type parameters"));
-    }
-    return absl::OkStatus();
-  }
-  for (size_t i = 0; i < declared_params.size(); ++i) {
-    if (!declared_params[i].IsTypeParam()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Type '", name, "' declared type parameter ", i + 1, " ('",
-          FormatTypeName(declared_params[i]), "') must be a type parameter"));
-    }
-  }
-  if (param_specs.size() != declared_params.size()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Type '", name, "' expects ", declared_params.size(),
-                     " type parameter(s), got ", param_specs.size()));
-  }
-  if (declared_params.size() <= 1) {
-    return absl::OkStatus();
-  }
-  if (declared_params.size() == 2 &&
-      declared_params[0].name() != declared_params[1].name()) {
-    return absl::OkStatus();
-  }
-  // Map each declared type parameter name to its first occurrence index;
-  // lazily resolve and cache its `Type` only if the parameter repeats.
-  absl::flat_hash_map<absl::string_view, size_t> first_occurrence;
-  std::optional<google::protobuf::Arena> temp_arena;
-  absl::flat_hash_map<absl::string_view, Type> bound_types;
-  for (size_t i = 0; i < declared_params.size(); ++i) {
-    absl::string_view param_name = declared_params[i].name();
-    auto [it, inserted] = first_occurrence.emplace(param_name, i);
-    if (inserted) {
-      continue;
-    }
-    if (!temp_arena.has_value()) {
-      temp_arena.emplace();
-    }
-    auto [bound_it, bound_inserted] = bound_types.try_emplace(param_name);
-    if (bound_inserted) {
-      CEL_ASSIGN_OR_RETURN(
-          bound_it->second,
-          ConvertTypeSpecToType(param_specs[it->second], type_introspectors,
-                                &*temp_arena));
-    }
-    CEL_ASSIGN_OR_RETURN(
-        Type param, ConvertTypeSpecToType(param_specs[i], type_introspectors,
-                                          &*temp_arena));
-    if (bound_it->second != param) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Type '", name, "' expects type parameter ", i + 1,
-                       " to be '", FormatTypeName(bound_it->second), "', got '",
-                       FormatTypeName(param), "'"));
-    }
-  }
-  return absl::OkStatus();
-}
-
-// Validates the type parameters of the types referenced by `type_spec` against
-// the registered types (e.g. protobuf, custom or declared types).
-//
-// `ConvertTypeSpecToType` is intentionally lenient with type parameters because
-// it is also used at evaluation time, where type parameterization is erased.
-// Type declarations in the config are held to a stricter standard: all declared
-// parameters of a registered opaque type must be type parameters
-// (`TypeKind::kTypeParam`), a use of such a type must provide exactly the
-// declared number of type parameters, and repeated type parameters must be
-// bound consistently (e.g. given `foo.Pair<~T, ~T>`, `foo.Pair<int, int>` is
-// valid while `foo.Pair<int, bytes>` is not).
-//
-// Names that do not resolve to a registered type are accepted as undeclared
-// opaque types with any type parameters.
-absl::Status ValidateTypeSpecParameters(
-    const TypeSpec& type_spec,
-    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors) {
-  if (type_spec.has_list_type()) {
-    return ValidateTypeSpecParameters(type_spec.list_type().elem_type(),
-                                      type_introspectors);
-  }
-  if (type_spec.has_map_type()) {
-    CEL_RETURN_IF_ERROR(ValidateTypeSpecParameters(
-        type_spec.map_type().key_type(), type_introspectors));
-    return ValidateTypeSpecParameters(type_spec.map_type().value_type(),
-                                      type_introspectors);
-  }
-  if (type_spec.has_function()) {
-    CEL_RETURN_IF_ERROR(ValidateTypeSpecParameters(
-        type_spec.function().result_type(), type_introspectors));
-    for (const TypeSpec& arg_type : type_spec.function().arg_types()) {
-      CEL_RETURN_IF_ERROR(
-          ValidateTypeSpecParameters(arg_type, type_introspectors));
-    }
-    return absl::OkStatus();
-  }
-  if (type_spec.has_type()) {
-    return ValidateTypeSpecParameters(type_spec.type(), type_introspectors);
-  }
-  if (!type_spec.has_abstract_type()) {
-    return absl::OkStatus();
-  }
-
-  const std::string& name = type_spec.abstract_type().name();
-  const std::vector<TypeSpec>& param_specs =
-      type_spec.abstract_type().parameter_types();
-  for (const TypeSpec& param_spec : param_specs) {
-    CEL_RETURN_IF_ERROR(
-        ValidateTypeSpecParameters(param_spec, type_introspectors));
-  }
+// Resolves the abstract type `name` with the already resolved type parameters
+// `params` (the trailing elements of the results stack of `ResolveTypeSpec`),
+// validating them against the registered type, if any.
+absl::StatusOr<Type> ResolveAbstractType(
+    absl::string_view name, absl::Span<const Type> params,
+    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors,
+    google::protobuf::Arena* absl_nonnull arena) {
   CEL_ASSIGN_OR_RETURN(std::optional<Type> registered_type,
                        ResolveNamedType(name, type_introspectors));
-  if (!registered_type.has_value() || !registered_type->IsOpaque()) {
-    // Undeclared names and non-opaque types are handled by
-    // `ConvertTypeSpecToType`.
-    return absl::OkStatus();
+  if (registered_type.has_value()) {
+    if (!registered_type->IsOpaque()) {
+      if (!params.empty()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("type '", name, "' cannot have type parameters"));
+      }
+      return *registered_type;
+    }
+    OpaqueType registered_opaque = registered_type->GetOpaque();
+    if (!static_cast<bool>(registered_opaque)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "type introspector returned an invalid opaque type for '", name,
+          "'"));
+    }
+    CEL_RETURN_IF_ERROR(ValidateOpaqueTypeParameters(
+        name, registered_opaque.GetParameters(), params));
+    if (params.empty()) {
+      return *registered_type;
+    }
   }
-  return ValidateRegisteredOpaqueTypeParams(
-      name, registered_type->GetParameters(), param_specs, type_introspectors);
+  // Undeclared names are accepted as opaque types with any type parameters.
+  absl::string_view resolved_name =
+      registered_type.has_value() ? registered_type->name() : name;
+  return Type(OpaqueType(
+      arena, *google::protobuf::Arena::Create<std::string>(arena, resolved_name),
+      params));
+}
+
+// Resolves `root_type_spec` against `type_introspectors`, validating the type
+// parameters of the referenced registered types (e.g. protobuf, custom or
+// declared types).
+//
+// The resolution mirrors `ConvertTypeSpecToType`, which is intentionally
+// lenient with type parameters because it is also used at evaluation time,
+// where type parameterization is erased. Type declarations in the config are
+// held to a stricter standard: all declared parameters of a registered opaque
+// type must be type parameters (`TypeKind::kTypeParam`), a use of such a type
+// must provide exactly the declared number of type parameters, and repeated
+// type parameters must be bound consistently (e.g. given
+// `foo.Pair<~T, ~T>`, `foo.Pair<int, int>` is valid while
+// `foo.Pair<int, bytes>` is not). Registered non-opaque types cannot have type
+// parameters. Names that do not resolve to a registered type are accepted as
+// undeclared opaque types with any type parameters.
+//
+// Each node is resolved exactly once in post-order, with the resolved children
+// kept on a results stack, so the work is linear in the size of the type spec.
+// Uses explicit heap stacks to avoid overflowing small fiber stacks on deeply
+// nested types; only leaf nodes are delegated to `ConvertTypeSpecToType`.
+absl::StatusOr<Type> ResolveTypeSpec(
+    const TypeSpec& root_type_spec,
+    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors,
+    google::protobuf::Arena* absl_nonnull arena) {
+  struct Frame {
+    const TypeSpec* type_spec;
+    bool expanded;
+  };
+  std::vector<Frame> stack = {{&root_type_spec, /*expanded=*/false}};
+  std::vector<Type> results;
+  // Pops a resolved type off `results` if `type_spec` is specified, or returns
+  // an unspecified (dyn) type, like `ConvertTypeSpecToType`.
+  auto pop_optional_result = [&results](const TypeSpec& type_spec) {
+    if (!type_spec.is_specified()) {
+      return Type();
+    }
+    Type type = std::move(results.back());
+    results.pop_back();
+    return type;
+  };
+  while (!stack.empty()) {
+    Frame frame = stack.back();
+    stack.pop_back();
+    const TypeSpec& type_spec = *frame.type_spec;
+    if (!frame.expanded) {
+      if (type_spec.has_list_type()) {
+        stack.push_back({&type_spec, /*expanded=*/true});
+        const TypeSpec& elem_type = type_spec.list_type().elem_type();
+        if (elem_type.is_specified()) {
+          stack.push_back({&elem_type, /*expanded=*/false});
+        }
+      } else if (type_spec.has_map_type()) {
+        stack.push_back({&type_spec, /*expanded=*/true});
+        const TypeSpec& key_type = type_spec.map_type().key_type();
+        const TypeSpec& value_type = type_spec.map_type().value_type();
+        if (value_type.is_specified()) {
+          stack.push_back({&value_type, /*expanded=*/false});
+        }
+        if (key_type.is_specified()) {
+          stack.push_back({&key_type, /*expanded=*/false});
+        }
+      } else if (type_spec.has_type()) {
+        stack.push_back({&type_spec, /*expanded=*/true});
+        stack.push_back({&type_spec.type(), /*expanded=*/false});
+      } else if (type_spec.has_abstract_type()) {
+        stack.push_back({&type_spec, /*expanded=*/true});
+        const std::vector<TypeSpec>& param_specs =
+            type_spec.abstract_type().parameter_types();
+        for (auto it = param_specs.rbegin(); it != param_specs.rend(); ++it) {
+          stack.push_back({&*it, /*expanded=*/false});
+        }
+      } else {
+        CEL_ASSIGN_OR_RETURN(
+            Type type,
+            ConvertTypeSpecToType(type_spec, type_introspectors, arena));
+        results.push_back(std::move(type));
+      }
+      continue;
+    }
+
+    if (type_spec.has_list_type()) {
+      Type elem_type = pop_optional_result(type_spec.list_type().elem_type());
+      results.push_back(ListType(arena, elem_type));
+    } else if (type_spec.has_map_type()) {
+      Type value_type = pop_optional_result(type_spec.map_type().value_type());
+      Type key_type = pop_optional_result(type_spec.map_type().key_type());
+      results.push_back(MapType(arena, key_type, value_type));
+    } else if (type_spec.has_type()) {
+      Type type = std::move(results.back());
+      results.pop_back();
+      results.push_back(TypeType(arena, type));
+    } else {
+      const size_t num_params =
+          type_spec.abstract_type().parameter_types().size();
+      CEL_ASSIGN_OR_RETURN(
+          Type type,
+          ResolveAbstractType(type_spec.abstract_type().name(),
+                              absl::MakeConstSpan(results).last(num_params),
+                              type_introspectors, arena));
+      results.resize(results.size() - num_params);
+      results.push_back(std::move(type));
+    }
+  }
+  return std::move(results.back());
 }
 
 // Resolves a type from the config against `type_introspectors`, rejecting
 // types that exceed `kMaxTypeNodeCount` nodes or `max_type_decl_nesting`
-// nesting levels before recursive resolution.
+// nesting levels before calling `TypeInfoToTypeSpec`.
+//
+// Note: `TypeInfoToTypeSpec`, `~TypeSpec()`, and
+// `ValidateTypeForDeclaration` still recurse up to
+// `min(max_type_decl_nesting, kMaxTypeNodeCount)` frames, so callers on
+// small fiber stacks should keep `max_type_decl_nesting` modest.
 absl::StatusOr<Type> ResolveTypeInfo(
     const Config::TypeInfo& type_info,
     absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors,
@@ -350,9 +368,7 @@ absl::StatusOr<Type> ResolveTypeInfo(
   CEL_RETURN_IF_ERROR(
       CheckTypeNodeCountAndDepth(type_info, max_type_decl_nesting));
   CEL_ASSIGN_OR_RETURN(TypeSpec type_spec, TypeInfoToTypeSpec(type_info));
-  CEL_RETURN_IF_ERROR(
-      ValidateTypeSpecParameters(type_spec, type_introspectors));
-  return ConvertTypeSpecToType(type_spec, type_introspectors, arena);
+  return ResolveTypeSpec(type_spec, type_introspectors, arena);
 }
 
 // Returns `status` with its message prefixed by `context`, so that errors
@@ -373,6 +389,26 @@ absl::StatusOr<Type> ResolveTypeInfoWithContext(
                                               max_type_decl_nesting, arena);
   if (!type.ok()) {
     return AddErrorContext(type.status(), context);
+  }
+  return type;
+}
+
+// Like `ResolveTypeInfoWithContext`, and also validates the resolved type
+// with `ValidateTypeForDeclaration`, prefixing any error with `context`.
+absl::StatusOr<Type> ResolveAndValidateTypeInfoWithContext(
+    const Config::TypeInfo& type_info,
+    absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors,
+    const CheckerOptions& checker_options, google::protobuf::Arena* absl_nonnull arena,
+    absl::string_view context) {
+  CEL_ASSIGN_OR_RETURN(
+      Type type, ResolveTypeInfoWithContext(
+                     type_info, type_introspectors,
+                     checker_options.max_type_decl_nesting, arena, context));
+  if (absl::Status status = ValidateTypeForDeclaration(
+          type, checker_options.enable_type_parameter_name_validation,
+          checker_options.max_type_decl_nesting);
+      !status.ok()) {
+    return AddErrorContext(status, context);
   }
   return type;
 }
@@ -565,7 +601,7 @@ absl::Status CheckDeclaredTypeNameConflicts(
 // Type parameterization only applies to type checking: at evaluation time type
 // parameters are erased, so type literals such as `foo.Baz` in expressions
 // refer to the erased type and remain valid, while type declarations in the
-// config must provide valid type parameters (see `ValidateTypeSpecParameters`).
+// config must provide valid type parameters (see `ResolveTypeSpec`).
 absl::StatusOr<std::unique_ptr<DeclaredTypeIntrospector>> ResolveDeclaredTypes(
     const Config& config,
     absl::Span<const TypeIntrospector* absl_nonnull const> base_introspectors,
@@ -609,7 +645,7 @@ absl::StatusOr<std::unique_ptr<DeclaredTypeIntrospector>> ResolveDeclaredTypes(
 absl::StatusOr<FunctionDecl> FunctionConfigToFunctionDecl(
     const Config::FunctionConfig& function_config,
     absl::Span<const TypeIntrospector* absl_nonnull const> type_introspectors,
-    int max_type_decl_nesting, google::protobuf::Arena* absl_nonnull arena) {
+    const CheckerOptions& checker_options, google::protobuf::Arena* absl_nonnull arena) {
   FunctionDecl function_decl;
   function_decl.set_name(function_config.name);
   for (const Config::FunctionOverloadConfig& overload_config :
@@ -623,17 +659,17 @@ absl::StatusOr<FunctionDecl> FunctionConfigToFunctionDecl(
     for (size_t i = 0; i < overload_config.parameters.size(); ++i) {
       CEL_ASSIGN_OR_RETURN(
           Type parameter_type,
-          ResolveTypeInfoWithContext(
+          ResolveAndValidateTypeInfoWithContext(
               overload_config.parameters[i], type_introspectors,
-              max_type_decl_nesting, arena,
+              checker_options, arena,
               absl::StrCat(overload_context, " parameter ", i + 1)));
       overload_decl.mutable_args().push_back(parameter_type);
     }
-    CEL_ASSIGN_OR_RETURN(Type return_type,
-                         ResolveTypeInfoWithContext(
-                             overload_config.return_type, type_introspectors,
-                             max_type_decl_nesting, arena,
-                             absl::StrCat(overload_context, " result")));
+    CEL_ASSIGN_OR_RETURN(
+        Type return_type,
+        ResolveAndValidateTypeInfoWithContext(
+            overload_config.return_type, type_introspectors, checker_options,
+            arena, absl::StrCat(overload_context, " result")));
     overload_decl.set_result(return_type);
     CEL_RETURN_IF_ERROR(function_decl.AddOverload(overload_decl));
   }
@@ -724,9 +760,9 @@ absl::StatusOr<std::unique_ptr<CompilerBuilder>> Env::NewCompilerBuilder()
     VariableDecl variable_decl;
     variable_decl.set_name(variable_config.name);
     CEL_ASSIGN_OR_RETURN(
-        Type type, ResolveTypeInfoWithContext(
+        Type type, ResolveAndValidateTypeInfoWithContext(
                        variable_config.type_info, type_introspectors,
-                       checker_builder.options().max_type_decl_nesting, arena,
+                       checker_builder.options(), arena,
                        absl::StrCat("variable '", variable_config.name, "'")));
     variable_decl.set_type(type);
     if (variable_config.value.has_value()) {
@@ -739,9 +775,8 @@ absl::StatusOr<std::unique_ptr<CompilerBuilder>> Env::NewCompilerBuilder()
        config_.GetFunctionConfigs()) {
     CEL_ASSIGN_OR_RETURN(
         FunctionDecl function_decl,
-        FunctionConfigToFunctionDecl(
-            function_config, type_introspectors,
-            checker_builder.options().max_type_decl_nesting, arena));
+        FunctionConfigToFunctionDecl(function_config, type_introspectors,
+                                     checker_builder.options(), arena));
     CEL_RETURN_IF_ERROR(checker_builder.AddFunction(function_decl));
   }
 

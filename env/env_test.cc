@@ -525,6 +525,323 @@ TEST(TypeConfigTest, UndeclaredTypeIsNotATypeLiteral) {
               HasSubstr("undeclared reference to 'foo.Bar'"));
 }
 
+TEST(TypeConfigTest,
+     CustomTypeIntrospectorReturningEmptyOpaqueForVariableIsRejected) {
+  class EmptyOpaqueIntrospector : public TypeIntrospector {
+   private:
+    absl::StatusOr<std::optional<Type>> FindTypeImpl(
+        absl::string_view name) const override {
+      if (name == "custom.Empty") {
+        return Type(OpaqueType());
+      }
+      return std::nullopt;
+    }
+  };
+
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<EmptyOpaqueIntrospector>());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "x", .type_info = {.name = "custom.Empty"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("variable 'x': type introspector returned an "
+                                 "invalid opaque type for 'custom.Empty'")));
+}
+
+class InvalidTypeIntrospector : public TypeIntrospector {
+ public:
+  InvalidTypeIntrospector()
+      : pair_(OpaqueType(&arena_, "custom.Pair",
+                         {TypeParamType("T"), TypeParamType("T")})),
+        empty_opaque_list_(ListType(&arena_, OpaqueType())) {
+    Type deep = IntType();
+    for (int i = 0; i < 20; ++i) {
+      deep = ListType(&arena_, deep);
+    }
+    deep_list_ = deep;
+  }
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "custom.Pair") {
+      return pair_;
+    }
+    if (name == "custom.EmptyOpaque") {
+      return Type(OpaqueType());
+    }
+    if (name == "custom.EmptyFunc") {
+      return Type(FunctionType());
+    }
+    if (name == "custom.EmptyOpaqueList") {
+      return empty_opaque_list_;
+    }
+    if (name == "custom.EmptyEnum") {
+      return Type(EnumType());
+    }
+    if (name == "custom.EmptyMessage") {
+      return Type(MessageType());
+    }
+    if (name == "custom.DeepList") {
+      return deep_list_;
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type pair_;
+  Type empty_opaque_list_;
+  Type deep_list_;
+};
+
+struct InvalidIntrospectorVariableCase {
+  std::string test_name;
+  Config::TypeInfo type_info;
+  std::string expected_error;
+};
+
+using InvalidIntrospectorVariableTypeTest =
+    testing::TestWithParam<InvalidIntrospectorVariableCase>;
+
+TEST_P(InvalidIntrospectorVariableTypeTest, RejectsInvalidType) {
+  const InvalidIntrospectorVariableCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<InvalidTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(
+      config.AddVariableConfig({.name = "x", .type_info = param.type_info}),
+      IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                          HasSubstr(param.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidIntrospectorVariableTypeTest, InvalidIntrospectorVariableTypeTest,
+    ValuesIn(std::vector<InvalidIntrospectorVariableCase>{
+        {
+            .test_name = "RepeatedEmptyFunc",
+            .type_info = {.name = "custom.Pair",
+                          .params = {{.name = "custom.EmptyFunc"},
+                                     {.name = "custom.EmptyFunc"}}},
+            .expected_error =
+                "variable 'x': a function type cannot be used in a type "
+                "declaration",
+        },
+        {
+            .test_name = "RepeatedEmptyOpaqueList",
+            .type_info = {.name = "custom.Pair",
+                          .params = {{.name = "custom.EmptyOpaqueList"},
+                                     {.name = "custom.EmptyOpaqueList"}}},
+            .expected_error =
+                "variable 'x': an empty opaque type cannot be used in a "
+                "type declaration",
+        },
+        {
+            .test_name = "EmptyOpaqueListMismatch",
+            .type_info = {
+                .name = "custom.Pair",
+                .params = {{.name = "custom.EmptyOpaqueList"},
+                           {.name = "list", .params = {{.name = "int"}}}}},
+            .expected_error =
+                "variable 'x': type 'custom.Pair' expects type parameter 2 "
+                "to be 'list(*error*)', got 'list(int)'",
+        },
+        {
+            .test_name = "EmptyEnum",
+            .type_info = {.name = "custom.EmptyEnum"},
+            .expected_error =
+                "variable 'x': an empty enum type cannot be used in a type "
+                "declaration",
+        },
+        {
+            .test_name = "EmptyMessage",
+            .type_info = {.name = "custom.EmptyMessage"},
+            .expected_error =
+                "variable 'x': an empty message type cannot be used in a "
+                "type declaration",
+        },
+        {
+            .test_name = "DeepList",
+            .type_info = {.name = "custom.DeepList"},
+            .expected_error = "variable 'x': type nesting limit of 13 exceeded",
+        },
+    }),
+    [](const testing::TestParamInfo<InvalidIntrospectorVariableCase>& info) {
+      return info.param.test_name;
+    });
+
+struct InvalidIntrospectorFunctionCase {
+  std::string test_name;
+  Config::FunctionOverloadConfig overload_config;
+  std::string expected_error;
+};
+
+using InvalidIntrospectorFunctionTypeTest =
+    testing::TestWithParam<InvalidIntrospectorFunctionCase>;
+
+TEST_P(InvalidIntrospectorFunctionTypeTest, RejectsInvalidType) {
+  const InvalidIntrospectorFunctionCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.AddTypeIntrospector(std::make_shared<InvalidTypeIntrospector>());
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(
+                  {.name = "fn", .overload_configs = {param.overload_config}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                          HasSubstr(param.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidIntrospectorFunctionTypeTest, InvalidIntrospectorFunctionTypeTest,
+    ValuesIn(std::vector<InvalidIntrospectorFunctionCase>{
+        {
+            .test_name = "EmptyOpaqueParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.EmptyOpaque"}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: type "
+                "introspector returned an invalid opaque type for "
+                "'custom.EmptyOpaque'",
+        },
+        {
+            .test_name = "EmptyFuncParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.EmptyFunc"}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: a function type "
+                "cannot be used in a type declaration",
+        },
+        {
+            .test_name = "EmptyOpaqueListParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.EmptyOpaqueList"}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: an empty opaque "
+                "type cannot be used in a type declaration",
+        },
+        {
+            .test_name = "EmptyEnumParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.EmptyEnum"}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: an empty enum "
+                "type cannot be used in a type declaration",
+        },
+        {
+            .test_name = "EmptyMessageParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.EmptyMessage"}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: an empty message "
+                "type cannot be used in a type declaration",
+        },
+        {
+            .test_name = "PairRepeatedEmptyFuncParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.Pair",
+                                .params = {{.name = "custom.EmptyFunc"},
+                                           {.name = "custom.EmptyFunc"}}}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: a function type "
+                "cannot be used in a type declaration",
+        },
+        {
+            .test_name = "PairRepeatedEmptyOpaqueListParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {
+                    {.name = "custom.Pair",
+                     .params = {{.name = "custom.EmptyOpaqueList"},
+                                {.name = "custom.EmptyOpaqueList"}}}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: an empty opaque "
+                "type cannot be used in a type declaration",
+        },
+        {
+            .test_name = "DeepListParam",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "custom.DeepList"}},
+                .return_type = {.name = "bool"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' parameter 1: type nesting "
+                "limit of 13 exceeded",
+        },
+        {
+            .test_name = "EmptyFuncResult",
+            .overload_config = {
+                .overload_id = "fn_ovl",
+                .parameters = {{.name = "int"}},
+                .return_type = {.name = "custom.EmptyFunc"},
+            },
+            .expected_error =
+                "function 'fn' overload 'fn_ovl' result: a function type "
+                "cannot be used in a type declaration",
+        },
+    }),
+    [](const testing::TestParamInfo<InvalidIntrospectorFunctionCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(TypeConfigTest, DeeplyNestedVariableTypeResolves) {
+  // Just below `kMaxTypeNodeCount` nodes.
+  constexpr int kDepth = 999;
+  Config::TypeInfo type_info{.name = "int"};
+  for (int i = 1; i < kDepth; ++i) {
+    Config::TypeInfo outer{.name = "foo.Opaque"};
+    outer.params.push_back(std::move(type_info));
+    type_info = std::move(outer);
+  }
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.max_type_decl_nesting = kDepth;
+  Config config;
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Opaque",
+                         .params = {{.name = "T", .is_type_param = true}}}}),
+      IsOk());
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "x", .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
 constexpr absl::string_view kTestAllTypes =
     "cel.expr.conformance.proto3.TestAllTypes";
 
@@ -1076,30 +1393,30 @@ INSTANTIATE_TEST_SUITE_P(
                                                  {.name = "string"}}}}}},
         DeclaredTypeUsageTestCase{
             .type_info = {.name = "foo.Bar", .params = {{.name = "int"}}},
-            .expected_error = "Type 'foo.Bar' cannot have type parameters",
+            .expected_error = "type 'foo.Bar' cannot have type parameters",
         },
         DeclaredTypeUsageTestCase{
             .type_info = {
                 .name = "list",
                 .params = {{.name = "foo.Bar", .params = {{.name = "int"}}}}},
-            .expected_error = "Type 'foo.Bar' cannot have type parameters",
+            .expected_error = "type 'foo.Bar' cannot have type parameters",
         },
         DeclaredTypeUsageTestCase{
             .type_info = {.name = "foo.Baz"},
             .expected_error =
-                "Type 'foo.Baz' expects 2 type parameter(s), got 0",
+                "type 'foo.Baz' expects 2 type parameter(s), got 0",
         },
         DeclaredTypeUsageTestCase{
             .type_info = {.name = "foo.Baz", .params = {{.name = "int"}}},
             .expected_error =
-                "Type 'foo.Baz' expects 2 type parameter(s), got 1",
+                "type 'foo.Baz' expects 2 type parameter(s), got 1",
         },
         DeclaredTypeUsageTestCase{
             .type_info = {
                 .name = "foo.Baz",
                 .params = {{.name = "int"}, {.name = "int"}, {.name = "int"}}},
             .expected_error =
-                "Type 'foo.Baz' expects 2 type parameter(s), got 3",
+                "type 'foo.Baz' expects 2 type parameter(s), got 3",
         }));
 
 TEST(TypeConfigTest, VariableWithBareParameterizedTypeErrors) {
@@ -1121,7 +1438,7 @@ TEST(TypeConfigTest, VariableWithBareParameterizedTypeErrors) {
   EXPECT_THAT(
       env.NewCompiler(),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("Type 'foo.Baz' expects 2 type parameter(s), got 0")));
+               HasSubstr("type 'foo.Baz' expects 2 type parameter(s), got 0")));
 }
 
 TEST(TypeConfigTest, NestedDeclaredTypesDeclaredOutOfOrder) {
@@ -1698,43 +2015,40 @@ INSTANTIATE_TEST_SUITE_P(
     ValuesIn(std::vector<FunctionTypeErrorTestCase>{
         {
             .test_name = "MismatchedParameter",
-            .overload_config =
-                {
-                    .overload_id = "fn_bytes",
-                    .parameters = {MakeTypeInfo("int"),
-                                   MakeTypeInfo("custom.Pair",
-                                                {MakeTypeInfo("int"),
-                                                 MakeTypeInfo("bytes")})},
-                    .return_type = MakeTypeInfo("bool"),
-                },
+            .overload_config = {
+                .overload_id = "fn_bytes",
+                .parameters = {
+                    MakeTypeInfo("int"),
+                    MakeTypeInfo("custom.Pair",
+                                 {MakeTypeInfo("int"), MakeTypeInfo("bytes")})},
+                .return_type = MakeTypeInfo("bool"),
+            },
             .expected_error =
-                "function 'fn' overload 'fn_bytes' parameter 2: Type "
+                "function 'fn' overload 'fn_bytes' parameter 2: type "
                 "'custom.Pair' expects type parameter 2 to be 'int', got "
                 "'bytes'",
         },
         {
             .test_name = "MismatchedResult",
-            .overload_config =
-                {
-                    .overload_id = "fn_result",
-                    .return_type = MakeTypeInfo("custom.Parameterized"),
-                },
+            .overload_config = {
+                .overload_id = "fn_result",
+                .return_type = MakeTypeInfo("custom.Parameterized"),
+            },
             .expected_error =
-                "function 'fn' overload 'fn_result' result: Type "
+                "function 'fn' overload 'fn_result' result: type "
                 "'custom.Parameterized' expects 2 type parameter(s), got 0",
         },
         {
             .test_name = "NonTypeParamDeclaredParameter",
-            .overload_config =
-                {
-                    .overload_id = "fn_concrete_param",
-                    .parameters = {MakeTypeInfo("custom.ConcreteParam",
-                                                {MakeTypeInfo("int"),
-                                                 MakeTypeInfo("string")})},
-                    .return_type = MakeTypeInfo("bool"),
-                },
+            .overload_config = {
+                .overload_id = "fn_concrete_param",
+                .parameters = {MakeTypeInfo("custom.ConcreteParam",
+                                            {MakeTypeInfo("int"),
+                                             MakeTypeInfo("string")})},
+                .return_type = MakeTypeInfo("bool"),
+            },
             .expected_error =
-                "function 'fn' overload 'fn_concrete_param' parameter 1: Type "
+                "function 'fn' overload 'fn_concrete_param' parameter 1: type "
                 "'custom.ConcreteParam' declared type parameter 2 ('string') "
                 "must be a type parameter",
         },
@@ -1784,7 +2098,7 @@ INSTANTIATE_TEST_SUITE_P(
         {
             .test_name = "ParameterizedMissingParameters",
             .type_info = MakeTypeInfo("custom.Parameterized"),
-            .expected_error = "variable 'v': Type 'custom.Parameterized' "
+            .expected_error = "variable 'v': type 'custom.Parameterized' "
                               "expects 2 type parameter(s), got 0",
         },
         {
@@ -1796,7 +2110,7 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "PairMismatchedParameters",
             .type_info = MakeTypeInfo("custom.Pair", {MakeTypeInfo("int"),
                                                       MakeTypeInfo("string")}),
-            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+            .expected_error = "variable 'v': type 'custom.Pair' expects type "
                               "parameter 2 to be 'int', got 'string'",
         },
         {
@@ -1804,7 +2118,7 @@ INSTANTIATE_TEST_SUITE_P(
             .type_info = MakeTypeInfo(
                 "list", {MakeTypeInfo("custom.Pair", {MakeTypeInfo("int"),
                                                       MakeTypeInfo("bytes")})}),
-            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+            .expected_error = "variable 'v': type 'custom.Pair' expects type "
                               "parameter 2 to be 'int', got 'bytes'",
         },
         {
@@ -1818,7 +2132,7 @@ INSTANTIATE_TEST_SUITE_P(
             .type_info = MakeTypeInfo("custom.Mixed", {MakeTypeInfo("int"),
                                                        MakeTypeInfo("string"),
                                                        MakeTypeInfo("bytes")}),
-            .expected_error = "variable 'v': Type 'custom.Mixed' expects type "
+            .expected_error = "variable 'v': type 'custom.Mixed' expects type "
                               "parameter 3 to be 'int', got 'bytes'",
         },
         {
@@ -1830,7 +2144,7 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "PairMismatchedTypeParams",
             .type_info = MakeTypeInfo("custom.Pair",
                                       {MakeTypeParam("A"), MakeTypeParam("B")}),
-            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+            .expected_error = "variable 'v': type 'custom.Pair' expects type "
                               "parameter 2 to be 'A', got 'B'",
         },
         {
@@ -1851,7 +2165,7 @@ INSTANTIATE_TEST_SUITE_P(
                 MakeTypeInfo("custom.Pair",
                              {MakeTypeInfo("list", {MakeTypeInfo("int")}),
                               MakeTypeInfo("list", {MakeTypeInfo("string")})}),
-            .expected_error = "variable 'v': Type 'custom.Pair' expects type "
+            .expected_error = "variable 'v': type 'custom.Pair' expects type "
                               "parameter 2 to be 'list(int)', got "
                               "'list(string)'",
         },
@@ -1886,7 +2200,7 @@ INSTANTIATE_TEST_SUITE_P(
             .type_info = MakeTypeInfo("custom.Triple",
                                       {MakeTypeInfo("int"), MakeTypeInfo("int"),
                                        MakeTypeInfo("string")}),
-            .expected_error = "variable 'v': Type 'custom.Triple' expects type "
+            .expected_error = "variable 'v': type 'custom.Triple' expects type "
                               "parameter 3 to be 'int', got 'string'",
         },
         {
@@ -1898,7 +2212,7 @@ INSTANTIATE_TEST_SUITE_P(
                  MakeTypeInfo("custom.Pair", {MakeTypeInfo("string"),
                                               MakeTypeInfo("string")})}),
             .expected_error =
-                "variable 'v': Type 'custom.Pair' expects type parameter 2 to "
+                "variable 'v': type 'custom.Pair' expects type parameter 2 to "
                 "be 'custom.Pair(int, int)', got 'custom.Pair(string, string)'",
         },
         {
@@ -1906,7 +2220,7 @@ INSTANTIATE_TEST_SUITE_P(
             .type_info = MakeTypeInfo("custom.ConcreteParam",
                                       {MakeTypeInfo("int"),
                                        MakeTypeInfo("string")}),
-            .expected_error = "variable 'v': Type 'custom.ConcreteParam' "
+            .expected_error = "variable 'v': type 'custom.ConcreteParam' "
                               "declared type parameter 2 ('string') must be a "
                               "type parameter",
         },
@@ -1916,7 +2230,7 @@ INSTANTIATE_TEST_SUITE_P(
                                       {MakeTypeInfo("map",
                                                     {MakeTypeInfo("int"),
                                                      MakeTypeInfo("int")})}),
-            .expected_error = "variable 'v': Type 'custom.CompositeParam' "
+            .expected_error = "variable 'v': type 'custom.CompositeParam' "
                               "declared type parameter 1 ('map(K, K)') must be "
                               "a type parameter",
         },
@@ -1924,14 +2238,14 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "OpaqueWithParameters",
             .type_info = MakeTypeInfo("custom.Opaque", {MakeTypeInfo("int")}),
             .expected_error =
-                "variable 'v': Type 'custom.Opaque' cannot have type "
+                "variable 'v': type 'custom.Opaque' cannot have type "
                 "parameters",
         },
         {
             .test_name = "MessageWithParameters",
             .type_info = MakeTypeInfo(std::string(kTestAllTypes),
                                       {MakeTypeInfo("int")}),
-            .expected_error = "variable 'v': Type "
+            .expected_error = "variable 'v': type "
                               "'cel.expr.conformance.proto3.TestAllTypes' "
                               "cannot have type parameters",
         },
@@ -1939,7 +2253,7 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "ListWithTooManyParameters",
             .type_info = MakeTypeInfo("list", {MakeTypeInfo("int"),
                                                MakeTypeInfo("int")}),
-            .expected_error = "variable 'v': Type 'list' expects at most 1 "
+            .expected_error = "variable 'v': type 'list' expects at most 1 "
                               "type parameter(s), got 2",
         },
         {
@@ -1947,7 +2261,7 @@ INSTANTIATE_TEST_SUITE_P(
             .type_info = MakeTypeInfo("map",
                                       {MakeTypeInfo("int"), MakeTypeInfo("int"),
                                        MakeTypeInfo("int")}),
-            .expected_error = "variable 'v': Type 'map' expects at most 2 "
+            .expected_error = "variable 'v': type 'map' expects at most 2 "
                               "type parameter(s), got 3",
         },
         {

@@ -16,6 +16,8 @@
 #define THIRD_PARTY_CEL_CPP_CHECKER_TYPE_VALIDATION_H_
 
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "common/type.h"
 
 namespace cel {
@@ -33,6 +35,17 @@ namespace cel {
 absl::Status ValidateTypeForDeclaration(const Type& type,
                                         bool check_type_param_name,
                                         int depth_limit);
+
+// Validates that `use_params` match `declared_params` of opaque type `name`:
+// all declared parameters must be type parameters (`TypeKind::kTypeParam`),
+// the parameter count must match, and repeated type parameters must be bound
+// consistently.
+//
+// Type comparisons and error formatting walk use-site types as trees, so
+// callers must bound the expanded size of types that share nested type handles.
+absl::Status ValidateOpaqueTypeParameters(
+    absl::string_view name, absl::Span<const Type> declared_params,
+    absl::Span<const Type> use_params);
 
 }  // namespace cel
 

@@ -14,8 +14,16 @@
 
 #include "checker/type_validation.h"
 
+#include <cstddef>
+#include <utility>
+#include <vector>
+
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "common/format_type_name.h"
 #include "common/type.h"
 #include "common/type_kind.h"
 #include "internal/lexis.h"
@@ -105,12 +113,148 @@ absl::Status ValidateType(const Type& t, bool check_type_param_name,
   return absl::OkStatus();
 }
 
+// Compares two `Type` values structurally without recursing on the call stack
+// and without dereferencing empty `OpaqueType` or `FunctionType` handles.
+bool TypesEqual(const Type& lhs, const Type& rhs) {
+  std::vector<std::pair<Type, Type>> stack = {{lhs, rhs}};
+  while (!stack.empty()) {
+    auto [cur_lhs, cur_rhs] = stack.back();
+    stack.pop_back();
+    if (cur_lhs.kind() != cur_rhs.kind()) {
+      return false;
+    }
+    switch (cur_lhs.kind()) {
+      case TypeKind::kList:
+        stack.push_back(
+            {cur_lhs.GetList().GetElement(), cur_rhs.GetList().GetElement()});
+        break;
+      case TypeKind::kMap:
+        stack.push_back({cur_lhs.GetMap().GetKey(), cur_rhs.GetMap().GetKey()});
+        stack.push_back(
+            {cur_lhs.GetMap().GetValue(), cur_rhs.GetMap().GetValue()});
+        break;
+      case TypeKind::kType: {
+        TypeType lhs_type = cur_lhs.GetType();
+        TypeType rhs_type = cur_rhs.GetType();
+        TypeParameters lhs_params = lhs_type.GetParameters();
+        TypeParameters rhs_params = rhs_type.GetParameters();
+        if (lhs_params.size() != rhs_params.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < lhs_params.size(); ++i) {
+          stack.push_back({lhs_params[i], rhs_params[i]});
+        }
+        break;
+      }
+      case TypeKind::kOpaque: {
+        OpaqueType lhs_opaque = cur_lhs.GetOpaque();
+        OpaqueType rhs_opaque = cur_rhs.GetOpaque();
+        if (static_cast<bool>(lhs_opaque) != static_cast<bool>(rhs_opaque)) {
+          return false;
+        }
+        if (!static_cast<bool>(lhs_opaque)) {
+          break;
+        }
+        if (lhs_opaque.name() != rhs_opaque.name()) {
+          return false;
+        }
+        TypeParameters lhs_params = lhs_opaque.GetParameters();
+        TypeParameters rhs_params = rhs_opaque.GetParameters();
+        if (lhs_params.size() != rhs_params.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < lhs_params.size(); ++i) {
+          stack.push_back({lhs_params[i], rhs_params[i]});
+        }
+        break;
+      }
+      case TypeKind::kFunction: {
+        FunctionType lhs_fn = cur_lhs.GetFunction();
+        FunctionType rhs_fn = cur_rhs.GetFunction();
+        if (static_cast<bool>(lhs_fn) != static_cast<bool>(rhs_fn)) {
+          return false;
+        }
+        if (!static_cast<bool>(lhs_fn)) {
+          break;
+        }
+        absl::Span<const Type> lhs_args = lhs_fn.args();
+        absl::Span<const Type> rhs_args = rhs_fn.args();
+        if (lhs_args.size() != rhs_args.size()) {
+          return false;
+        }
+        stack.push_back({lhs_fn.result(), rhs_fn.result()});
+        for (size_t i = 0; i < lhs_args.size(); ++i) {
+          stack.push_back({lhs_args[i], rhs_args[i]});
+        }
+        break;
+      }
+      default:
+        if (cur_lhs != cur_rhs) {
+          return false;
+        }
+        break;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 absl::Status ValidateTypeForDeclaration(const Type& type,
                                         bool check_type_param_name,
                                         int depth_limit) {
   return ValidateType(type, check_type_param_name, depth_limit, depth_limit);
+}
+
+absl::Status ValidateOpaqueTypeParameters(
+    absl::string_view name, absl::Span<const Type> declared_params,
+    absl::Span<const Type> use_params) {
+  if (declared_params.empty()) {
+    if (!use_params.empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("type '", name, "' cannot have type parameters"));
+    }
+    return absl::OkStatus();
+  }
+  for (size_t i = 0; i < declared_params.size(); ++i) {
+    if (!declared_params[i].IsTypeParam()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "type '", name, "' declared type parameter ", i + 1, " ('",
+          FormatTypeName(declared_params[i]), "') must be a type parameter"));
+    }
+  }
+  if (use_params.size() != declared_params.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("type '", name, "' expects ", declared_params.size(),
+                     " type parameter(s), got ", use_params.size()));
+  }
+  if (use_params.size() <= 1) {
+    return absl::OkStatus();
+  }
+  if (use_params.size() == 2) {
+    if (declared_params[0].name() == declared_params[1].name() &&
+        !TypesEqual(use_params[0], use_params[1])) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("type '", name, "' expects type parameter 2 to be '",
+                       FormatTypeName(use_params[0]), "', got '",
+                       FormatTypeName(use_params[1]), "'"));
+    }
+    return absl::OkStatus();
+  }
+  absl::flat_hash_map<absl::string_view, Type> type_param_bindings;
+  type_param_bindings.reserve(use_params.size());
+  for (size_t i = 0; i < use_params.size(); ++i) {
+    absl::string_view param_name = declared_params[i].name();
+    auto [it, inserted] =
+        type_param_bindings.emplace(param_name, use_params[i]);
+    if (!inserted && !TypesEqual(it->second, use_params[i])) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("type '", name, "' expects type parameter ", i + 1,
+                       " to be '", FormatTypeName(it->second), "', got '",
+                       FormatTypeName(use_params[i]), "'"));
+    }
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace cel

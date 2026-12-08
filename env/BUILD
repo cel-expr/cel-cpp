@@ -61,7 +61,6 @@ cc_library(
         "//common:container",
         "//common:decl",
         "//common:descriptor_pool_type_introspector",
-        "//common:format_type_name",
         "//common:signature",
         "//common:type",
         "//common:type_spec_resolver",
