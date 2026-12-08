@@ -25,8 +25,11 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "checker/checker_options.h"
 #include "checker/internal/test_ast_helpers.h"
+#include "checker/optional.h"
+#include "checker/standard_library.h"
 #include "checker/type_checker.h"
 #include "checker/type_checker_builder.h"
 #include "checker/validation_result.h"
@@ -1026,6 +1029,730 @@ TEST(TypeCheckerBuilderImplTest,
                        checker->Check(std::move(int_ast)));
   EXPECT_FALSE(int_result.IsValid());
 }
+
+// Serves `com.example.Declared`, `com.example.Container<~T>`,
+// `com.example.Pair<~T, ~T>`, `com.example.Complex<~T, list<~T>>`,
+// `com.example.FnContainer<function(~T, ~T)>`, `com.example.NestedEmpty<...>`,
+// non-opaque `com.example.NonOpaque`, empty opaque `com.example.EmptyOpaque`,
+// and returns an internal error for `com.example.Error`.
+class DeclaredOpaqueTypeProvider : public cel::TypeIntrospector {
+ public:
+  explicit DeclaredOpaqueTypeProvider(int* lookup_count = nullptr)
+      : lookup_count_(lookup_count),
+        declared_(OpaqueType(&arena_, "com.example.Declared", {})),
+        container_(
+            OpaqueType(&arena_, "com.example.Container", {TypeParamType("T")})),
+        pair_(OpaqueType(&arena_, "com.example.Pair",
+                         {TypeParamType("T"), TypeParamType("T")})),
+        complex_(OpaqueType(
+            &arena_, "com.example.Complex",
+            {TypeParamType("T"), ListType(&arena_, TypeParamType("T"))})),
+        fn_container_(OpaqueType(
+            &arena_, "com.example.FnContainer",
+            {FunctionType(&arena_, TypeParamType("T"), {TypeParamType("T")})})),
+        nested_empty_(OpaqueType(&arena_, "com.example.NestedEmpty",
+                                 {ListType(&arena_, OpaqueType())})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (lookup_count_ != nullptr) {
+      ++(*lookup_count_);
+    }
+    if (name == "com.example.Declared") {
+      return declared_;
+    }
+    if (name == "com.example.Container") {
+      return container_;
+    }
+    if (name == "com.example.Pair") {
+      return pair_;
+    }
+    if (name == "com.example.Complex") {
+      return complex_;
+    }
+    if (name == "com.example.FnContainer") {
+      return fn_container_;
+    }
+    if (name == "com.example.NestedEmpty") {
+      return nested_empty_;
+    }
+    if (name == "com.example.NonOpaque") {
+      return IntType();
+    }
+    if (name == "com.example.EmptyOpaque") {
+      return Type(OpaqueType());
+    }
+    if (name == "com.example.Error") {
+      return absl::InternalError("provider failure");
+    }
+    return std::nullopt;
+  }
+
+  int* const lookup_count_;
+  google::protobuf::Arena arena_;
+  Type declared_;
+  Type container_;
+  Type pair_;
+  Type complex_;
+  Type fn_container_;
+  Type nested_empty_;
+};
+
+CheckerOptions OpaqueTypeValidationOptions(
+    std::optional<int> max_type_decl_nesting = std::nullopt) {
+  CheckerOptions options;
+  options.enable_opaque_type_validation = true;
+  if (max_type_decl_nesting.has_value()) {
+    options.max_type_decl_nesting = *max_type_decl_nesting;
+  }
+  return options;
+}
+
+// Arena backing the types used in the parameterized opaque type validation
+// error cases. Intentionally leaked so that the types outlive test
+// registration.
+google::protobuf::Arena* OpaqueValidationTestArena() {
+  static google::protobuf::Arena* const arena = new google::protobuf::Arena();
+  return arena;
+}
+
+Type Opaque(absl::string_view name, absl::Span<const Type> params = {}) {
+  return OpaqueType(OpaqueValidationTestArena(), name, params);
+}
+
+Type List(Type elem) { return ListType(OpaqueValidationTestArena(), elem); }
+
+Type Map(Type key, Type value) {
+  return MapType(OpaqueValidationTestArena(), key, value);
+}
+
+Type TypeOf(Type param) { return TypeType(OpaqueValidationTestArena(), param); }
+
+Type Optional(Type param) {
+  return OptionalType(OpaqueValidationTestArena(), param);
+}
+
+Type Fn(Type result, absl::Span<const Type> args) {
+  return FunctionType(OpaqueValidationTestArena(), result, args);
+}
+
+struct FunctionDeclSpec {
+  std::string name;
+  std::vector<OverloadDecl> overloads;
+};
+
+struct OpaqueTypeValidationErrorTestCase {
+  std::string name;
+  CheckerOptions options = OpaqueTypeValidationOptions();
+  bool add_type_provider = false;
+  std::vector<VariableDecl> variables;
+  std::vector<FunctionDeclSpec> functions;
+  std::optional<Type> expected_type;
+  absl::StatusCode expected_code = absl::StatusCode::kInvalidArgument;
+  std::string expected_message;
+};
+
+class OpaqueTypeValidationErrorTest
+    : public testing::TestWithParam<OpaqueTypeValidationErrorTestCase> {};
+
+TEST_P(OpaqueTypeValidationErrorTest, BuildFails) {
+  const OpaqueTypeValidationErrorTestCase& test_case = GetParam();
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 test_case.options);
+  if (test_case.add_type_provider) {
+    builder.AddTypeProvider(std::make_unique<DeclaredOpaqueTypeProvider>());
+  }
+  for (const VariableDecl& var : test_case.variables) {
+    ASSERT_THAT(builder.AddVariable(var), IsOk());
+  }
+  for (const FunctionDeclSpec& fn_spec : test_case.functions) {
+    FunctionDecl decl;
+    decl.set_name(fn_spec.name);
+    for (const OverloadDecl& ovl : fn_spec.overloads) {
+      ASSERT_THAT(decl.AddOverload(ovl), IsOk());
+    }
+    ASSERT_THAT(builder.AddFunction(decl), IsOk());
+  }
+  if (test_case.expected_type.has_value()) {
+    builder.SetExpectedType(*test_case.expected_type);
+  }
+
+  EXPECT_THAT(builder.Build(),
+              StatusIs(test_case.expected_code, test_case.expected_message));
+}
+
+TEST(OpaqueTypeValidationTest, DisabledByDefault) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "x", OpaqueType(&arena, "com.example.Undeclared", {}))),
+              IsOk());
+
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest, OpaqueTypeDeclaredAsTypeVariableAccepted) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  Type net_addr = OpaqueType(&arena, "net.Address", {});
+  Type my_box = OpaqueType(&arena, "my.Box", {TypeParamType("T")});
+  ASSERT_THAT(builder.AddVariable(
+                  MakeVariableDecl("net.Address", TypeType(&arena, net_addr))),
+              IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("addr", net_addr)), IsOk());
+  ASSERT_THAT(
+      builder.AddVariable(MakeVariableDecl("my.Box", TypeType(&arena, my_box))),
+      IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "box", OpaqueType(&arena, "my.Box", {IntType()}))),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("check_addr", MakeOverloadDecl("check_addr_net",
+                                                      BoolType(), net_addr)));
+  ASSERT_THAT(builder.AddFunction(decl), IsOk());
+
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest, DeclaredExpectedTypeAccepted) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  builder.AddTypeProvider(std::make_unique<DeclaredOpaqueTypeProvider>());
+  builder.SetExpectedType(OpaqueType(&arena, "com.example.Declared", {}));
+
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest, LookupMemoizedAcrossMultipleReferences) {
+  int lookup_count = 0;
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  builder.AddTypeProvider(
+      std::make_unique<DeclaredOpaqueTypeProvider>(&lookup_count));
+  Type declared = OpaqueType(&arena, "com.example.Declared", {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x1", declared)), IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x2", declared)), IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x3", declared)), IsOk());
+
+  EXPECT_THAT(builder.Build(), IsOk());
+  EXPECT_EQ(lookup_count, 1);
+}
+
+TEST(OpaqueTypeValidationTest, DeclaredTypesAccepted) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  builder.AddTypeProvider(std::make_unique<DeclaredOpaqueTypeProvider>());
+  Type declared = OpaqueType(&arena, "com.example.Declared", {});
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x", declared)), IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "opt", OptionalType(&arena, ListType(&arena, declared)))),
+              IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl(
+                  "msg", MessageType(internal::GetSharedTestingDescriptorPool()
+                                         ->FindMessageTypeByName(
+                                             "cel.expr.conformance.proto3."
+                                             "TestAllTypes")))),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl("f", MakeOverloadDecl("f_declared", declared,
+                                             TypeParamType("T"), declared)));
+  ASSERT_THAT(builder.AddFunction(decl), IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> type_checker,
+                       builder.Build());
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("f(opt, x)"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       type_checker->Check(std::move(ast)));
+  EXPECT_TRUE(result.IsValid());
+}
+
+TEST(OpaqueTypeValidationTest, TypeProviderFromLibrary) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  ASSERT_THAT(
+      builder.AddLibrary(CheckerLibrary{
+          .id = "test_lib",
+          .configure = [](TypeCheckerBuilder& builder) -> absl::Status {
+            builder.AddTypeProvider(
+                std::make_unique<DeclaredOpaqueTypeProvider>());
+            return builder.AddVariable(MakeVariableDecl(
+                "x", OpaqueType(builder.arena(), "com.example.Declared", {})));
+          },
+      }),
+      IsOk());
+
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest, DisabledByDefaultAllowsUndeclaredExpectedType) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  builder.SetExpectedType(OpaqueType(&arena, "com.example.Undeclared", {}));
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest, DisabledByDefaultAllowsEmptyOpaqueExpectedType) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  builder.SetExpectedType(OpaqueType());
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest,
+     DisabledByDefaultAllowsEmptyFunctionExpectedType) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  builder.SetExpectedType(FunctionType());
+  EXPECT_THAT(builder.Build(), IsOk());
+}
+
+TEST(OpaqueTypeValidationTest, SetExpectedTypeFromLibraryValidated) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  ASSERT_THAT(builder.AddLibrary(CheckerLibrary{
+                  .id = "expected_type_lib",
+                  .configure = [](TypeCheckerBuilder& b) -> absl::Status {
+                    b.SetExpectedType(
+                        OpaqueType(b.arena(), "com.example.Undeclared", {}));
+                    return absl::OkStatus();
+                  },
+              }),
+              IsOk());
+
+  EXPECT_THAT(builder.Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "expected type has invalid type: undefined type name: "
+                       "'com.example.Undeclared'"));
+}
+
+TEST(OpaqueTypeValidationTest,
+     StandardAndOptionalCheckerLibrariesAcceptedWithValidation) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 OpaqueTypeValidationOptions());
+  ASSERT_THAT(builder.AddLibrary(StandardCheckerLibrary()), IsOk());
+  ASSERT_THAT(builder.AddLibrary(OptionalCheckerLibrary()), IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder.Build());
+  ASSERT_OK_AND_ASSIGN(auto ast,
+                       MakeTestParsedAst("optional.of(1).orValue(0)"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, checker->Check(std::move(ast)));
+  EXPECT_TRUE(result.IsValid()) << result.FormatError();
+}
+
+TEST(OpaqueTypeValidationTest, ToBuilderValidatesInheritedVariables) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl base_builder(
+      internal::GetSharedTestingDescriptorPool(), {});
+  ASSERT_THAT(base_builder.AddVariable(MakeVariableDecl(
+                  "x", OpaqueType(&arena, "com.example.Undeclared", {}))),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> base_checker,
+                       base_builder.Build());
+
+  std::unique_ptr<TypeCheckerBuilder> derived_builder =
+      base_checker->ToBuilder();
+  derived_builder->mutable_options().enable_opaque_type_validation = true;
+
+  EXPECT_THAT(derived_builder->Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "variable 'x' has invalid type: undefined type name: "
+                       "'com.example.Undeclared'"));
+}
+
+TEST(OpaqueTypeValidationTest, ToBuilderValidatesInheritedExpectedType) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl base_builder(
+      internal::GetSharedTestingDescriptorPool(), {});
+  base_builder.SetExpectedType(
+      OpaqueType(&arena, "com.example.Undeclared", {}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> base_checker,
+                       base_builder.Build());
+
+  std::unique_ptr<TypeCheckerBuilder> derived_builder =
+      base_checker->ToBuilder();
+  derived_builder->mutable_options().enable_opaque_type_validation = true;
+
+  EXPECT_THAT(derived_builder->Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "expected type has invalid type: undefined type name: "
+                       "'com.example.Undeclared'"));
+}
+
+std::vector<OpaqueTypeValidationErrorTestCase>
+OpaqueTypeValidationErrorTestCases() {
+  return {
+      // Variables.
+      {
+          .name = "UndeclaredVariableType",
+          .variables = {
+              MakeVariableDecl("x", Opaque("com.example.Undeclared"))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "UndeclaredNestedTypeParameter",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+              "x", Map(StringType(),
+                       List(Opaque("com.example.Container",
+                                   {Opaque("com.example.Undeclared")}))))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "UndeclaredTypeOfType",
+          .variables = {
+              MakeVariableDecl("x", TypeOf(Opaque("com.example.Undeclared")))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "UndeclaredOptionalTypeParameter",
+          .variables = {MakeVariableDecl(
+              "x", Optional(Opaque("com.example.Undeclared")))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "UndeclaredMapKeyType",
+          .variables = {MakeVariableDecl(
+              "x", Map(Opaque("com.example.Undeclared"), StringType()))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "OptionalTypeWithNoParametersRejected",
+          .variables = {MakeVariableDecl("x", Opaque("optional_type"))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'optional_type' expects 1 "
+              "type parameter, got 0",
+      },
+      {
+          .name = "OptionalTypeWithTooManyParametersRejected",
+          .variables = {MakeVariableDecl(
+              "x", Opaque("optional_type", {IntType(), StringType()}))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'optional_type' expects 1 "
+              "type parameter, got 2",
+      },
+      {
+          .name = "PrimitiveTypeNameAsOpaqueRejected",
+          .variables = {MakeVariableDecl("x", Opaque("int"))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'int' is not an opaque type",
+      },
+      {
+          .name = "MessageTypeNameAsOpaqueRejected",
+          .variables = {MakeVariableDecl(
+              "x", Opaque("cel.expr.conformance.proto3.TestAllTypes"))},
+          .expected_message =
+              "variable 'x' has invalid type: type "
+              "'cel.expr.conformance.proto3.TestAllTypes' is not an opaque "
+              "type",
+      },
+      {
+          .name = "TypeProviderNonOpaqueTypeRejected",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl("x", Opaque("com.example.NonOpaque"))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.NonOpaque' is "
+              "not an opaque type",
+      },
+      {
+          .name = "TypeProviderEmptyOpaqueTypeRejected",
+          .add_type_provider = true,
+          .variables = {
+              MakeVariableDecl("x", Opaque("com.example.EmptyOpaque"))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.EmptyOpaque' "
+              "resolved to an empty opaque type",
+      },
+      {
+          .name = "TypeProviderReturningNestedEmptyOpaqueDoesNotCrash",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+              "x", Opaque("com.example.NestedEmpty", {List(IntType())}))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.NestedEmpty' "
+              "declared type parameter 1 ('list(*error*)') must be a type "
+              "parameter",
+      },
+      {
+          .name = "TypeIntrospectorErrorCodePreservedForVariable",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl("x", Opaque("com.example.Error"))},
+          .expected_code = absl::StatusCode::kInternal,
+          .expected_message = "variable 'x' has invalid type: provider failure",
+      },
+      {
+          .name = "NonTypeVariableDoesNotDeclareOpaqueType",
+          .variables = {MakeVariableDecl("foo.Bar", IntType()),
+                        MakeVariableDecl("x", Opaque("foo.Bar"))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: 'foo.Bar'",
+      },
+      {
+          .name = "AliasedTypeVariableDoesNotDeclareOpaqueType",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+                            "foo.Bar", TypeOf(Opaque("com.example.Declared"))),
+                        MakeVariableDecl("x", Opaque("foo.Bar"))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: 'foo.Bar'",
+      },
+      {
+          .name = "EmptyTypeTypeVariableDoesNotDeclareOpaqueType",
+          .variables = {MakeVariableDecl("foo.Bar", TypeType()),
+                        MakeVariableDecl("x", Opaque("foo.Bar"))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: 'foo.Bar'",
+      },
+      {
+          .name = "NonOpaqueTypeTypeVariableDoesNotDeclareOpaqueType",
+          .variables = {MakeVariableDecl("foo.Bar", TypeOf(IntType())),
+                        MakeVariableDecl("x", Opaque("foo.Bar"))},
+          .expected_message =
+              "variable 'x' has invalid type: undefined type name: 'foo.Bar'",
+      },
+      {
+          .name = "TypeProviderPrecedesConflictingTypeVariableDeclaration",
+          .add_type_provider = true,
+          .variables = {
+              MakeVariableDecl("a",
+                               Opaque("com.example.Container", {IntType()})),
+              MakeVariableDecl("com.example.Container",
+                               TypeOf(Opaque("com.example.Container")))},
+          .expected_message =
+              "variable 'com.example.Container' has invalid type: type "
+              "'com.example.Container' expects 1 type parameter(s), got 0",
+      },
+      {
+          .name = "UnexpectedTypeParametersRejected",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+              "x", Opaque("com.example.Declared", {IntType()}))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.Declared' "
+              "cannot have type parameters",
+      },
+      {
+          .name = "MissingTypeParametersRejected",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl("x", Opaque("com.example.Container"))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.Container' "
+              "expects 1 type parameter(s), got 0",
+      },
+      {
+          .name = "RepeatedTypeParameterMismatchRejected",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+              "x", Opaque("com.example.Pair", {IntType(), StringType()}))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.Pair' expects "
+              "type parameter 2 to be 'int', got 'string'",
+      },
+      {
+          .name = "CompositeDeclaredParameterRejected",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+              "x",
+              Opaque("com.example.Complex", {IntType(), List(IntType())}))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.Complex' "
+              "declared type parameter 2 ('list(T)') must be a type parameter",
+      },
+      {
+          .name = "FunctionDeclaredParameterRejected",
+          .add_type_provider = true,
+          .variables = {MakeVariableDecl(
+              "x", Opaque("com.example.FnContainer", {IntType()}))},
+          .expected_message =
+              "variable 'x' has invalid type: type 'com.example.FnContainer' "
+              "declared type parameter 1 ('*error*') must be a type parameter",
+      },
+      {
+          .name = "DeterministicErrorOrderingForVariables",
+          .variables = {
+              MakeVariableDecl("z", Opaque("com.example.Undeclared")),
+              MakeVariableDecl("a", Opaque("com.example.Undeclared")),
+              MakeVariableDecl("m", Opaque("com.example.Undeclared"))},
+          .expected_message =
+              "variable 'a' has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "TypeVariableInvalidDeclaredParameterRejected",
+          .variables = {
+              MakeVariableDecl("my.Box", TypeOf(Opaque("my.Box", {IntType()}))),
+              MakeVariableDecl("box", Opaque("my.Box", {IntType()}))},
+          .expected_message =
+              "variable 'box' has invalid type: type 'my.Box' declared type "
+              "parameter 1 ('int') must be a type parameter",
+      },
+      {
+          .name = "TypeVariableParameterCountMismatchRejected",
+          .variables = {
+              MakeVariableDecl("my.Box",
+                               TypeOf(Opaque("my.Box", {TypeParamType("T")}))),
+              MakeVariableDecl("box", Opaque("my.Box"))},
+          .expected_message =
+              "variable 'box' has invalid type: type 'my.Box' expects 1 type "
+              "parameter(s), got 0",
+      },
+      {
+          .name = "TypeVariableRepeatedParameterMismatchRejected",
+          .variables = {
+              MakeVariableDecl("my.Pair",
+                               TypeOf(Opaque("my.Pair", {TypeParamType("T"),
+                                                         TypeParamType("T")}))),
+              MakeVariableDecl("pair",
+                               Opaque("my.Pair", {IntType(), StringType()}))},
+          .expected_message =
+              "variable 'pair' has invalid type: type 'my.Pair' expects type "
+              "parameter 2 to be 'int', got 'string'",
+      },
+      // Functions.
+      {
+          .name = "TypeIntrospectorErrorCodePreservedForFunction",
+          .add_type_provider = true,
+          .functions = {{
+              .name = "f",
+              .overloads = {MakeOverloadDecl("f_err", IntType(),
+                                             Opaque("com.example.Error"))},
+          }},
+          .expected_code = absl::StatusCode::kInternal,
+          .expected_message =
+              "function 'f' overload 'f_err' has invalid type: provider "
+              "failure",
+      },
+      {
+          .name = "DeterministicErrorOrderingForFunctions",
+          .functions = {
+              {
+                  .name = "z_fn",
+                  .overloads = {MakeOverloadDecl(
+                      "ovl", IntType(), Opaque("com.example.Undeclared"))},
+              },
+              {
+                  .name = "a_fn",
+                  .overloads = {MakeOverloadDecl(
+                      "ovl", IntType(), Opaque("com.example.Undeclared"))},
+              }},
+          .expected_message =
+              "function 'a_fn' overload 'ovl' has invalid type: undefined type "
+              "name: 'com.example.Undeclared'",
+      },
+      {
+          .name = "UndeclaredFunctionArgType",
+          .functions = {{
+              .name = "f",
+              .overloads = {MakeOverloadDecl("f_undeclared", IntType(),
+                                             Opaque("com.example.Undeclared"))},
+          }},
+          .expected_message =
+              "function 'f' overload 'f_undeclared' has invalid type: "
+              "undefined type name: 'com.example.Undeclared'",
+      },
+      {
+          .name = "UndeclaredFunctionResultType",
+          .functions = {{
+              .name = "f",
+              .overloads = {MakeOverloadDecl(
+                  "f_undeclared", Opaque("com.example.Undeclared"), IntType())},
+          }},
+          .expected_message =
+              "function 'f' overload 'f_undeclared' has invalid type: "
+              "undefined type name: 'com.example.Undeclared'",
+      },
+      // Expected types.
+      {
+          .name = "UndeclaredExpectedTypeRejected",
+          .expected_type = Opaque("com.example.Undeclared"),
+          .expected_message =
+              "expected type has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+      {
+          .name = "EmptyOpaqueExpectedTypeRejected",
+          .expected_type = OpaqueType(),
+          .expected_message =
+              "expected type has invalid type: an empty opaque type cannot be "
+              "used in a type declaration",
+      },
+      {
+          .name = "EmptyFunctionExpectedTypeRejected",
+          .expected_type = FunctionType(),
+          .expected_message =
+              "expected type has invalid type: a function type cannot be used "
+              "in a type declaration",
+      },
+      {
+          .name = "TooDeepExpectedTypeRejected",
+          .options = OpaqueTypeValidationOptions(/*max_type_decl_nesting=*/2),
+          .expected_type = List(List(IntType())),
+          .expected_message =
+              "expected type has invalid type: type nesting limit of 2 "
+              "exceeded",
+      },
+      {
+          .name = "EmptyMessageExpectedTypeRejected",
+          .expected_type = MessageType(),
+          .expected_message =
+              "expected type has invalid type: an empty message type cannot be "
+              "used in a type declaration",
+      },
+      {
+          .name = "EmptyEnumExpectedTypeRejected",
+          .expected_type = EnumType(),
+          .expected_message =
+              "expected type has invalid type: an empty enum type cannot be "
+              "used in a type declaration",
+      },
+      {
+          .name = "EmptyBasicStructExpectedTypeRejected",
+          .expected_type = common_internal::BasicStructType(),
+          .expected_message =
+              "expected type has invalid type: an empty struct type cannot be "
+              "used in a type declaration",
+      },
+      {
+          .name = "NonEmptyFunctionExpectedTypeRejected",
+          .expected_type = Fn(IntType(), {StringType()}),
+          .expected_message =
+              "expected type has invalid type: a function type cannot be used "
+              "in a type declaration",
+      },
+      {
+          .name = "NestedUndeclaredExpectedTypeRejected",
+          .expected_type = List(Opaque("com.example.Undeclared")),
+          .expected_message =
+              "expected type has invalid type: undefined type name: "
+              "'com.example.Undeclared'",
+      },
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OpaqueTypeValidationErrorTest, OpaqueTypeValidationErrorTest,
+    testing::ValuesIn(OpaqueTypeValidationErrorTestCases()),
+    [](const testing::TestParamInfo<OpaqueTypeValidationErrorTestCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace cel::checker_internal
