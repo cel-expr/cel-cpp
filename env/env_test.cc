@@ -24,6 +24,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -419,6 +420,856 @@ TEST(ContextVariableConfigTest, Basic) {
   EXPECT_THAT(result_invalid.GetIssues(), Not(IsEmpty()));
 }
 
+Config MakeTypeConfigTestConfig() {
+  Config config;
+  EXPECT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  EXPECT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Baz",
+                         .params = {{.name = "K", .is_type_param = true},
+                                    {.name = "V", .is_type_param = true}}}}),
+      IsOk());
+  EXPECT_THAT(config.AddVariableConfig(
+                  {.name = "bar", .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  EXPECT_THAT(
+      config.AddVariableConfig(
+          {.name = "baz",
+           .type_info = {.name = "foo.Baz",
+                         .params = {{.name = "int"}, {.name = "string"}}}}),
+      IsOk());
+  EXPECT_THAT(config.AddFunctionConfig(
+                  {.name = "key",
+                   .overload_configs = {{
+                       .overload_id = "key_foo_baz",
+                       .parameters = {
+                           {.name = "foo.Baz",
+                            .params = {{.name = "K", .is_type_param = true},
+                                       {.name = "V", .is_type_param = true}}}},
+                       .return_type = {.name = "K", .is_type_param = true},
+                   }}}),
+              IsOk());
+  return config;
+}
+
+struct TypeConfigCompileTestCase {
+  std::string expr;
+  std::string expected_error;
+};
+
+class TypeConfigCompileTest
+    : public testing::TestWithParam<TypeConfigCompileTestCase> {};
+
+TEST_P(TypeConfigCompileTest, Compile) {
+  const TypeConfigCompileTestCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.SetConfig(MakeTypeConfigTestConfig());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, compiler->Compile(param.expr));
+  if (param.expected_error.empty()) {
+    EXPECT_THAT(result.GetIssues(), IsEmpty())
+        << " expr: " << param.expr << " error: " << result.FormatError();
+  } else {
+    EXPECT_THAT(result.FormatError(), HasSubstr(param.expected_error))
+        << " expr: " << param.expr;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TypeConfigCompileTest, TypeConfigCompileTest,
+    Values(TypeConfigCompileTestCase{.expr = "type(bar) == foo.Bar"},
+           // Type parameters are erased at evaluation time, so the type literal
+           // `foo.Baz` refers to the erased type and remains valid in
+           // expressions, unlike in type declarations.
+           TypeConfigCompileTestCase{.expr = "type(baz) == foo.Baz"},
+           TypeConfigCompileTestCase{.expr = "key(baz) == 1"},
+           TypeConfigCompileTestCase{
+               .expr = "key(baz) == 'one'",
+               .expected_error = "found no matching overload for '_==_'",
+           },
+           TypeConfigCompileTestCase{
+               .expr = "key(bar)",
+               .expected_error = "found no matching overload for 'key'",
+           },
+           TypeConfigCompileTestCase{
+               .expr = "foo.Bar{}",
+               .expected_error =
+                   "type 'foo.Bar' does not support message creation",
+           },
+           TypeConfigCompileTestCase{
+               .expr = "foo.Qux",
+               .expected_error = "undeclared reference to 'foo.Qux'",
+           }));
+
+TEST(TypeConfigTest, UndeclaredTypeIsNotATypeLiteral) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "bar", .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  // Undeclared opaque types are still accepted in variable declarations.
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, compiler->Compile("bar"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+  // But they are not available as type literals.
+  ASSERT_OK_AND_ASSIGN(result, compiler->Compile("type(bar) == foo.Bar"));
+  EXPECT_THAT(result.FormatError(),
+              HasSubstr("undeclared reference to 'foo.Bar'"));
+}
+
+constexpr absl::string_view kTestAllTypes =
+    "cel.expr.conformance.proto3.TestAllTypes";
+
+// Resolves:
+// - `custom.Int` to `int`;
+// - `custom.Opaque` to an opaque type without type parameters;
+// - `custom.Single` to `custom.Single<~T>`;
+// - `TopLevelOpaque` to an opaque type without type parameters;
+// - `custom.Parameterized` to `custom.Parameterized<~K, ~V>`;
+// - `custom.Pair` to `custom.Pair<~T, ~T>`;
+// - `custom.Mixed` to `custom.Mixed<~T, ~U, ~T>`;
+// - `custom.Triple` to `custom.Triple<~T, ~T, ~T>`;
+// - `custom.Distinct3` to `custom.Distinct3<~A, ~B, ~C>`;
+// - `custom.ConcreteParam` to `custom.ConcreteParam<~K, string>`;
+// - `custom.CompositeParam` to `custom.CompositeParam<map<~K, ~K>>`;
+// - `cel.expr.conformance.proto3.TestAllTypes` to `int`, which must be shadowed
+//   by the protobuf message type of the same name;
+// - `custom.Enum.VAL` to an enum constant;
+// - `custom.Error` to an internal error.
+//
+// The opaque types are allocated on an arena owned by
+// the introspector, so its types are only valid while it is alive.
+class CustomTypeIntrospector : public TypeIntrospector {
+ public:
+  CustomTypeIntrospector()
+      : custom_opaque_(OpaqueType(&arena_, "custom.Opaque", {})),
+        custom_single_(
+            OpaqueType(&arena_, "custom.Single", {TypeParamType("T")})),
+        top_level_opaque_(OpaqueType(&arena_, "TopLevelOpaque", {})),
+        custom_param_(OpaqueType(&arena_, "custom.Parameterized",
+                                 {TypeParamType("K"), TypeParamType("V")})),
+        custom_pair_(OpaqueType(&arena_, "custom.Pair",
+                                {TypeParamType("T"), TypeParamType("T")})),
+        custom_mixed_(OpaqueType(
+            &arena_, "custom.Mixed",
+            {TypeParamType("T"), TypeParamType("U"), TypeParamType("T")})),
+        custom_triple_(OpaqueType(
+            &arena_, "custom.Triple",
+            {TypeParamType("T"), TypeParamType("T"), TypeParamType("T")})),
+        custom_distinct3_(OpaqueType(
+            &arena_, "custom.Distinct3",
+            {TypeParamType("A"), TypeParamType("B"), TypeParamType("C")})),
+        custom_concrete_param_(OpaqueType(&arena_, "custom.ConcreteParam",
+                                          {TypeParamType("K"), StringType()})),
+        custom_composite_param_(OpaqueType(
+            &arena_, "custom.CompositeParam",
+            {MapType(&arena_, TypeParamType("K"), TypeParamType("K"))})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "custom.Int" || name == kTestAllTypes) {
+      return IntType();
+    }
+    if (name == "custom.Opaque") {
+      return custom_opaque_;
+    }
+    if (name == "custom.Single") {
+      return custom_single_;
+    }
+    if (name == "TopLevelOpaque") {
+      return top_level_opaque_;
+    }
+    if (name == "custom.Parameterized") {
+      return custom_param_;
+    }
+    if (name == "custom.Pair") {
+      return custom_pair_;
+    }
+    if (name == "custom.Mixed") {
+      return custom_mixed_;
+    }
+    if (name == "custom.Triple") {
+      return custom_triple_;
+    }
+    if (name == "custom.Distinct3") {
+      return custom_distinct3_;
+    }
+    if (name == "custom.ConcreteParam") {
+      return custom_concrete_param_;
+    }
+    if (name == "custom.CompositeParam") {
+      return custom_composite_param_;
+    }
+    if (name == "custom.Error") {
+      return absl::InternalError("custom type lookup failed");
+    }
+    return std::nullopt;
+  }
+
+  absl::StatusOr<std::optional<EnumConstant>> FindEnumConstantImpl(
+      absl::string_view type, absl::string_view value) const override {
+    if (type == "custom.Enum" && value == "VAL") {
+      return EnumConstant{.type = IntType(),
+                          .type_full_name = "custom.Enum",
+                          .value_name = "VAL",
+                          .number = 1};
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type custom_opaque_;
+  Type custom_single_;
+  Type top_level_opaque_;
+  Type custom_param_;
+  Type custom_pair_;
+  Type custom_mixed_;
+  Type custom_triple_;
+  Type custom_distinct3_;
+  Type custom_concrete_param_;
+  Type custom_composite_param_;
+};
+
+// Resolves:
+// - `custom.Int` to `string` (must be shadowed by `CustomTypeIntrospector`);
+// - `custom.Opaque` to `int` (must be shadowed by `CustomTypeIntrospector`);
+// - `secondary.String` to `string`;
+// - `secondary.Opaque` to an opaque type without type parameters;
+// - `secondary.Error` to an internal error.
+class SecondaryTypeIntrospector : public TypeIntrospector {
+ public:
+  SecondaryTypeIntrospector()
+      : secondary_opaque_(OpaqueType(&arena_, "secondary.Opaque", {})) {}
+
+ private:
+  absl::StatusOr<std::optional<Type>> FindTypeImpl(
+      absl::string_view name) const override {
+    if (name == "custom.Int") {
+      return StringType();
+    }
+    if (name == "custom.Opaque") {
+      return IntType();
+    }
+    if (name == "secondary.String") {
+      return StringType();
+    }
+    if (name == "secondary.Opaque") {
+      return secondary_opaque_;
+    }
+    if (name == "secondary.Error") {
+      return absl::InternalError("secondary type lookup failed");
+    }
+    return std::nullopt;
+  }
+
+  google::protobuf::Arena arena_;
+  Type secondary_opaque_;
+};
+
+TEST(TypeConfigTest, CustomTypeIntrospectorChainedWithProtoAndDeclaredTypes) {
+  auto custom_introspector = std::make_shared<CustomTypeIntrospector>();
+  std::unique_ptr<Compiler> compiler;
+  {
+    Env env;
+    env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+    Config config;
+    ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                      .type_info = {.name = "foo.Bar"}}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "x", .type_info = {.name = "custom.Int"}}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "c", .type_info = {.name = "custom.Opaque"}}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "bar", .type_info = {.name = "foo.Bar"}}),
+                IsOk());
+    ASSERT_THAT(config.AddVariableConfig(
+                    {.name = "msg",
+                     .type_info = {
+                         .name = "cel.expr.conformance.proto3.TestAllTypes"}}),
+                IsOk());
+    env.SetConfig(config);
+
+    env.AddTypeIntrospector(custom_introspector);
+    EXPECT_THAT(env.GetTypeIntrospectors(), ElementsAre(custom_introspector));
+    ASSERT_OK_AND_ASSIGN(compiler, env.NewCompiler());
+  }
+  // Drop our reference so the compiler must keep `custom_introspector` alive.
+  custom_introspector.reset();
+
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile("x + 1 == 2 && type(c) == custom.Opaque && "
+                        "type(bar) == foo.Bar && msg.single_int64 == x"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+struct DeclaredTypeNameConflictTestCase {
+  std::string container;
+  std::vector<std::string> abbreviations;
+  std::vector<Config::ContainerConfig::Alias> aliases;
+  std::string context_type;
+  std::vector<std::string> opaque_type_names;
+  std::vector<std::string> variable_names;
+  bool use_custom_type_introspector = false;
+  std::string expected_error;
+};
+
+class DeclaredTypeNameConflictTest
+    : public testing::TestWithParam<DeclaredTypeNameConflictTestCase> {};
+
+TEST_P(DeclaredTypeNameConflictTest, NewCompilerFails) {
+  const DeclaredTypeNameConflictTestCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  if (param.use_custom_type_introspector) {
+    env.AddTypeIntrospector(std::make_shared<CustomTypeIntrospector>());
+  }
+  Config config;
+  config.SetContainerConfig({.name = param.container,
+                             .abbreviations = param.abbreviations,
+                             .aliases = param.aliases});
+  if (!param.context_type.empty()) {
+    config.SetContextType(param.context_type);
+  }
+  for (const std::string& name : param.opaque_type_names) {
+    ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                      .type_info = {.name = name}}),
+                IsOk());
+  }
+  for (const std::string& name : param.variable_names) {
+    ASSERT_THAT(
+        config.AddVariableConfig({.name = name, .type_info = {.name = "int"}}),
+        IsOk());
+  }
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                          HasSubstr(param.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DeclaredTypeNameConflictTest, DeclaredTypeNameConflictTest,
+    Values(
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {"cel.expr.conformance.proto3.TestAllTypes"},
+            .expected_error = "Declared type "
+                              "'cel.expr.conformance.proto3.TestAllTypes' "
+                              "conflicts with an existing type",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {
+                "cel.expr.conformance.proto3.TestAllTypes.NestedEnum"},
+            .expected_error =
+                "Declared type "
+                "'cel.expr.conformance.proto3.TestAllTypes.NestedEnum' "
+                "conflicts with an existing type",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {"custom.Int"},
+            .use_custom_type_introspector = true,
+            .expected_error =
+                "Declared type 'custom.Int' conflicts with an existing type",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {"foo.Bar"},
+            .variable_names = {"foo.Bar"},
+            .expected_error =
+                "Declared type 'foo.Bar' conflicts with variable 'foo.Bar'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {"foo.Bar"},
+            .variable_names = {"foo"},
+            .expected_error =
+                "Declared type 'foo.Bar' conflicts with variable 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .context_type = "cel.expr.conformance.proto3.TestAllTypes",
+            .opaque_type_names = {"single_int64"},
+            .expected_error =
+                "Declared type 'single_int64' conflicts with variable "
+                "'single_int64'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"Bar"},
+            .variable_names = {"foo.Bar"},
+            .expected_error =
+                "Declared type 'Bar' is ambiguous with variable 'foo.Bar' in "
+                "container 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"foo.Bar"},
+            .variable_names = {"Bar"},
+            .expected_error =
+                "Declared type 'foo.Bar' is ambiguous with variable 'Bar' in "
+                "container 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .abbreviations = {"pkg.Bar"},
+            .opaque_type_names = {"Bar"},
+            .expected_error =
+                "Declared type 'Bar' is ambiguous with container abbreviation "
+                "or alias for 'pkg.Bar'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .aliases = {{.alias = "f", .qualified_name = "pkg.f"}},
+            .opaque_type_names = {"f.Bar"},
+            .expected_error =
+                "Declared type 'f.Bar' is ambiguous with container "
+                "abbreviation or alias for 'pkg.f'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "cel.expr.conformance.proto3",
+            .opaque_type_names = {"TestAllTypes"},
+            .expected_error =
+                "Declared type 'TestAllTypes' is ambiguous with type "
+                "'cel.expr.conformance.proto3.TestAllTypes' in container "
+                "'cel.expr.conformance.proto3'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "cel.expr.conformance.proto3.sub",
+            .opaque_type_names = {"TestAllTypes"},
+            .expected_error =
+                "Declared type 'TestAllTypes' is ambiguous with type "
+                "'cel.expr.conformance.proto3.TestAllTypes' in container "
+                "'cel.expr.conformance.proto3.sub'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"Bar", "foo.Bar"},
+            .expected_error = "Declared type 'Bar' is ambiguous with type "
+                              "'foo.Bar' in container 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "custom",
+            .opaque_type_names = {"Opaque"},
+            .use_custom_type_introspector = true,
+            .expected_error = "Declared type 'Opaque' is ambiguous with type "
+                              "'custom.Opaque' in container 'custom'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"foo.int"},
+            .expected_error = "Declared type 'foo.int' is ambiguous with type "
+                              "'int' in container 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"foo.optional_type"},
+            .expected_error =
+                "Declared type 'foo.optional_type' is ambiguous with type "
+                "'optional_type' in container 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"foo.TopLevelOpaque"},
+            .use_custom_type_introspector = true,
+            .expected_error =
+                "Declared type 'foo.TopLevelOpaque' is ambiguous with type "
+                "'TopLevelOpaque' in container 'foo'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {
+                "cel.expr.conformance.proto3.TestAllTypes.NestedEnum.BAR"},
+            .expected_error =
+                "Declared type "
+                "'cel.expr.conformance.proto3.TestAllTypes.NestedEnum.BAR' "
+                "conflicts with an existing enum constant",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {"google.protobuf.NullValue.NULL_VALUE"},
+            .expected_error =
+                "Declared type 'google.protobuf.NullValue.NULL_VALUE' "
+                "conflicts with an existing enum constant",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .opaque_type_names = {"custom.Enum.VAL"},
+            .use_custom_type_introspector = true,
+            .expected_error = "Declared type 'custom.Enum.VAL' conflicts with "
+                              "an existing enum constant",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "cel.expr.conformance.proto3.TestAllTypes.NestedEnum",
+            .opaque_type_names = {"BAR"},
+            .expected_error =
+                "Declared type 'BAR' is ambiguous with enum constant "
+                "'cel.expr.conformance.proto3.TestAllTypes.NestedEnum.BAR' in "
+                "container "
+                "'cel.expr.conformance.proto3.TestAllTypes.NestedEnum'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "pkg",
+            .opaque_type_names = {"pkg.custom.Enum.VAL"},
+            .use_custom_type_introspector = true,
+            .expected_error =
+                "Declared type 'pkg.custom.Enum.VAL' is ambiguous with enum "
+                "constant 'custom.Enum.VAL' in container 'pkg'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .abbreviations = {" pkg.Bar "},
+            .opaque_type_names = {"Bar"},
+            .expected_error =
+                "Declared type 'Bar' is ambiguous with container abbreviation "
+                "or alias for 'pkg.Bar'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .aliases = {{.alias = "a", .qualified_name = "a.b"}},
+            .opaque_type_names = {"a.b"},
+            .expected_error =
+                "Declared type 'a.b' is ambiguous with container abbreviation "
+                "or alias for 'a.b'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "a.b",
+            .opaque_type_names = {"c.D"},
+            .variable_names = {"a.b.c"},
+            .expected_error =
+                "Declared type 'c.D' is ambiguous with variable 'a.b.c' in "
+                "container 'a.b'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "a.b",
+            .opaque_type_names = {"c.D"},
+            .variable_names = {"a.c"},
+            .expected_error =
+                "Declared type 'c.D' is ambiguous with variable 'a.c' in "
+                "container 'a.b'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "a.b",
+            .opaque_type_names = {"a.b.c.D"},
+            .variable_names = {"c"},
+            .expected_error =
+                "Declared type 'a.b.c.D' is ambiguous with variable 'c' in "
+                "container 'a.b'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "google.protobuf",
+            .opaque_type_names = {"Timestamp"},
+            .expected_error = "Declared type 'Timestamp' is ambiguous with "
+                              "type 'google.protobuf.Timestamp' in container "
+                              "'google.protobuf'",
+        },
+        DeclaredTypeNameConflictTestCase{
+            .container = "foo",
+            .opaque_type_names = {"foo.null_type"},
+            .expected_error = "Declared type 'foo.null_type' is ambiguous with "
+                              "type 'null_type' in container 'foo'",
+        }));
+
+TEST(TypeConfigTest, DeclaredTypeInContainerWithContainerPrefixVariable) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  config.SetContainerConfig({.name = "a.b"});
+  ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "c.D"}}),
+              IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig({.name = "a", .type_info = {.name = "int"}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig({.name = "a.b", .type_info = {.name = "int"}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig({.name = "x", .type_info = {.name = "c.D"}}),
+      IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("type(x) == c.D && a == 1"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+TEST(TypeConfigTest, DeclaredTypeInContainerWithoutConflict) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  config.SetContainerConfig({.name = "cel.expr.conformance.proto3"});
+  ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "bar", .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("type(bar) == foo.Bar"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+struct DeclaredTypeUsageTestCase {
+  // The parameter type of a function overload using the declared types
+  // `foo.Bar` and `foo.Baz<~K, ~V>`.
+  Config::TypeInfo type_info;
+  // Empty if the type is valid.
+  std::string expected_error;
+};
+
+class DeclaredTypeUsageTest
+    : public testing::TestWithParam<DeclaredTypeUsageTestCase> {};
+
+TEST_P(DeclaredTypeUsageTest, NewCompiler) {
+  const DeclaredTypeUsageTestCase& param = GetParam();
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Baz",
+                         .params = {{.name = "K", .is_type_param = true},
+                                    {.name = "V", .is_type_param = true}}}}),
+      IsOk());
+  ASSERT_THAT(config.AddFunctionConfig({.name = "f",
+                                        .overload_configs = {{
+                                            .overload_id = "f_overload",
+                                            .parameters = {param.type_info},
+                                            .return_type = {.name = "bool"},
+                                        }}}),
+              IsOk());
+  env.SetConfig(config);
+
+  if (param.expected_error.empty()) {
+    EXPECT_THAT(env.NewCompiler(), IsOk());
+  } else {
+    EXPECT_THAT(env.NewCompiler(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                            HasSubstr(param.expected_error)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DeclaredTypeUsageTest, DeclaredTypeUsageTest,
+    Values(
+        DeclaredTypeUsageTestCase{.type_info = {.name = "foo.Bar"}},
+        DeclaredTypeUsageTestCase{
+            .type_info = {.name = "foo.Baz",
+                          .params = {{.name = "int"}, {.name = "string"}}}},
+        DeclaredTypeUsageTestCase{
+            .type_info = {.name = "foo.Baz",
+                          .params = {{.name = "T", .is_type_param = true},
+                                     {.name = "string"}}}},
+        DeclaredTypeUsageTestCase{
+            .type_info = {.name = "map",
+                          .params = {{.name = "string"},
+                                     {.name = "foo.Baz",
+                                      .params = {{.name = "foo.Bar"},
+                                                 {.name = "string"}}}}}},
+        DeclaredTypeUsageTestCase{
+            .type_info = {.name = "foo.Bar", .params = {{.name = "int"}}},
+            .expected_error = "Type 'foo.Bar' cannot have type parameters",
+        },
+        DeclaredTypeUsageTestCase{
+            .type_info = {
+                .name = "list",
+                .params = {{.name = "foo.Bar", .params = {{.name = "int"}}}}},
+            .expected_error = "Type 'foo.Bar' cannot have type parameters",
+        },
+        DeclaredTypeUsageTestCase{
+            .type_info = {.name = "foo.Baz"},
+            .expected_error =
+                "Type 'foo.Baz' expects 2 type parameter(s), got 0",
+        },
+        DeclaredTypeUsageTestCase{
+            .type_info = {.name = "foo.Baz", .params = {{.name = "int"}}},
+            .expected_error =
+                "Type 'foo.Baz' expects 2 type parameter(s), got 1",
+        },
+        DeclaredTypeUsageTestCase{
+            .type_info = {
+                .name = "foo.Baz",
+                .params = {{.name = "int"}, {.name = "int"}, {.name = "int"}}},
+            .expected_error =
+                "Type 'foo.Baz' expects 2 type parameter(s), got 3",
+        }));
+
+TEST(TypeConfigTest, VariableWithBareParameterizedTypeErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Baz",
+                         .params = {{.name = "K", .is_type_param = true},
+                                    {.name = "V", .is_type_param = true}}}}),
+      IsOk());
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "baz", .type_info = {.name = "foo.Baz"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Type 'foo.Baz' expects 2 type parameter(s), got 0")));
+}
+
+TEST(TypeConfigTest, NestedDeclaredTypesDeclaredOutOfOrder) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  // Declare `foo.Outer` before `foo.Inner` (e.g., after alphabetical export).
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Outer",
+                         .params = {{.name = "T", .is_type_param = true}}}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Inner",
+                         .params = {{.name = "K", .is_type_param = true},
+                                    {.name = "V", .is_type_param = true}}}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig(
+          {.name = "outer",
+           .type_info = {
+               .name = "foo.Outer",
+               .params = {{.name = "foo.Inner",
+                           .params = {{.name = "int"}, {.name = "string"}}}}}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddFunctionConfig(
+          {.name = "unwrap_key",
+           .overload_configs = {{
+               .overload_id = "unwrap_key_outer",
+               .parameters = {
+                   {.name = "foo.Outer",
+                    .params = {
+                        {.name = "foo.Inner",
+                         .params = {{.name = "K", .is_type_param = true},
+                                    {.name = "V", .is_type_param = true}}}}}},
+               .return_type = {.name = "K", .is_type_param = true},
+           }}}),
+      IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult ok_result,
+                       compiler->Compile("unwrap_key(outer) == 1"));
+  EXPECT_THAT(ok_result.GetIssues(), IsEmpty()) << ok_result.FormatError();
+  ASSERT_OK_AND_ASSIGN(ValidationResult err_result,
+                       compiler->Compile("unwrap_key(outer) == 'one'"));
+  EXPECT_THAT(err_result.FormatError(),
+              HasSubstr("found no matching overload for '_==_'"));
+}
+
+TEST(TypeConfigTest, DeclaredTypeValidatesNesting) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.max_type_decl_nesting = 1;
+  Config config;
+  ASSERT_THAT(
+      config.AddTypeConfig(
+          {.kind = Config::TypeConfig::Kind::kOpaque,
+           .type_info = {.name = "foo.Deep",
+                         .params = {{.name = "T", .is_type_param = true}}}}),
+      IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("declared type 'foo.Deep': type nesting limit "
+                                 "of 1 exceeded")));
+}
+
+TEST(TypeConfigTest, DeclaredTypeExceedingNodeLimitErrors) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config::TypeInfo type_info = {.name = "foo.Wide"};
+  type_info.params.reserve(1000);
+  for (int i = 0; i < 1000; ++i) {
+    type_info.params.push_back(
+        {.name = absl::StrCat("T", i), .is_type_param = true});
+  }
+  Config config;
+  ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = std::move(type_info)}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("declared type 'foo.Wide': type exceeds the maximum "
+                         "of 1000 nodes")));
+}
+
+TEST(TypeConfigTest, DeclaredTypeWithReservedWordSegmentCompilesWithBackticks) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(
+      config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                            .type_info = {.name = "com.example.package.Foo"}}),
+      IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig(
+          {.name = "x", .type_info = {.name = "com.example.package.Foo"}}),
+      IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult result,
+      compiler->Compile("type(x) == com.example.`package`.Foo"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+TEST(TypeConfigTest, DeclaredTypeConflictsWithContextJsonFieldName) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.use_json_field_names = true;
+  Config config;
+  config.SetContextType("cel.expr.conformance.proto3.TestAllTypes");
+  ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "singleInt64"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Declared type 'singleInt64' conflicts with "
+                                 "variable 'singleInt64'")));
+}
+
+TEST(TypeConfigTest,
+     DeclaredTypeDoesNotConflictWithProtoFieldNameWhenUsingJsonNames) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.use_json_field_names = true;
+  Config config;
+  config.SetContextType("cel.expr.conformance.proto3.TestAllTypes");
+  ASSERT_THAT(config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                    .type_info = {.name = "single_int64"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
 struct VariableConfigWithValueTestCase {
   Config::VariableConfig variable_config;
   std::string validate_type_expr;
@@ -701,138 +1552,6 @@ std::vector<FunctionConfigTestCase> GetFunctionConfigTestCases() {
 
 INSTANTIATE_TEST_SUITE_P(FunctionConfigTest, FunctionConfigTest,
                          ::testing::ValuesIn(GetFunctionConfigTestCases()));
-
-constexpr absl::string_view kTestAllTypes =
-    "cel.expr.conformance.proto3.TestAllTypes";
-
-// Resolves:
-// - `custom.Int` to `int`;
-// - `custom.Opaque` to an opaque type without type parameters;
-// - `custom.Single` to `custom.Single<~T>`;
-// - `custom.Parameterized` to `custom.Parameterized<~K, ~V>`;
-// - `custom.Pair` to `custom.Pair<~T, ~T>`;
-// - `custom.Mixed` to `custom.Mixed<~T, ~U, ~T>`;
-// - `custom.Triple` to `custom.Triple<~T, ~T, ~T>`;
-// - `custom.Distinct3` to `custom.Distinct3<~A, ~B, ~C>`;
-// - `custom.ConcreteParam` to `custom.ConcreteParam<~K, string>`;
-// - `custom.CompositeParam` to `custom.CompositeParam<map<~K, ~K>>`;
-// - `cel.expr.conformance.proto3.TestAllTypes` to `int`, which must be shadowed
-//   by the protobuf message type of the same name;
-// - `custom.Error` to an internal error.
-//
-// The opaque types are allocated on an arena owned by
-// the introspector, so its types are only valid while it is alive.
-class CustomTypeIntrospector : public TypeIntrospector {
- public:
-  CustomTypeIntrospector()
-      : custom_opaque_(OpaqueType(&arena_, "custom.Opaque", {})),
-        custom_single_(
-            OpaqueType(&arena_, "custom.Single", {TypeParamType("T")})),
-        custom_param_(OpaqueType(&arena_, "custom.Parameterized",
-                                 {TypeParamType("K"), TypeParamType("V")})),
-        custom_pair_(OpaqueType(&arena_, "custom.Pair",
-                                {TypeParamType("T"), TypeParamType("T")})),
-        custom_mixed_(OpaqueType(
-            &arena_, "custom.Mixed",
-            {TypeParamType("T"), TypeParamType("U"), TypeParamType("T")})),
-        custom_triple_(OpaqueType(
-            &arena_, "custom.Triple",
-            {TypeParamType("T"), TypeParamType("T"), TypeParamType("T")})),
-        custom_distinct3_(OpaqueType(
-            &arena_, "custom.Distinct3",
-            {TypeParamType("A"), TypeParamType("B"), TypeParamType("C")})),
-        custom_concrete_param_(OpaqueType(&arena_, "custom.ConcreteParam",
-                                          {TypeParamType("K"), StringType()})),
-        custom_composite_param_(OpaqueType(
-            &arena_, "custom.CompositeParam",
-            {MapType(&arena_, TypeParamType("K"), TypeParamType("K"))})) {}
-
- private:
-  absl::StatusOr<std::optional<Type>> FindTypeImpl(
-      absl::string_view name) const override {
-    if (name == "custom.Int" || name == kTestAllTypes) {
-      return IntType();
-    }
-    if (name == "custom.Opaque") {
-      return custom_opaque_;
-    }
-    if (name == "custom.Single") {
-      return custom_single_;
-    }
-    if (name == "custom.Parameterized") {
-      return custom_param_;
-    }
-    if (name == "custom.Pair") {
-      return custom_pair_;
-    }
-    if (name == "custom.Mixed") {
-      return custom_mixed_;
-    }
-    if (name == "custom.Triple") {
-      return custom_triple_;
-    }
-    if (name == "custom.Distinct3") {
-      return custom_distinct3_;
-    }
-    if (name == "custom.ConcreteParam") {
-      return custom_concrete_param_;
-    }
-    if (name == "custom.CompositeParam") {
-      return custom_composite_param_;
-    }
-    if (name == "custom.Error") {
-      return absl::InternalError("custom type lookup failed");
-    }
-    return std::nullopt;
-  }
-
-  google::protobuf::Arena arena_;
-  Type custom_opaque_;
-  Type custom_single_;
-  Type custom_param_;
-  Type custom_pair_;
-  Type custom_mixed_;
-  Type custom_triple_;
-  Type custom_distinct3_;
-  Type custom_concrete_param_;
-  Type custom_composite_param_;
-};
-
-// Resolves:
-// - `custom.Int` to `string` (must be shadowed by `CustomTypeIntrospector`);
-// - `custom.Opaque` to `int` (must be shadowed by `CustomTypeIntrospector`);
-// - `secondary.String` to `string`;
-// - `secondary.Opaque` to an opaque type without type parameters;
-// - `secondary.Error` to an internal error.
-class SecondaryTypeIntrospector : public TypeIntrospector {
- public:
-  SecondaryTypeIntrospector()
-      : secondary_opaque_(OpaqueType(&arena_, "secondary.Opaque", {})) {}
-
- private:
-  absl::StatusOr<std::optional<Type>> FindTypeImpl(
-      absl::string_view name) const override {
-    if (name == "custom.Int") {
-      return StringType();
-    }
-    if (name == "custom.Opaque") {
-      return IntType();
-    }
-    if (name == "secondary.String") {
-      return StringType();
-    }
-    if (name == "secondary.Opaque") {
-      return secondary_opaque_;
-    }
-    if (name == "secondary.Error") {
-      return absl::InternalError("secondary type lookup failed");
-    }
-    return std::nullopt;
-  }
-
-  google::protobuf::Arena arena_;
-  Type secondary_opaque_;
-};
 
 Config::TypeInfo MakeTypeInfo(std::string name,
                               std::vector<Config::TypeInfo> params = {}) {

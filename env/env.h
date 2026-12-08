@@ -64,11 +64,14 @@ class Env {
 
   // Adds a type introspector used to resolve custom types both in the config
   // (variable and function declarations) and in expressions compiled by the
-  // resulting type checker (e.g. as type literals). Type names are resolved
-  // against the well-known types and the descriptor pool first, and then
-  // against the added type introspectors in registration order; protobuf types
-  // therefore cannot be shadowed by custom type introspectors, and earlier
-  // introspectors take precedence over later ones. Names that are not found are
+  // resulting type checker (e.g. as type literals). Type names are resolved in
+  // order against well-known types and the descriptor pool first, then against
+  // the added type introspectors in registration order, and finally against
+  // types declared in the config; protobuf types therefore cannot be shadowed
+  // by custom type introspectors or the config, earlier introspectors take
+  // precedence over later ones, and custom type introspectors take precedence
+  // over config declarations (though config declarations that conflict with
+  // earlier tiers fail validation). Remaining names that are not found are
   // treated as opaque types.
   //
   // Type references in the config are validated against opaque types returned
@@ -85,10 +88,12 @@ class Env {
   // it is shared with every compiler built from this `Env` and with the type
   // checkers those compilers build, which may use it concurrently.
   //
-  // Note: added type introspectors only affect compilation. `EnvRuntime` does
-  // not yet register custom types for evaluation, so expressions that depend on
-  // runtime type identity (e.g. `type(x) == custom.Type`) are not yet
-  // supported at evaluation time; runtime support is planned as a follow-up.
+  // Note: added type introspectors only affect compilation. Unlike types
+  // declared in `Config` (which `CreateRuntimeBuilder` registers
+  // automatically), custom types supplied only via `AddTypeIntrospector` are
+  // not registered on `RuntimeBuilder::type_registry()` for evaluation;
+  // register them on the `RuntimeBuilder` if expressions depend on runtime type
+  // identity (e.g. `type(x) == custom.Type`).
   void AddTypeIntrospector(
       absl_nonnull std::shared_ptr<const TypeIntrospector> type_introspector);
 
@@ -101,6 +106,22 @@ class Env {
 
   CompilerOptions& GetCompilerOptions() { return compiler_options_; }
 
+  // Builds a `CompilerBuilder` configured from the `Config`, descriptor pool,
+  // type introspectors, and compiler options on this `Env`.
+  //
+  // Declared types in `Config` are validated for name collisions before
+  // registration. Returns an InvalidArgument error if a declared type name:
+  //   - matches an existing type (built-in, well-known, protobuf, or custom
+  //     `TypeIntrospector`) or enum constant;
+  //   - matches a declared variable (including fields of `context_type`) or has
+  //     a namespace prefix that matches one;
+  //   - has a leading segment matching a container alias or abbreviation; or
+  //   - is ambiguous within the configured container (or any enclosing
+  //     container prefix): either `<prefix>.<name>` matches an existing or
+  //     declared type, enum constant, or variable (including namespace prefixes
+  //     of `<name>` under `<prefix>`, but not `<prefix>` itself or its
+  //     parents), or `<name>` is under `<prefix>.` and its unqualified suffix
+  //     (or a namespace prefix thereof) matches one.
   absl::StatusOr<std::unique_ptr<CompilerBuilder>> NewCompilerBuilder() const;
 
   // Shortcut for NewCompilerBuilder() followed by Build().

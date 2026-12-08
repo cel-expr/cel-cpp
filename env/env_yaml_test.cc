@@ -284,6 +284,51 @@ TEST(EnvYamlTest, ParseVariableConfigs) {
             "understands from a proto perspective");
 }
 
+TEST(EnvYamlTest, ParseTypeConfigs) {
+  ASSERT_OK_AND_ASSIGN(Config config, EnvConfigFromYaml(R"yaml(
+                    types:
+                    - name: "foo.Bar"
+                      kind: opaque
+                    - name: "foo.Baz"
+                      kind: opaque
+                      params: ["~K", "~V"]
+                    - name: "foo.Qux"
+                      kind: opaque
+                      params: " < ~A , ~B > "
+                    - name: "foo.Empty"
+                      kind: opaque
+                      params: []
+                  )yaml"));
+
+  ASSERT_THAT(config.GetTypeConfigs(), SizeIs(4));
+  const Config::TypeConfig& bar = config.GetTypeConfigs()[0];
+  EXPECT_EQ(bar.kind, Config::TypeConfig::Kind::kOpaque);
+  EXPECT_EQ(bar.type_info.name, "foo.Bar");
+  EXPECT_THAT(bar.type_info.params, IsEmpty());
+
+  const Config::TypeConfig& baz = config.GetTypeConfigs()[1];
+  EXPECT_EQ(baz.kind, Config::TypeConfig::Kind::kOpaque);
+  EXPECT_EQ(baz.type_info.name, "foo.Baz");
+  ASSERT_THAT(baz.type_info.params, SizeIs(2));
+  EXPECT_EQ(baz.type_info.params[0].name, "K");
+  EXPECT_TRUE(baz.type_info.params[0].is_type_param);
+  EXPECT_EQ(baz.type_info.params[1].name, "V");
+  EXPECT_TRUE(baz.type_info.params[1].is_type_param);
+
+  const Config::TypeConfig& qux = config.GetTypeConfigs()[2];
+  EXPECT_EQ(qux.kind, Config::TypeConfig::Kind::kOpaque);
+  EXPECT_EQ(qux.type_info.name, "foo.Qux");
+  ASSERT_THAT(qux.type_info.params, SizeIs(2));
+  EXPECT_EQ(qux.type_info.params[0].name, "A");
+  EXPECT_TRUE(qux.type_info.params[0].is_type_param);
+  EXPECT_EQ(qux.type_info.params[1].name, "B");
+  EXPECT_TRUE(qux.type_info.params[1].is_type_param);
+
+  const Config::TypeConfig& empty = config.GetTypeConfigs()[3];
+  EXPECT_EQ(empty.type_info.name, "foo.Empty");
+  EXPECT_THAT(empty.type_info.params, IsEmpty());
+}
+
 TEST(EnvYamlTest, ParseVariableConfigWithTypeParams) {
   ASSERT_OK_AND_ASSIGN(Config config, EnvConfigFromYaml(R"yaml(
                     variables:
@@ -833,6 +878,244 @@ TEST_P(EnvYamlParseTest, EnvYamlSyntaxError) {
 INSTANTIATE_TEST_SUITE_P(
     EnvYamlParseTest, EnvYamlParseTest,
     ::testing::Values(
+        ParseTestCase{
+            .yaml = R"yaml(
+                types: "foo.Bar"
+            )yaml",
+            .expected_error = "2:24: Node 'types' is not a sequence",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - "foo.Bar"
+            )yaml",
+            .expected_error = "3:21: Type declaration is not a map",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - kind: opaque
+            )yaml",
+            .expected_error = "3:21: Type declaration must specify 'name'",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+            )yaml",
+            .expected_error = "3:21: Type declaration must specify 'kind'",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: []
+                    kind: opaque
+            )yaml",
+            .expected_error = "3:27: Type declaration name is not a string",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: []
+            )yaml",
+            .expected_error = "4:27: Type declaration kind is not a string",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: abstract
+            )yaml",
+            .expected_error = "4:27: Unsupported type declaration kind "
+                              "'abstract'. Supported kinds: 'opaque'",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "int"
+                    kind: opaque
+            )yaml",
+            .expected_error = "3:27: Built-in type 'int' cannot be declared",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "list"
+                    kind: opaque
+                    params: ["~T"]
+            )yaml",
+            .expected_error = "3:27: Built-in type 'list' cannot be declared",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "optional_type"
+                    kind: opaque
+                    params: ["~T"]
+            )yaml",
+            .expected_error =
+                "3:27: Built-in type 'optional_type' cannot be declared",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar<~T>"
+                    kind: opaque
+            )yaml",
+            .expected_error =
+                "3:27: Declared type 'foo.Bar<~T>' is not a valid type name",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo,bar"
+                    kind: opaque
+            )yaml",
+            .expected_error =
+                "3:27: Declared type 'foo,bar' is not a valid type name",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: ".foo.Bar"
+                    kind: opaque
+            )yaml",
+            .expected_error =
+                "3:27: Declared type '.foo.Bar' is not a valid type name",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: 123
+                    kind: opaque
+            )yaml",
+            .expected_error =
+                "3:27: Declared type '123' is not a valid type name",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: ["~T"]
+            )yaml",
+            .expected_error = "5:27: Type 'foo.Bar' is already declared",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: {T: K}
+            )yaml",
+            .expected_error =
+                "5:29: Node 'params' is not a sequence or a string",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: "~K,~V"
+            )yaml",
+            .expected_error =
+                "5:29: Node 'params' must be a sequence or a string of the "
+                "form '<~K,~V>', got '~K,~V'",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: [[]]
+            )yaml",
+            .expected_error = "5:30: Type parameter is not a string",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: ["~K", "string"]
+            )yaml",
+            .expected_error =
+                "5:36: Type parameter 'string' of a declared type must start "
+                "with '~' (e.g. '~T')",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: "<~K, list<~V>>"
+            )yaml",
+            .expected_error =
+                "5:29: Type parameter 'list<~V>' of a declared type must "
+                "start with '~' (e.g. '~T')",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: "<>"
+            )yaml",
+            .expected_error =
+                "5:29: Type parameter '' of a declared type must start with "
+                "'~' (e.g. '~T')",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: ["~"]
+            )yaml",
+            .expected_error = "5:30: Type parameter name is empty",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: ["~1x"]
+            )yaml",
+            .expected_error =
+                "5:30: Type parameter '1x' is not a valid identifier",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: "<~in>"
+            )yaml",
+            .expected_error =
+                "5:29: Type parameter 'in' is not a valid identifier",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: ["~T", "~T"]
+            )yaml",
+            .expected_error = "5:36: Declared type 'foo.Bar' has duplicate "
+                              "type parameter '~T'",
+        },
+        ParseTestCase{
+            .yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                    params: "<~T, ~T>"
+            )yaml",
+            .expected_error = "5:29: Declared type 'foo.Bar' has duplicate "
+                              "type parameter '~T'",
+        },
         ParseTestCase{
             .yaml = R"yaml( invalid yaml )yaml",
             .expected_error = "1:2: Invalid CEL environment config YAML\n"
@@ -1388,13 +1671,12 @@ TEST_P(EnvYamlExportTest, EnvYamlExport) {
 std::vector<ExportTestCase> GetExportTestCases() {
   return {
       ExportTestCase{
-          .config =
-              []() {
-                Config config;
-                config.SetName("test.env");
-                config.SetContainerConfig({.name = "test.container"});
-                return config;
-              }(),
+          .config = []() {
+            Config config;
+            config.SetName("test.env");
+            config.SetContainerConfig({.name = "test.container"});
+            return config;
+          }(),
           .expected_yaml = R"yaml(
                 name: "test.env"
                 container: "test.container"
@@ -2009,6 +2291,29 @@ std::vector<ExportTestCase> GetExportTestCases() {
                           type_name: "int"
             )yaml",
       },
+      ExportTestCase{
+          .config = []() -> absl::StatusOr<Config> {
+            Config config;
+            CEL_RETURN_IF_ERROR(config.AddTypeConfig(
+                {.kind = Config::TypeConfig::Kind::kOpaque,
+                 .type_info = {
+                     .name = "foo.Baz",
+                     .params = {{.name = "K", .is_type_param = true},
+                                {.name = "V", .is_type_param = true}}}}));
+            CEL_RETURN_IF_ERROR(
+                config.AddTypeConfig({.kind = Config::TypeConfig::Kind::kOpaque,
+                                      .type_info = {.name = "foo.Bar"}}));
+            return config;
+          }(),
+          .expected_yaml = R"yaml(
+                types:
+                  - name: "foo.Bar"
+                    kind: opaque
+                  - name: "foo.Baz"
+                    kind: opaque
+                    params: ["~K", "~V"]
+            )yaml",
+      },
   };
 };
 
@@ -2163,6 +2468,31 @@ std::vector<std::string> GetSignatureRoundTripTestCases() {
                 - signature: "timestamp.foo(A<~B>)"
                   return: "int"
       )yaml",
+      R"yaml(
+          types:
+            - name: "foo.Bar"
+              kind: opaque
+            - name: "foo.Baz"
+              kind: opaque
+              params: ["~K", "~V"]
+          variables:
+            - name: "a"
+              type: "foo.Bar"
+            - name: "b"
+              type: "foo.Baz<int,string>"
+      )yaml",
+      // Declared type names may contain CEL reserved words.
+      R"yaml(
+          types:
+            - name: "a.namespace.B"
+              kind: opaque
+              params: ["~T"]
+            - name: "com.example.package.Foo"
+              kind: opaque
+          variables:
+            - name: "a"
+              type: "a.namespace.B<com.example.package.Foo>"
+      )yaml",
   };
 }
 
@@ -2298,6 +2628,8 @@ INSTANTIATE_TEST_SUITE_P(
          "        args:\n          - type_name: int\n            name: x\n"
          "        return:\n          type_name: int\n",
          "7:13: Unknown field 'name' in type"},
+        {"types:\n  - name: foo.Bar\n    kind: opaque\n    opaque: x\n",
+         "4:5: Unknown field 'opaque' in type declaration"},
     }));
 
 TEST(EnvYamlTest, StrictAcceptsSupportedFields) {

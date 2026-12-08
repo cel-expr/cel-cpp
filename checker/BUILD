@@ -254,3 +254,17 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
     ],
 )
+
+cc_library(
+    name = "type_validation",
+    srcs = ["type_validation.cc"],
+    hdrs = ["type_validation.h"],
+    deps = [
+        "//common:type",
+        "//common:type_kind",
+        "//internal:lexis",
+        "//internal:status_macros",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
+)
