@@ -14,6 +14,7 @@
 
 #include "checker/internal/type_checker_builder_impl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/cleanup/cleanup.h"
@@ -44,6 +46,7 @@
 #include "common/decl.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
+#include "common/type_kind.h"
 #include "internal/status_macros.h"
 #include "parser/macro.h"
 #include "google/protobuf/descriptor.h"
@@ -227,6 +230,252 @@ absl::Status ValidateVariableDecl(const VariableDecl& decl,
                                     depth_limit);
 }
 
+// Extracts the declared `OpaqueType` from a `type(T)` variable declaration if
+// `var_decl` declares the opaque type named `type_name`.
+std::optional<OpaqueType> GetDeclaredOpaqueTypeFromVariable(
+    const VariableDecl& var_decl, absl::string_view type_name) {
+  if (var_decl.name() != type_name || !var_decl.type().IsType()) {
+    return std::nullopt;
+  }
+  TypeType type_type = var_decl.type().GetType();
+  const TypeParameters params = type_type.GetParameters();
+  if (params.size() != 1 || !params[0].IsOpaque()) {
+    return std::nullopt;
+  }
+  OpaqueType opaque = params[0].GetOpaque();
+  if (!static_cast<bool>(opaque) || opaque.name() != type_name) {
+    return std::nullopt;
+  }
+  return opaque;
+}
+
+using OpaqueTypeCache = absl::flat_hash_map<std::string, OpaqueType>;
+
+// Resolves the declared `OpaqueType` named `name` from `env` (via a type
+// provider or a `type(T)` variable), memoizing valid results in `cache`.
+absl::StatusOr<OpaqueType> ResolveDeclaredOpaqueType(absl::string_view name,
+                                                     const TypeCheckEnv& env,
+                                                     OpaqueTypeCache& cache) {
+  if (auto it = cache.find(name); it != cache.end()) {
+    return it->second;
+  }
+  CEL_ASSIGN_OR_RETURN(std::optional<Type> declared_type,
+                       env.LookupTypeName(name));
+  if (declared_type.has_value()) {
+    if (!declared_type->IsOpaque()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("type '", name, "' is not an opaque type"));
+    }
+    OpaqueType opaque = declared_type->GetOpaque();
+    if (!static_cast<bool>(opaque)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("type '", name, "' resolved to an empty opaque type"));
+    }
+    cache.emplace(name, opaque);
+    return opaque;
+  }
+  if (const VariableDecl* var_decl = env.LookupVariable(name);
+      var_decl != nullptr) {
+    if (std::optional<OpaqueType> opaque =
+            GetDeclaredOpaqueTypeFromVariable(*var_decl, name);
+        opaque.has_value()) {
+      cache.emplace(name, *opaque);
+      return *opaque;
+    }
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("undefined type name: '", name, "'"));
+}
+
+// Returns an error if `t` references an opaque type that is not declared in
+// `env` (either via a type provider or a `type(T)` variable) or whose type
+// parameters do not match the declaration. Nesting depth was already validated.
+absl::Status ValidateOpaqueTypesDeclared(const Type& t, const TypeCheckEnv& env,
+                                         OpaqueTypeCache& cache) {
+  switch (t.kind()) {
+    case TypeKind::kList:
+      return ValidateOpaqueTypesDeclared(t.GetList().GetElement(), env, cache);
+    case TypeKind::kMap:
+      CEL_RETURN_IF_ERROR(
+          ValidateOpaqueTypesDeclared(t.GetMap().GetKey(), env, cache));
+      return ValidateOpaqueTypesDeclared(t.GetMap().GetValue(), env, cache);
+    case TypeKind::kOpaque: {
+      OpaqueType opaque_type = t.GetOpaque();
+      if (!static_cast<bool>(opaque_type)) {
+        return absl::InvalidArgumentError(
+            "an empty opaque type cannot be used in a type declaration");
+      }
+      const TypeParameters use_params = opaque_type.GetParameters();
+      if (opaque_type.name() == OptionalType::kName) {
+        if (!opaque_type.IsOptional()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "type '", OptionalType::kName, "' expects 1 type parameter, got ",
+              use_params.size()));
+        }
+        for (const Type& param : use_params) {
+          CEL_RETURN_IF_ERROR(ValidateOpaqueTypesDeclared(param, env, cache));
+        }
+        return absl::OkStatus();
+      }
+      CEL_ASSIGN_OR_RETURN(
+          OpaqueType declared_opaque,
+          ResolveDeclaredOpaqueType(opaque_type.name(), env, cache));
+      for (const Type& param : use_params) {
+        CEL_RETURN_IF_ERROR(ValidateOpaqueTypesDeclared(param, env, cache));
+      }
+      return ValidateOpaqueTypeParameters(
+          opaque_type.name(), declared_opaque.GetParameters(), use_params);
+    }
+    case TypeKind::kType: {
+      TypeType type_type = t.GetType();
+      const TypeParameters params = type_type.GetParameters();
+      for (const Type& param : params) {
+        CEL_RETURN_IF_ERROR(ValidateOpaqueTypesDeclared(param, env, cache));
+      }
+      return absl::OkStatus();
+    }
+    case TypeKind::kFunction:
+      return absl::InvalidArgumentError(
+          "a function type cannot be used in a type declaration");
+    default:
+      return absl::OkStatus();
+  }
+}
+
+absl::Status ValidateVariableOpaqueTypes(const VariableDecl& decl,
+                                         const TypeCheckEnv& env,
+                                         OpaqueTypeCache& cache) {
+  absl::Status status = ValidateOpaqueTypesDeclared(decl.type(), env, cache);
+  if (!status.ok()) {
+    return absl::Status(status.code(),
+                        absl::StrCat("variable '", decl.name(),
+                                     "' has invalid type: ", status.message()));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateOverloadOpaqueTypes(const OverloadDecl& ovl,
+                                         const TypeCheckEnv& env,
+                                         OpaqueTypeCache& cache) {
+  CEL_RETURN_IF_ERROR(ValidateOpaqueTypesDeclared(ovl.result(), env, cache));
+  for (const Type& arg : ovl.args()) {
+    CEL_RETURN_IF_ERROR(ValidateOpaqueTypesDeclared(arg, env, cache));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateFunctionOpaqueTypes(const FunctionDecl& decl,
+                                         const TypeCheckEnv& env,
+                                         OpaqueTypeCache& cache) {
+  for (const OverloadDecl& ovl : decl.overloads()) {
+    if (absl::Status status = ValidateOverloadOpaqueTypes(ovl, env, cache);
+        !status.ok()) {
+      return absl::Status(
+          status.code(),
+          absl::StrCat("function '", decl.name(), "' overload '", ovl.id(),
+                       "' has invalid type: ", status.message()));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateExpectedTypeOpaqueTypes(const Type& expected_type,
+                                             const TypeCheckEnv& env,
+                                             int depth_limit,
+                                             bool validate_structure,
+                                             OpaqueTypeCache& cache) {
+  absl::Status status;
+  if (validate_structure) {
+    status = ValidateTypeForDeclaration(
+        expected_type, /*check_type_param_name=*/false, depth_limit);
+  }
+  if (status.ok()) {
+    status = ValidateOpaqueTypesDeclared(expected_type, env, cache);
+  }
+  if (!status.ok()) {
+    return absl::Status(
+        status.code(),
+        absl::StrCat("expected type is invalid: ", status.message()));
+  }
+  return absl::OkStatus();
+}
+
+// Validates that all opaque types referenced by variable, function, and
+// expected-type declarations in `env` are declared, in deterministic order.
+absl::Status ValidateAllOpaqueTypesDeclared(
+    const TypeCheckEnv& env, int depth_limit,
+    bool validate_expected_type_structure) {
+  OpaqueTypeCache cache;
+
+  std::vector<const VariableDecl*> vars;
+  vars.reserve(env.variables().size());
+  for (const auto& entry : env.variables()) {
+    vars.push_back(&entry.second);
+  }
+  absl::c_sort(vars, [](const VariableDecl* lhs, const VariableDecl* rhs) {
+    return lhs->name() < rhs->name();
+  });
+  for (const VariableDecl* decl : vars) {
+    CEL_RETURN_IF_ERROR(ValidateVariableOpaqueTypes(*decl, env, cache));
+  }
+
+  std::vector<const FunctionDecl*> fns;
+  fns.reserve(env.functions().size());
+  for (const auto& entry : env.functions()) {
+    fns.push_back(&entry.second);
+  }
+  absl::c_sort(fns, [](const FunctionDecl* lhs, const FunctionDecl* rhs) {
+    return lhs->name() < rhs->name();
+  });
+  for (const FunctionDecl* decl : fns) {
+    CEL_RETURN_IF_ERROR(ValidateFunctionOpaqueTypes(*decl, env, cache));
+  }
+
+  if (env.expected_type().has_value()) {
+    CEL_RETURN_IF_ERROR(ValidateExpectedTypeOpaqueTypes(
+        *env.expected_type(), env, depth_limit,
+        validate_expected_type_structure, cache));
+  }
+  return absl::OkStatus();
+}
+
+// Incrementally validates only newly added or modified declarations in `env`
+// when all previously existing declarations in `env` were already validated and
+// no new type providers or replaced type-identifier variables could have
+// invalidated existing declarations.
+absl::Status ValidateAddedOpaqueTypesDeclared(
+    const TypeCheckEnv& env, const Type* expected_type, int depth_limit,
+    std::vector<std::string> added_variables,
+    std::vector<std::string> added_functions) {
+  OpaqueTypeCache cache;
+
+  absl::c_sort(added_variables);
+  added_variables.erase(
+      std::unique(added_variables.begin(), added_variables.end()),
+      added_variables.end());
+  for (absl::string_view name : added_variables) {
+    if (const VariableDecl* decl = env.LookupVariable(name); decl != nullptr) {
+      CEL_RETURN_IF_ERROR(ValidateVariableOpaqueTypes(*decl, env, cache));
+    }
+  }
+
+  absl::c_sort(added_functions);
+  added_functions.erase(
+      std::unique(added_functions.begin(), added_functions.end()),
+      added_functions.end());
+  for (absl::string_view name : added_functions) {
+    if (const FunctionDecl* decl = env.LookupFunction(name); decl != nullptr) {
+      CEL_RETURN_IF_ERROR(ValidateFunctionOpaqueTypes(*decl, env, cache));
+    }
+  }
+
+  if (expected_type != nullptr) {
+    CEL_RETURN_IF_ERROR(ValidateExpectedTypeOpaqueTypes(
+        *expected_type, env, depth_limit, /*validate_structure=*/true, cache));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::Status TypeCheckerBuilderImpl::BuildLibraryConfig(
@@ -240,9 +489,13 @@ absl::Status TypeCheckerBuilderImpl::BuildLibraryConfig(
 
 absl::Status TypeCheckerBuilderImpl::ApplyConfig(
     TypeCheckerBuilderImpl::ConfigRecord config,
-    const TypeCheckerSubset* subset, TypeCheckEnv& env) {
+    const TypeCheckerSubset* subset, TypeCheckEnv& env,
+    TypeCheckerBuilderImpl::AddedDeclarations& added) {
   using FunctionDeclRecord = TypeCheckerBuilderImpl::FunctionDeclRecord;
 
+  if (!config.type_providers.empty()) {
+    added.added_type_provider = true;
+  }
   for (auto& type_provider : config.type_providers) {
     env.AddTypeProvider(std::move(type_provider));
   }
@@ -258,23 +511,25 @@ absl::Status TypeCheckerBuilderImpl::ApplyConfig(
       decl = std::move(*filtered);
     }
 
+    std::string fn_name = decl.name();
     switch (fn.add_semantic) {
       case AddSemantic::kInsertIfAbsent: {
-        std::string name = decl.name();
         if (!env.InsertFunctionIfAbsent(std::move(decl))) {
           return absl::AlreadyExistsError(
-              absl::StrCat("function '", name, "' declared multiple times"));
+              absl::StrCat("function '", fn_name, "' declared multiple times"));
         }
+        added.functions.push_back(std::move(fn_name));
         break;
       }
       case AddSemantic::kTryMerge: {
-        const FunctionDecl* existing_decl = env.LookupFunction(decl.name());
+        const FunctionDecl* existing_decl = env.LookupFunction(fn_name);
         FunctionDecl to_add = std::move(decl);
         if (existing_decl != nullptr) {
           CEL_ASSIGN_OR_RETURN(
               to_add, MergeFunctionDecls(*existing_decl, std::move(to_add)));
         }
         env.InsertOrReplaceFunction(std::move(to_add));
+        added.functions.push_back(std::move(fn_name));
         break;
       }
       default:
@@ -291,14 +546,24 @@ absl::Status TypeCheckerBuilderImpl::ApplyConfig(
   for (VariableDeclRecord& var : config.variables) {
     switch (var.add_semantic) {
       case AddSemantic::kInsertIfAbsent: {
+        std::string var_name = var.decl.name();
         if (!env.InsertVariableIfAbsent(var.decl)) {
           return absl::AlreadyExistsError(absl::StrCat(
-              "variable '", var.decl.name(), "' declared multiple times"));
+              "variable '", var_name, "' declared multiple times"));
         }
+        added.variables.push_back(std::move(var_name));
         break;
       }
       case AddSemantic::kInsertOrReplace: {
+        std::string var_name = var.decl.name();
+        if (const VariableDecl* existing = env.LookupVariable(var_name);
+            existing != nullptr &&
+            GetDeclaredOpaqueTypeFromVariable(*existing, var_name)
+                .has_value()) {
+          added.replaced_opaque_type_var = true;
+        }
         env.InsertOrReplaceVariable(var.decl);
+        added.variables.push_back(std::move(var_name));
         break;
       }
       default:
@@ -311,6 +576,7 @@ absl::Status TypeCheckerBuilderImpl::ApplyConfig(
 
   if (config.expected_type.has_value()) {
     env.set_expected_type(*config.expected_type);
+    added.set_expected_type = true;
   }
 
   return absl::OkStatus();
@@ -340,6 +606,7 @@ absl::Status TypeCheckerBuilderImpl::ConfigureTypeCheckEnv(TypeCheckEnv& env) {
   env.proto_type_introspector().set_use_json_name(
       options_.use_json_field_names);
 
+  AddedDeclarations added;
   for (ConfigRecord& config : configs) {
     TypeCheckerSubset* subset = nullptr;
     if (!config.id.empty()) {
@@ -348,10 +615,51 @@ absl::Status TypeCheckerBuilderImpl::ConfigureTypeCheckEnv(TypeCheckEnv& env) {
         subset = &it->second;
       }
     }
-    CEL_RETURN_IF_ERROR(ApplyConfig(std::move(config), subset, env));
+    CEL_RETURN_IF_ERROR(ApplyConfig(std::move(config), subset, env, added));
   }
 
-  CEL_RETURN_IF_ERROR(ApplyConfig(default_config_, /*subset=*/nullptr, env));
+  CEL_RETURN_IF_ERROR(
+      ApplyConfig(default_config_, /*subset=*/nullptr, env, added));
+
+  // Validate opaque types after all libraries and `default_config_` have been
+  // applied rather than before inserting each declaration in `ApplyConfig`:
+  // - `libraries_` always apply before `default_config_`, so direct
+  //   `AddTypeProvider` / `type(T)` variable calls (including those made by
+  //   `cel::Env` for custom introspectors and YAML-declared types) are not yet
+  //   present while library configs are being applied.
+  // - Within a single config, functions are applied before variables, whereas
+  //   extensions (e.g. `NetworkCheckerLibrary`) declare opaque types as
+  //   `type(T)` variables alongside functions that reference them; callers and
+  //   YAML environment configs also need not topologically order libraries or
+  //   `type(T)` variable declarations.
+  // - Late mutations can invalidate earlier declarations:
+  //   `AddOrReplaceVariable` can overwrite a `type(T)` variable, a later
+  //   `AddTypeProvider` takes precedence over an earlier `type(T)` variable,
+  //   and `ToBuilder()` can enable `enable_opaque_type_validation` on an
+  //   environment built without it.
+  if (options_.enable_opaque_type_validation) {
+    const bool can_validate_incrementally = env.opaque_types_validated() &&
+                                            !added.added_type_provider &&
+                                            !added.replaced_opaque_type_var;
+    if (can_validate_incrementally) {
+      const Type* expected_type =
+          added.set_expected_type && env.expected_type().has_value()
+              ? &*env.expected_type()
+              : nullptr;
+      CEL_RETURN_IF_ERROR(ValidateAddedOpaqueTypesDeclared(
+          env, expected_type, options_.max_type_decl_nesting,
+          std::move(added.variables), std::move(added.functions)));
+    } else {
+      const bool validate_expected_type_structure =
+          added.set_expected_type || !env.opaque_types_validated();
+      CEL_RETURN_IF_ERROR(
+          ValidateAllOpaqueTypesDeclared(env, options_.max_type_decl_nesting,
+                                         validate_expected_type_structure));
+    }
+    env.set_opaque_types_validated(true);
+  } else {
+    env.set_opaque_types_validated(false);
+  }
   if (type_arena_ != nullptr) {
     env.set_arena(type_arena_);
   }

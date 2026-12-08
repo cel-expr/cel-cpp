@@ -71,8 +71,11 @@ class Env {
   // by custom type introspectors or the config, earlier introspectors take
   // precedence over later ones, and custom type introspectors take precedence
   // over config declarations (though config declarations that conflict with
-  // earlier tiers fail validation). Remaining names that are not found are
-  // treated as opaque types.
+  // earlier tiers fail validation). Remaining names that are not found fall
+  // back to opaque types during config resolution; when
+  // `CheckerOptions::enable_opaque_type_validation` is enabled, they are
+  // rejected when building the compiler unless declared via
+  // `Config::AddTypeConfig` or provided by a library.
   //
   // Type references in the config are validated against opaque types returned
   // by the registered type introspectors: registered opaque type parameters

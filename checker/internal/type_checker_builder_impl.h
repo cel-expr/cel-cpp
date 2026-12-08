@@ -129,6 +129,14 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
     AddSemantic add_semantic;
   };
 
+  struct AddedDeclarations {
+    std::vector<std::string> variables;
+    std::vector<std::string> functions;
+    bool added_type_provider = false;
+    bool replaced_opaque_type_var = false;
+    bool set_expected_type = false;
+  };
+
   // A record of configuration calls.
   // Used to replay the configuration in calls to Build().
   struct ConfigRecord {
@@ -149,7 +157,7 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
                                   ConfigRecord* absl_nonnull config);
 
   absl::Status ApplyConfig(ConfigRecord config, const TypeCheckerSubset* subset,
-                           TypeCheckEnv& env);
+                           TypeCheckEnv& env, AddedDeclarations& added);
 
   absl::Status ConfigureTypeCheckEnv(TypeCheckEnv& env);
 

@@ -506,7 +506,43 @@ INSTANTIATE_TEST_SUITE_P(
                .expected_error = "undeclared reference to 'foo.Qux'",
            }));
 
-TEST(TypeConfigTest, UndeclaredTypeIsNotATypeLiteral) {
+TEST(TypeConfigTest, UndeclaredOpaqueTypeIsRejected) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.enable_opaque_type_validation = true;
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "bar", .type_info = {.name = "foo.Bar"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("undefined type name: 'foo.Bar'")));
+}
+
+TEST(TypeConfigTest, UndeclaredOpaqueTypeInFunctionIsRejected) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.enable_opaque_type_validation = true;
+  Config config;
+  ASSERT_THAT(config.AddFunctionConfig(
+                  {.name = "f",
+                   .overload_configs = {{
+                       .overload_id = "f_list_bar",
+                       .parameters = {
+                           {.name = "list", .params = {{.name = "foo.Bar"}}}},
+                       .return_type = {.name = "int"},
+                   }}}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("undefined type name: 'foo.Bar'")));
+}
+
+TEST(TypeConfigTest, UndeclaredOpaqueTypeAllowedWhenValidationDisabled) {
   Env env;
   env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
   Config config;
@@ -516,13 +552,85 @@ TEST(TypeConfigTest, UndeclaredTypeIsNotATypeLiteral) {
   env.SetConfig(config);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
-  // Undeclared opaque types are still accepted in variable declarations.
+  // Undeclared opaque types are accepted in variable declarations.
   ASSERT_OK_AND_ASSIGN(ValidationResult result, compiler->Compile("bar"));
   EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
   // But they are not available as type literals.
   ASSERT_OK_AND_ASSIGN(result, compiler->Compile("type(bar) == foo.Bar"));
   EXPECT_THAT(result.FormatError(),
               HasSubstr("undeclared reference to 'foo.Bar'"));
+}
+
+TEST(TypeConfigTest, ExtensionLibraryProvidingTypeProviderWorksWithConfig) {
+  class ExtTypeProvider : public TypeIntrospector {
+   public:
+    ExtTypeProvider() : ext_type_(OpaqueType(&arena_, "ext.Provided", {})) {}
+
+   private:
+    absl::StatusOr<std::optional<Type>> FindTypeImpl(
+        absl::string_view name) const override {
+      if (name == "ext.Provided") {
+        return ext_type_;
+      }
+      return std::nullopt;
+    }
+
+    google::protobuf::Arena arena_;
+    Type ext_type_;
+  };
+
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.enable_opaque_type_validation = true;
+  env.RegisterCompilerLibrary("ext.provider", "", 0, []() {
+    return CompilerLibrary::FromCheckerLibrary(CheckerLibrary{
+        .id = "ext.provider",
+        .configure = [](TypeCheckerBuilder& builder) -> absl::Status {
+          builder.AddTypeProvider(std::make_unique<ExtTypeProvider>());
+          return absl::OkStatus();
+        },
+    });
+  });
+
+  Config config;
+  ASSERT_THAT(config.AddExtensionConfig("ext.provider", 0), IsOk());
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "x", .type_info = {.name = "ext.Provided"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("type(x) == ext.Provided"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+}
+
+TEST(TypeConfigTest, ExtensionLibraryProvidingTypeVariableWorksWithConfig) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  env.GetCompilerOptions().checker_options.enable_opaque_type_validation = true;
+  env.RegisterCompilerLibrary("ext.type_var", "", 0, []() {
+    return CompilerLibrary::FromCheckerLibrary(CheckerLibrary{
+        .id = "ext.type_var",
+        .configure = [](TypeCheckerBuilder& builder) -> absl::Status {
+          Type net_addr = OpaqueType(builder.arena(), "net.Address", {});
+          return builder.AddVariable(MakeVariableDecl(
+              "net.Address", TypeType(builder.arena(), net_addr)));
+        },
+    });
+  });
+
+  Config config;
+  ASSERT_THAT(config.AddExtensionConfig("ext.type_var", 0), IsOk());
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "addr", .type_info = {.name = "net.Address"}}),
+              IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("type(addr) == net.Address"));
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
 }
 
 TEST(TypeConfigTest,
@@ -1709,6 +1817,7 @@ struct FunctionConfigTestCase {
   std::vector<Config::VariableConfig> variable_configs;
   std::string expr;
   std::string expected_error;
+  std::vector<Config::TypeConfig> type_configs;
 };
 
 class FunctionConfigTest
@@ -1720,6 +1829,9 @@ TEST_P(FunctionConfigTest, FunctionConfig) {
   Env env;
   env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
   Config config;
+  for (const Config::TypeConfig& type_config : param.type_configs) {
+    ASSERT_THAT(config.AddTypeConfig(type_config), IsOk());
+  }
   for (const Config::VariableConfig& variable_config : param.variable_configs) {
     ASSERT_THAT(config.AddVariableConfig(variable_config), IsOk());
   }
@@ -1739,130 +1851,124 @@ TEST_P(FunctionConfigTest, FunctionConfig) {
   }
 }
 
+// Declares the opaque type `collection<~T>`.
+Config::TypeConfig MakeCollectionTypeConfig() {
+  return {.kind = Config::TypeConfig::Kind::kOpaque,
+          .type_info = {.name = "collection",
+                        .params = {{.name = "T", .is_type_param = true}}}};
+}
+
 std::vector<FunctionConfigTestCase> GetFunctionConfigTestCases() {
   return {{
       FunctionConfigTestCase{
-          .function_config =
-              {
-                  .name = "add",
-                  .overload_configs =
-                      {
-                          {
-                              .overload_id = "plus(int,int)",
-                              .examples = {"add(1, 2) -> 3"},
-                              .parameters = {{.name = "int"}, {.name = "int"}},
-                              .return_type = {.name = "int"},
-                          },
-                      },
+          .function_config = {
+              .name = "add",
+              .overload_configs = {
+                  {
+                      .overload_id = "plus(int,int)",
+                      .examples = {"add(1, 2) -> 3"},
+                      .parameters = {{.name = "int"}, {.name = "int"}},
+                      .return_type = {.name = "int"},
+                  },
               },
+          },
           .expr = "add(1, 2)",
       },
       FunctionConfigTestCase{
-          .function_config =
-              {
-                  .name = "add",
-                  .overload_configs =
-                      {
-                          {
-                              .overload_id = "int.plus(int)",
-                              .examples = {"1.add(2) -> 3"},
-                              .is_member_function = true,
-                              .parameters = {{.name = "int"}, {.name = "int"}},
-                              .return_type = {.name = "int"},
-                          },
-                      },
+          .function_config = {
+              .name = "add",
+              .overload_configs = {
+                  {
+                      .overload_id = "int.plus(int)",
+                      .examples = {"1.add(2) -> 3"},
+                      .is_member_function = true,
+                      .parameters = {{.name = "int"}, {.name = "int"}},
+                      .return_type = {.name = "int"},
+                  },
               },
+          },
           .expr = "1.add(2) == 3",
       },
       FunctionConfigTestCase{
-          .function_config =
-              {
-                  .name = "add",
-                  .overload_configs =
-                      {
-                          {
-                              .overload_id = "plus(string,string)",
-                              .examples =
-                                  {"add('hello', 'world') -> 'hello world'"},
-                              .parameters = {{.name = "int"}, {.name = "int"}},
-                              .return_type = {.name = "string"},
-                          },
-                      },
+          .function_config = {
+              .name = "add",
+              .overload_configs = {
+                  {
+                      .overload_id = "plus(string,string)",
+                      .examples = {"add('hello', 'world') -> 'hello world'"},
+                      .parameters = {{.name = "int"}, {.name = "int"}},
+                      .return_type = {.name = "string"},
+                  },
               },
+          },
           .expr = "add('hello', 'world')",
           .expected_error = "found no matching overload for 'add' applied to "
                             "'(string, string)'",
       },
       FunctionConfigTestCase{
-          .function_config =
-              {
-                  .name = "add",
-                  .overload_configs =
-                      {
-                          {
-                              .overload_id = "int.plus(int)",
-                              .examples = {"1.add(2) -> 'three'"},
-                              .is_member_function = true,
-                              .parameters = {{.name = "int"}, {.name = "int"}},
-                              .return_type = {.name = "string"},
-                          },
-                      },
+          .function_config = {
+              .name = "add",
+              .overload_configs = {
+                  {
+                      .overload_id = "int.plus(int)",
+                      .examples = {"1.add(2) -> 'three'"},
+                      .is_member_function = true,
+                      .parameters = {{.name = "int"}, {.name = "int"}},
+                      .return_type = {.name = "string"},
+                  },
               },
+          },
           .expr = "1.add(2) == 3",
           .expected_error = "found no matching overload for '_==_' applied to "
                             "'(string, int)'",
       },
       FunctionConfigTestCase{
-          .function_config =
-              {
-                  .name = "sum",
-                  .description = "Sum a collection, which is an opaque type.",
-                  .overload_configs =
-                      {
-                          {
-                              .overload_id = "sum(collection<double>)",
-                              .examples = {"sum(my_collection) -> 100"},
-                              .parameters = {{.name = "collection",
-                                              .params = {{.name = "double"}}}},
-                              .return_type = {.name = "double"},
-                          },
-                      },
+          .function_config = {
+              .name = "sum",
+              .description = "Sum a collection, which is an opaque type.",
+              .overload_configs = {
+                  {
+                      .overload_id = "sum(collection<double>)",
+                      .examples = {"sum(my_collection) -> 100"},
+                      .parameters = {{.name = "collection",
+                                      .params = {{.name = "double"}}}},
+                      .return_type = {.name = "double"},
+                  },
               },
-          .variable_configs =
-              {
-                  {.name = "my_collection",
-                   .description = "Matching opaque type.",
-                   .type_info = {.name = "collection",
-                                 .params = {{.name = "double"}}}},
-              },
+          },
+          .variable_configs = {
+              {.name = "my_collection",
+               .description = "Matching opaque type.",
+               .type_info = {.name = "collection",
+                             .params = {{.name = "double"}}}},
+          },
           .expr = "sum(my_collection) / 3.0",
+          .type_configs = {MakeCollectionTypeConfig()},
       },
       FunctionConfigTestCase{
-          .function_config =
-              {
-                  .name = "sum",
-                  .description = "Sum a collection, which is an opaque type.",
-                  .overload_configs =
-                      {
-                          {
-                              .overload_id = "sum(collection<int>)",
-                              .examples = {"sum(my_collection) -> 100"},
-                              .parameters = {{.name = "collection",
-                                              .params = {{.name = "int"}}}},
-                              .return_type = {.name = "double"},
-                          },
-                      },
+          .function_config = {
+              .name = "sum",
+              .description = "Sum a collection, which is an opaque type.",
+              .overload_configs = {
+                  {
+                      .overload_id = "sum(collection<int>)",
+                      .examples = {"sum(my_collection) -> 100"},
+                      .parameters = {
+                          {.name = "collection", .params = {{.name = "int"}}}},
+                      .return_type = {.name = "double"},
+                  },
               },
-          .variable_configs =
-              {
-                  {.name = "my_collection",
-                   .description = "Mismatched opaque type.",
-                   .type_info = {.name = "collection",
-                                 .params = {{.name = "double"}}}},
-              },
+          },
+          .variable_configs = {
+              {.name = "my_collection",
+               .description = "Mismatched opaque type.",
+               .type_info = {.name = "collection",
+                             .params = {{.name = "double"}}}},
+          },
           .expr = "sum(my_collection) / 3.0",
           .expected_error = "found no matching overload for 'sum' applied to "
                             "'(collection(double))'",
+          .type_configs = {MakeCollectionTypeConfig()},
       },
   }};
 }
