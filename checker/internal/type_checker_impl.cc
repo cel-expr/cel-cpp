@@ -434,6 +434,23 @@ class ResolveVisitor : public AstVisitorBase {
     return absl::OkStatus();
   }
 
+  // Returns the type deduced for the operand of a field selection, with the
+  // current type parameter bindings applied.
+  //
+  // The type recorded for a reference to a variable may be a type parameter
+  // that was bound after the variable was declared (e.g. a comprehension
+  // variable over an empty list). The field is checked against the binding.
+  Type GetSelectOperandType(const Expr& operand) {
+    return inference_context_->FullySubstitute(GetDeducedType(&operand),
+                                               /*free_to_dyn=*/false);
+  }
+
+  // Returns the type of the field selected from an operand of the given type,
+  // or nullopt (after reporting an issue) if the type does not support the
+  // selection. Selecting from an error is dyn, without another issue.
+  //
+  // `operand_type` must have the current type parameter bindings applied (see
+  // `GetSelectOperandType`).
   std::optional<Type> CheckFieldType(int64_t expr_id, const Type& operand_type,
                                      absl::string_view field_name);
 
@@ -1228,8 +1245,11 @@ resolve_select_trail:
 std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
                                                    const Type& operand_type,
                                                    absl::string_view field) {
+  // An operand that is an error was already reported. The selection is treated
+  // like a selection from dyn so that it isn't reported again.
   if (operand_type.kind() == TypeKind::kDyn ||
-      operand_type.kind() == TypeKind::kAny) {
+      operand_type.kind() == TypeKind::kAny ||
+      operand_type.kind() == TypeKind::kError) {
     return DynType();
   }
 
@@ -1258,8 +1278,8 @@ std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
       return map_type.GetValue();
     }
     case TypeKind::kTypeParam: {
-      // If the operand is a free type variable, bind it to dyn to prevent
-      // an alternative type from being inferred.
+      // The operand is a free type variable. Bind it to dyn to prevent an
+      // alternative type from being inferred.
       if (inference_context_->IsAssignable(DynType(), operand_type)) {
         return DynType();
       }
@@ -1281,7 +1301,7 @@ std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
 void ResolveVisitor::ResolveSelectOperation(const Expr& expr,
                                             absl::string_view field,
                                             const Expr& operand) {
-  const Type& operand_type = GetDeducedType(&operand);
+  Type operand_type = GetSelectOperandType(operand);
 
   std::optional<Type> result_type;
   int64_t id = expr.id();
@@ -1325,7 +1345,7 @@ void ResolveVisitor::HandleOptSelect(const Expr& expr) {
     return;
   }
 
-  Type operand_type = GetDeducedType(operand);
+  Type operand_type = GetSelectOperandType(*operand);
   OptionalType opt_operand_type;
   if (operand_type.IsOptional()) {
     opt_operand_type = operand_type.GetOptional();

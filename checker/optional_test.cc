@@ -211,6 +211,24 @@ INSTANTIATE_TEST_SUITE_P(
             "{'k': {'k': 'v'}}.?k.k2",
             IsOptionalType(TypeSpec(PrimitiveType::kString)),
         },
+        // The type of the comprehension variable is inferred from the
+        // comparison before the field is selected.
+        TestCase{
+            "[].map(x, (x == optional.of({'k': 1})) ? x.k : optional.of(2))[0]",
+            IsOptionalType(TypeSpec(PrimitiveType::kInt64)),
+        },
+        TestCase{
+            "[].map(x, (x == optional.of({'k': 1})) ? x.?k : "
+            "optional.of(2))[0]",
+            IsOptionalType(TypeSpec(PrimitiveType::kInt64)),
+        },
+        TestCase{
+            "[].map(x, (x == {'k': 1}) ? x.?k : optional.of(2))[0]",
+            IsOptionalType(TypeSpec(PrimitiveType::kInt64)),
+        },
+        TestCase{"[].map(x, (x == 1) ? x.?k : optional.of(2))", _,
+                 "expression of type 'int' cannot be the operand of a select "
+                 "operation"},
         TestCase{"{?'k': optional.of('v')}",
                  Eq(TypeSpec(MapTypeSpec(std::unique_ptr<TypeSpec>(new TypeSpec(
                                              PrimitiveType::kString)),

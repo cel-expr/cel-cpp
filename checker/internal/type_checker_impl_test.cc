@@ -2932,6 +2932,84 @@ INSTANTIATE_TEST_SUITE_P(
             .expected_result_type = AstType(PrimitiveType::kBool),
         }));
 
+// The type of a comprehension variable over an empty list is only known from
+// how the variable is used. A field selection is checked against the type that
+// was inferred for the variable so far.
+INSTANTIATE_TEST_SUITE_P(
+    FieldSelectionOnInferredType, GenericMessagesTest,
+    ::testing::Values(
+        CheckedExprTestCase{
+            .expr = "[].map(x, (x == [] && x.foo == 1) ? x : x)",
+            .expected_result_type = AstType(),
+            .error_substring = "expression of type 'list(dyn)' cannot be the "
+                               "operand of a select operation",
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, (x == 1 && x.foo == 1) ? x : x)",
+            .expected_result_type = AstType(),
+            .error_substring = "expression of type 'int' cannot be the operand "
+                               "of a select operation",
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, x == 1 && has(x.foo))",
+            .expected_result_type = AstType(),
+            .error_substring = "expression of type 'int' cannot be the operand "
+                               "of a select operation",
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, (x == {'a': 1}) ? x.a : 2)",
+            .expected_result_type = AstType(
+                ListTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64))),
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, (x == test_msg) ? x.single_int64 : 2)",
+            .expected_result_type = AstType(
+                ListTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64))),
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, x == test_msg && x.not_a_field == 1)",
+            .expected_result_type = AstType(),
+            .error_substring =
+                "undefined field 'not_a_field' not found in struct "
+                "'cel.expr.conformance.proto3.TestAllTypes'",
+        },
+        // If nothing is known about the variable yet, the selection fixes its
+        // type as dyn.
+        CheckedExprTestCase{
+            .expr = "[].map(x, (x.foo == 1 && x == [1]) ? x : x)",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(DynTypeSpec()))),
+        }));
+
+// A field selection from an operand that is already an error is not reported
+// again.
+class SelectFromErrorOperandTest : public testing::TestWithParam<std::string> {
+};
+
+TEST_P(SelectFromErrorOperandTest, ReportsOnlyOperandError) {
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  google::protobuf::Arena arena;
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  TypeCheckerImpl impl(std::move(env));
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(GetParam()));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(result.GetIssues(),
+              ElementsAre(IsIssueWithSubstring(
+                  Severity::kError, "undeclared reference to 'undeclared_")))
+      << result.FormatError();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SelectFromErrorOperandTest, SelectFromErrorOperandTest,
+    testing::Values(
+        // The type inferred for the comprehension variable is an error.
+        "[].map(x, x == undeclared_var && x.not_a_field == 1)",
+        "[].map(x, x == undeclared_var && has(x.not_a_field))",
+        "undeclared_fn().not_a_field == 1",
+        "[undeclared_var][0].not_a_field == 1"));
+
 INSTANTIATE_TEST_SUITE_P(
     TestAllTypesFieldSelection, GenericMessagesTest,
     ::testing::Values(
