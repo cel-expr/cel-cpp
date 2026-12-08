@@ -107,6 +107,19 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "re2_options_test",
+    srcs = ["re2_options_test.cc"],
+    deps = [
+        ":re2_options",
+        ":testing",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_googlesource_code_re2//:re2",
+    ],
+)
+
 cc_library(
     name = "runfiles",
     srcs = ["runfiles.cc"],
