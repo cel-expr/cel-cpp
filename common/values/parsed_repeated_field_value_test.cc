@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,7 @@
 #include "internal/parse_text_proto.h"
 #include "internal/testing.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 
 namespace cel {
@@ -516,6 +518,187 @@ TEST_F(ParsedRepeatedFieldValueTest, CloneDifferentArenaMessage) {
       cloned.Equal(value, descriptor_pool(), message_factory(), arena()),
       IsOkAndHolds(BoolValueIs(true)));
   EXPECT_EQ(cloned.Size(), 2);
+}
+
+TEST_F(ParsedRepeatedFieldValueTest, UnsafeBorrowsMessageElements) {
+  const google::protobuf::FieldDescriptor* field =
+      TestAllTypesProto3::descriptor()->FindFieldByName(
+          "repeated_nested_message");
+  ASSERT_NE(field, nullptr);
+
+  auto verify_unsafe = [&](const TestAllTypesProto3& message) {
+    ParsedRepeatedFieldValue unsafe_value =
+        UnsafeParsedRepeatedFieldValue(&message, field);
+
+    ASSERT_OK_AND_ASSIGN(
+        Value got,
+        unsafe_value.Get(0, descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(got.IsParsedMessage());
+    EXPECT_EQ(got.GetParsedMessage().message(),
+              &message.repeated_nested_message(0));
+
+    std::vector<Value> foreach_values;
+    ASSERT_THAT(unsafe_value.ForEach(
+                    [&](const Value& element) -> absl::StatusOr<bool> {
+                      foreach_values.push_back(element);
+                      return true;
+                    },
+                    descriptor_pool(), message_factory(), arena()),
+                IsOk());
+    ASSERT_EQ(foreach_values.size(), 1);
+    ASSERT_TRUE(foreach_values[0].IsParsedMessage());
+    EXPECT_EQ(foreach_values[0].GetParsedMessage().message(),
+              &message.repeated_nested_message(0));
+
+    ASSERT_OK_AND_ASSIGN(ValueIteratorPtr it, unsafe_value.NewIterator());
+    ASSERT_OK_AND_ASSIGN(Value next_val, it->Next(descriptor_pool(),
+                                                  message_factory(), arena()));
+    ASSERT_TRUE(next_val.IsParsedMessage());
+    EXPECT_EQ(next_val.GetParsedMessage().message(),
+              &message.repeated_nested_message(0));
+
+    ASSERT_OK_AND_ASSIGN(ValueIteratorPtr it1, unsafe_value.NewIterator());
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<Value> next1_val,
+        it1->Next1(descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(next1_val.has_value());
+    ASSERT_TRUE(next1_val->IsParsedMessage());
+    EXPECT_EQ(next1_val->GetParsedMessage().message(),
+              &message.repeated_nested_message(0));
+
+    using ValuePair = std::pair<Value, Value>;
+    ASSERT_OK_AND_ASSIGN(ValueIteratorPtr it2, unsafe_value.NewIterator());
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<ValuePair> next2_val,
+        it2->Next2(descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(next2_val.has_value());
+    ASSERT_TRUE(next2_val->second.IsParsedMessage());
+    EXPECT_EQ(next2_val->second.GetParsedMessage().message(),
+              &message.repeated_nested_message(0));
+
+    TestAllTypesProto3::NestedMessage needle;
+    needle.set_bb(42);
+    Value needle_val = Value::WrapMessageUnsafe(&needle, descriptor_pool(),
+                                                message_factory(), arena());
+    google::protobuf::Arena contains_arena;
+    EXPECT_THAT(unsafe_value.Contains(needle_val, descriptor_pool(),
+                                      message_factory(), &contains_arena),
+                IsOkAndHolds(BoolValueIs(true)));
+    EXPECT_EQ(contains_arena.SpaceUsed(), 0);
+  };
+
+  // Heap-allocated message (not on `arena()`).
+  TestAllTypesProto3 heap_message;
+  heap_message.add_repeated_nested_message()->set_bb(42);
+  verify_unsafe(heap_message);
+
+  // Message allocated on a different arena than `arena()`.
+  google::protobuf::Arena other_arena;
+  TestAllTypesProto3* other_arena_message =
+      google::protobuf::Arena::Create<TestAllTypesProto3>(&other_arena);
+  other_arena_message->add_repeated_nested_message()->set_bb(42);
+  verify_unsafe(*other_arena_message);
+
+  // Cloning an unsafe value copies onto the target arena.
+  ParsedRepeatedFieldValue cloned =
+      UnsafeParsedRepeatedFieldValue(other_arena_message, field).Clone(arena());
+  ASSERT_OK_AND_ASSIGN(
+      Value cloned_elem,
+      cloned.Get(0, descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(cloned_elem.IsParsedMessage());
+  EXPECT_NE(cloned_elem.GetParsedMessage().message(),
+            &other_arena_message->repeated_nested_message(0));
+  EXPECT_EQ(cloned_elem.GetParsedMessage().message()->GetArena(), arena());
+
+  // Safe wrapper copies onto `arena()`.
+  ParsedRepeatedFieldValue safe_value(&heap_message, field, arena());
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr safe_it, safe_value.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      Value safe_elem,
+      safe_it->Next(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(safe_elem.IsParsedMessage());
+  EXPECT_NE(safe_elem.GetParsedMessage().message(),
+            &heap_message.repeated_nested_message(0));
+  EXPECT_EQ(safe_elem.GetParsedMessage().message()->GetArena(), arena());
+
+  TestAllTypesProto3::NestedMessage safe_needle;
+  safe_needle.set_bb(42);
+  Value safe_needle_val = Value::WrapMessageUnsafe(
+      &safe_needle, descriptor_pool(), message_factory(), arena());
+  google::protobuf::Arena safe_contains_arena;
+  EXPECT_THAT(safe_value.Contains(safe_needle_val, descriptor_pool(),
+                                  message_factory(), &safe_contains_arena),
+              IsOkAndHolds(BoolValueIs(true)));
+  EXPECT_GT(safe_contains_arena.SpaceUsed(), 0);
+}
+
+TEST_F(ParsedRepeatedFieldValueTest, UnsafeBorrowsStringAndBytesElements) {
+  constexpr absl::string_view kLongString =
+      "foo that is too big to be inlined into ByteString...";
+  constexpr absl::string_view kLongBytes =
+      "bar that is too big to be inlined into ByteString...";
+
+  TestAllTypesProto3 message;
+  message.add_repeated_string(std::string(kLongString));
+  message.add_repeated_bytes(std::string(kLongBytes));
+
+  const google::protobuf::FieldDescriptor* string_field =
+      TestAllTypesProto3::descriptor()->FindFieldByName("repeated_string");
+  const google::protobuf::FieldDescriptor* bytes_field =
+      TestAllTypesProto3::descriptor()->FindFieldByName("repeated_bytes");
+  ASSERT_NE(string_field, nullptr);
+  ASSERT_NE(bytes_field, nullptr);
+
+  // Unsafe string iteration aliases the message's string buffer.
+  ParsedRepeatedFieldValue unsafe_strings =
+      UnsafeParsedRepeatedFieldValue(&message, string_field);
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr str_it, unsafe_strings.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      Value str_elem,
+      str_it->Next(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(str_elem.IsString());
+  std::string scratch;
+  absl::string_view str_view = str_elem.GetString().ToStringView(&scratch);
+  EXPECT_EQ(str_view, kLongString);
+  EXPECT_EQ(str_view.data(), message.repeated_string(0).data());
+
+  // Safe string iteration copies onto `arena()`.
+  ParsedRepeatedFieldValue safe_strings(&message, string_field, arena());
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr safe_str_it,
+                       safe_strings.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      Value safe_str_elem,
+      safe_str_it->Next(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(safe_str_elem.IsString());
+  absl::string_view safe_str_view =
+      safe_str_elem.GetString().ToStringView(&scratch);
+  EXPECT_EQ(safe_str_view, kLongString);
+  EXPECT_NE(safe_str_view.data(), message.repeated_string(0).data());
+
+  // Unsafe bytes iteration aliases the message's bytes buffer.
+  ParsedRepeatedFieldValue unsafe_bytes =
+      UnsafeParsedRepeatedFieldValue(&message, bytes_field);
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr bytes_it, unsafe_bytes.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      Value bytes_elem,
+      bytes_it->Next(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(bytes_elem.IsBytes());
+  absl::string_view bytes_view = bytes_elem.GetBytes().ToStringView(&scratch);
+  EXPECT_EQ(bytes_view, kLongBytes);
+  EXPECT_EQ(bytes_view.data(), message.repeated_bytes(0).data());
+
+  // Safe bytes iteration copies onto `arena()`.
+  ParsedRepeatedFieldValue safe_bytes(&message, bytes_field, arena());
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr safe_bytes_it,
+                       safe_bytes.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      Value safe_bytes_elem,
+      safe_bytes_it->Next(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(safe_bytes_elem.IsBytes());
+  absl::string_view safe_bytes_view =
+      safe_bytes_elem.GetBytes().ToStringView(&scratch);
+  EXPECT_EQ(safe_bytes_view, kLongBytes);
+  EXPECT_NE(safe_bytes_view.data(), message.repeated_bytes(0).data());
 }
 
 }  // namespace

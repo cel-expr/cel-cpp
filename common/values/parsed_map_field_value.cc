@@ -366,7 +366,7 @@ absl::StatusOr<bool> ParsedMapFieldValue::Find(
     *result = NullValue();
     return false;
   }
-  if (arena_ == nullptr) {
+  if (is_unsafe()) {
     *result =
         Value::WrapMapFieldValueUnsafe(proto_value, message_, value_field,
                                        descriptor_pool, message_factory, arena);
@@ -418,9 +418,12 @@ absl::Status ParsedMapFieldValue::ListKeys(
     *result = ListValue();
     return absl::OkStatus();
   }
-  CEL_ASSIGN_OR_RETURN(auto key_accessor,
-                       common_internal::MapFieldKeyAccessorFor(
-                           field_->message_type()->map_key()));
+  const google::protobuf::FieldDescriptor* absl_nonnull key_field =
+      field_->message_type()->map_key();
+  CEL_ASSIGN_OR_RETURN(
+      common_internal::MapFieldKeyAccessor key_accessor,
+      is_unsafe() ? common_internal::UnsafeMapFieldKeyAccessorFor(key_field)
+                  : common_internal::MapFieldKeyAccessorFor(key_field));
   auto builder = NewListValueBuilder(arena);
   builder->Reserve(Size());
   auto begin = extensions::protobuf_internal::ConstMapBegin(*reflection,
@@ -447,13 +450,19 @@ absl::Status ParsedMapFieldValue::ForEach(
   }
   const auto* reflection = message_->GetReflection();
   if (reflection->FieldSize(*message_, field_) > 0) {
-    const auto* value_field = field_->message_type()->map_value();
-    CEL_ASSIGN_OR_RETURN(auto key_accessor,
-                         common_internal::MapFieldKeyAccessorFor(
-                             field_->message_type()->map_key()));
+    const google::protobuf::FieldDescriptor* absl_nonnull key_field =
+        field_->message_type()->map_key();
+    const google::protobuf::FieldDescriptor* absl_nonnull value_field =
+        field_->message_type()->map_value();
     CEL_ASSIGN_OR_RETURN(
-        auto value_accessor,
-        common_internal::MapFieldValueAccessorFor(value_field));
+        common_internal::MapFieldKeyAccessor key_accessor,
+        is_unsafe() ? common_internal::UnsafeMapFieldKeyAccessorFor(key_field)
+                    : common_internal::MapFieldKeyAccessorFor(key_field));
+    CEL_ASSIGN_OR_RETURN(
+        common_internal::MapFieldValueAccessor value_accessor,
+        is_unsafe()
+            ? common_internal::UnsafeMapFieldValueAccessorFor(value_field)
+            : common_internal::MapFieldValueAccessorFor(value_field));
     auto begin = extensions::protobuf_internal::ConstMapBegin(
         *reflection, *message_, *field_);
     const auto end = extensions::protobuf_internal::ConstMapEnd(
@@ -565,12 +574,18 @@ ParsedMapFieldValue::NewIterator() const {
   if (ABSL_PREDICT_FALSE(field_ == nullptr)) {
     return NewEmptyValueIterator();
   }
-  CEL_ASSIGN_OR_RETURN(auto key_accessor,
-                       common_internal::MapFieldKeyAccessorFor(
-                           field_->message_type()->map_key()));
-  CEL_ASSIGN_OR_RETURN(auto value_accessor,
-                       common_internal::MapFieldValueAccessorFor(
-                           field_->message_type()->map_value()));
+  const google::protobuf::FieldDescriptor* absl_nonnull key_field =
+      field_->message_type()->map_key();
+  const google::protobuf::FieldDescriptor* absl_nonnull value_field =
+      field_->message_type()->map_value();
+  CEL_ASSIGN_OR_RETURN(
+      common_internal::MapFieldKeyAccessor key_accessor,
+      is_unsafe() ? common_internal::UnsafeMapFieldKeyAccessorFor(key_field)
+                  : common_internal::MapFieldKeyAccessorFor(key_field));
+  CEL_ASSIGN_OR_RETURN(
+      common_internal::MapFieldValueAccessor value_accessor,
+      is_unsafe() ? common_internal::UnsafeMapFieldValueAccessorFor(value_field)
+                  : common_internal::MapFieldValueAccessorFor(value_field));
   return std::make_unique<ParsedMapFieldValueIterator>(
       message_, field_, key_accessor, value_accessor);
 }

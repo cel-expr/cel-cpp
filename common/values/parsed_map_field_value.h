@@ -203,7 +203,7 @@ class ParsedMapFieldValue final
 
   ParsedMapFieldValue(const google::protobuf::Message* absl_nonnull message,
                       const google::protobuf::FieldDescriptor* absl_nonnull field)
-      : message_(message), field_(field), arena_(message->GetArena()) {
+      : message_(message), field_(field), arena_(nullptr) {
     ABSL_DCHECK(message != nullptr);
     ABSL_DCHECK(field != nullptr);
     ABSL_DCHECK(field_->is_map())
@@ -220,10 +220,16 @@ class ParsedMapFieldValue final
     return absl::OkStatus();
   }
 
+  bool is_unsafe() const { return arena_ == nullptr; }
+
   const google::protobuf::Reflection* absl_nonnull GetReflection() const;
 
   const google::protobuf::Message* absl_nullable message_ = nullptr;
   const google::protobuf::FieldDescriptor* absl_nullable field_ = nullptr;
+  // The arena attributed as owning this value. Null if the value is created by
+  // UnsafeParsedMapFieldValue() or derived from an unsafe message. This is used
+  // to identify externally managed messages and propagate unsafe entry access
+  // behavior.
   google::protobuf::Arena* absl_nullable arena_ = nullptr;
 };
 
