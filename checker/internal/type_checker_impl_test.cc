@@ -793,6 +793,9 @@ TEST_P(TypeDecayTest, Check) {
   const TypeDecayTestCase& test_case = GetParam();
   TypeCheckEnv env(GetSharedTestingDescriptorPool());
   google::protobuf::Arena arena;
+  google::protobuf::LinkMessageReflection<testpb3::TestAllTypes>();
+  ASSERT_TRUE(env.InsertVariableIfAbsent(MakeVariableDecl(
+      "test_msg", MessageType(testpb3::TestAllTypes::descriptor()))));
   ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
 
   TypeCheckerImpl impl(std::move(env));
@@ -822,6 +825,66 @@ INSTANTIATE_TEST_SUITE_P(
         TypeDecayTestCase{"[type([]), type(1)]", "list(type(dyn))"},
         TypeDecayTestCase{"[type(1), type([])]", "list(type(dyn))"},
         TypeDecayTestCase{"type(1) == type('a')", "bool"},
+        // Comparing with type(dyn(...)) doesn't change an element type that was
+        // already inferred from an earlier subexpression.
+        TypeDecayTestCase{
+            "[type([])].map(t, (t == type([1]) && t == type(dyn(1))) ? t : t)",
+            "list(type(list(int)))"},
+        // type(dyn(...)) is compared while the element type is still free, and
+        // leaves it free: it is inferred from the later comparison.
+        TypeDecayTestCase{
+            "[type([])].map(t, (t == type(dyn(1)) && t == type([1])) ? t : t)",
+            "list(type(list(int)))"},
+        TypeDecayTestCase{
+            "[type([])].map(t, (type(dyn(1)) == t && t == type([1])) ? t : t)",
+            "list(type(list(int)))"},
+        // type(dyn) absorbs any other type(...), in either order.
+        TypeDecayTestCase{"[type(1), type(dyn(1))]", "list(type(dyn))"},
+        TypeDecayTestCase{"[type(dyn(1)), type(1)]", "list(type(dyn))"},
+        TypeDecayTestCase{"true ? type([1]) : type(dyn(1))", "type(dyn)"},
+        TypeDecayTestCase{"true ? type(dyn(1)) : type([1])", "type(dyn)"},
+        // type(dyn) doesn't constrain the parameter of the other type(...):
+        // the element type is inferred from the later comparison.
+        TypeDecayTestCase{
+            "[].map(x, (type(x) == type(dyn(1)) && x == 1) ? x : x)",
+            "list(int)"},
+        TypeDecayTestCase{
+            "[].map(x, (type(dyn(1)) == type(x) && x == 1) ? x : x)",
+            "list(int)"},
+        // The type(...) parameters are joined, independent of the order.
+        TypeDecayTestCase{"[type(null), type(test_msg.single_int64_wrapper)]",
+                          "list(type(wrapper(int)))"},
+        TypeDecayTestCase{"[type(test_msg.single_int64_wrapper), type(null)]",
+                          "list(type(wrapper(int)))"},
+        TypeDecayTestCase{
+            "true ? type(null) : type(test_msg.single_int64_wrapper)",
+            "type(wrapper(int))"},
+        TypeDecayTestCase{
+            "true ? type(test_msg.single_int64_wrapper) : type(null)",
+            "type(wrapper(int))"},
+        TypeDecayTestCase{"[type(1), type(test_msg.single_int64_wrapper)]",
+                          "list(type(wrapper(int)))"},
+        TypeDecayTestCase{"[type(test_msg.single_int64_wrapper), type(1)]",
+                          "list(type(wrapper(int)))"},
+        TypeDecayTestCase{"[type([dyn(1)]), type([1])]",
+                          "list(type(list(dyn)))"},
+        TypeDecayTestCase{"[type([1]), type([dyn(1)])]",
+                          "list(type(list(dyn)))"},
+        TypeDecayTestCase{"[type({dyn(1): 1}), type({'a': dyn(1)})]",
+                          "list(type(map(dyn, dyn)))"},
+        TypeDecayTestCase{"[type({'a': dyn(1)}), type({dyn(1): 1})]",
+                          "list(type(map(dyn, dyn)))"},
+        TypeDecayTestCase{"[type(null), type(test_msg.single_duration)]",
+                          "list(type(google.protobuf.Duration))"},
+        TypeDecayTestCase{"[type(test_msg.single_duration), type(null)]",
+                          "list(type(google.protobuf.Duration))"},
+        TypeDecayTestCase{"[type(type(1)), type(type('a'))]",
+                          "list(type(type(dyn)))"},
+        // Any is only kept when joined with itself.
+        TypeDecayTestCase{"[type(test_msg.single_any), type(1)]",
+                          "list(type(dyn))"},
+        TypeDecayTestCase{"[type(1), type(test_msg.single_any)]",
+                          "list(type(dyn))"},
         TypeDecayTestCase{"[{1: type(1)}, {1: type(1u)}]",
                           "list(map(int, type(dyn)))"},
         TypeDecayTestCase{"true ? {1: type(1)} : {1: type(1u)}",
@@ -3207,12 +3270,87 @@ INSTANTIATE_TEST_SUITE_P(
         CheckedExprTestCase{.expr = "[null, test_msg][0]",
                             .expected_result_type = AstType(MessageTypeSpec(
                                 "cel.expr.conformance.proto3.TestAllTypes"))},
+        CheckedExprTestCase{.expr = "[{'k': dyn(1)}, {dyn('k'): 1}][0]",
+                            // Each parameter is joined independently.
+                            .expected_result_type = AstType(MapTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec()),
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "false ? {dyn(1): 1} : {'b': dyn('c')}",
+                            .expected_result_type = AstType(MapTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec()),
+                                std::make_unique<AstType>(DynTypeSpec())))},
         CheckedExprTestCase{
-            .expr = "[{'k': dyn(1)}, {dyn('k'): 1}][0]",
-            // Ambiguous type resolution, but we prefer the first option.
+            .expr = "[test_msg.single_any, test_msg.single_any]",
+            .expected_result_type = AstType(ListTypeSpec(
+                std::make_unique<AstType>(WellKnownTypeSpec::kAny)))},
+        CheckedExprTestCase{.expr = "[test_msg.single_any, 1]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "[1, test_msg.single_any]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "[dyn(1), test_msg.single_any]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "true ? test_msg.single_any : 1",
+                            .expected_result_type = AstType(DynTypeSpec())},
+        CheckedExprTestCase{.expr = "true ? test_msg.single_any : null",
+                            .expected_result_type = AstType(DynTypeSpec())},
+        CheckedExprTestCase{.expr = "true ? null : test_msg.single_any",
+                            .expected_result_type = AstType(DynTypeSpec())},
+        CheckedExprTestCase{.expr = "true ? [test_msg.single_any] : [1]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "true ? [1] : [test_msg.single_any]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "['a'] + dyn([1])",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "dyn([1]) + ['a']",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        CheckedExprTestCase{.expr = "test_msg.single_any + ['a']",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        // A wrapper is widened to below a parameterized type, in either order.
+        CheckedExprTestCase{
+            .expr = "true ? [test_msg.single_int64_wrapper] : [1]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(
+                    PrimitiveTypeWrapper(PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            .expr = "true ? [1] : [test_msg.single_int64_wrapper]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(
+                    PrimitiveTypeWrapper(PrimitiveType::kInt64))))},
+        CheckedExprTestCase{.expr = "[test_msg.single_int64_wrapper] + [1]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{.expr = "[1] + [test_msg.single_int64_wrapper]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        // The innermost type is widened through the type params bound by the
+        // earlier elements.
+        CheckedExprTestCase{
+            .expr = "[[[]], [[1]], [[test_msg.single_int64_wrapper]]]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(
+                    ListTypeSpec(std::make_unique<AstType>(
+                        ListTypeSpec(std::make_unique<AstType>(
+                            PrimitiveTypeWrapper(PrimitiveType::kInt64))))))))},
+        CheckedExprTestCase{.expr = "[test_msg.single_int64_wrapper, 1, null]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            // Elements are joined left to right: int and null join to dyn
+            // before the wrapper is seen.
+            .expr = "[1, null, test_msg.single_int64_wrapper]",
             .expected_result_type = AstType(
-                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
-                            std::make_unique<AstType>(DynTypeSpec())))},
+                ListTypeSpec(std::make_unique<AstType>(DynTypeSpec())))},
         CheckedExprTestCase{
             .expr = "[{'k': 1}, {dyn('k'): 1}][0]",
             .expected_result_type = AstType(
@@ -3236,6 +3374,59 @@ INSTANTIATE_TEST_SUITE_P(
             .expr =
                 "[{'k': 1.0}, {dyn('k'): test_msg.single_int64_wrapper}][0]",
             .expected_result_type = AstType(DynTypeSpec())},
+        // Element types that don't unify are not widened parameter-wise: the
+        // whole element type falls back to dyn.
+        CheckedExprTestCase{.expr = "[[1], [1u]]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(DynTypeSpec())))},
+        // Outside of aggregate literals there is no dyn fallback.
+        CheckedExprTestCase{
+            .expr = "false ? [1u] : [2]",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'"},
+        CheckedExprTestCase{
+            .expr = "false ? {dyn(1): 1} : {'b': 1u}",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'"},
+        CheckedExprTestCase{
+            .expr = "true ? test_msg.single_int64_wrapper : 'a'",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'"},
+        CheckedExprTestCase{
+            .expr = "true ? 'a' : test_msg.single_int64_wrapper",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'"},
+        // A dyn argument doesn't change a type param that was bound by an
+        // earlier subexpression.
+        CheckedExprTestCase{
+            .expr = "[[]].map(x, (x == [1] && x == dyn(1)) ? x : x)",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(ListTypeSpec(
+                    std::make_unique<AstType>(PrimitiveType::kInt64)))))},
+        // Neither does passing it to a dyn parameter.
+        CheckedExprTestCase{
+            .expr = "[[]].map(x, (x == [1] && int(x) == 1) ? x : x)",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(ListTypeSpec(
+                    std::make_unique<AstType>(PrimitiveType::kInt64)))))},
+        // A free type param that is unified with the type param of a
+        // parameter is bound to dyn along with it.
+        CheckedExprTestCase{
+            .expr = "[[]].map(x, x + dyn([]))",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(
+                    ListTypeSpec(std::make_unique<AstType>(DynTypeSpec())))))},
+        // Legacy nullable types are kept when joined with null.
+        CheckedExprTestCase{
+            .expr = "false ? [null] : [test_msg]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MessageTypeSpec(
+                    "cel.expr.conformance.proto3.TestAllTypes"))))},
+        CheckedExprTestCase{
+            .expr = "false ? [test_msg] : [null]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MessageTypeSpec(
+                    "cel.expr.conformance.proto3.TestAllTypes"))))},
         // Map values are joined like list elements, independent of entry order.
         CheckedExprTestCase{
             .expr = "{'a': 1, 'b': dyn('c')}",
@@ -3340,7 +3531,55 @@ INSTANTIATE_TEST_SUITE_P(
             .expr = "TestAllTypes{}.single_nested_message == null",
             .expected_result_type = AstType(),
             .error_substring = "no matching overload for '_==_'",
+        },
+        CheckedExprTestCase{
+            .expr = "false ? [null] : [TestAllTypes{}.single_duration]",
+            .expected_result_type = AstType(),
+            .error_substring = "no matching overload for '_?_:_'",
         }));
+
+// Returns `innermost` between `depth` repetitions of `prefix` and of `suffix`,
+// e.g. Nested("[", "1", "]", 2) is `[[1]]`.
+std::string Nested(absl::string_view prefix, absl::string_view innermost,
+                   absl::string_view suffix, int depth) {
+  std::string result;
+  for (int i = 0; i < depth; ++i) {
+    absl::StrAppend(&result, prefix);
+  }
+  absl::StrAppend(&result, innermost);
+  for (int i = 0; i < depth; ++i) {
+    absl::StrAppend(&result, suffix);
+  }
+  return result;
+}
+
+// Returns a list literal with `count` elements, each nested one level deeper
+// than the last: `Nested(prefix, innermost, suffix, depth)` for each depth
+// from 0.
+std::string IncreasinglyNestedElements(absl::string_view prefix,
+                                       absl::string_view innermost,
+                                       absl::string_view suffix, int count) {
+  std::vector<std::string> elements;
+  for (int depth = 0; depth < count; ++depth) {
+    elements.push_back(Nested(prefix, innermost, suffix, depth));
+  }
+  return absl::StrCat("[", absl::StrJoin(elements, ", "), "]");
+}
+
+// Each element of these literals is nested one level deeper than the last, so
+// the element type is inferred as a chain of bound type params.
+INSTANTIATE_TEST_SUITE_P(
+    IncreasinglyNestedLiterals, TypeDecayTest,
+    testing::Values(
+        // [[], [[]], [[[]]], ...]
+        TypeDecayTestCase{IncreasinglyNestedElements("[", "[]", "]", 24),
+                          Nested("list(", "dyn", ")", 25)},
+        // [{}, {'a': {}}, {'a': {'a': {}}}, ...]
+        TypeDecayTestCase{
+            IncreasinglyNestedElements("{'a': ", "{}", "}", 20),
+            absl::StrCat("list(",
+                         Nested("map(string, ", "map(dyn, dyn)", ")", 19),
+                         ")")}));
 
 TEST(TypeCheckerImplTest, RecheckClearsStaleMetadata) {
   TypeCheckEnv env(GetSharedTestingDescriptorPool());

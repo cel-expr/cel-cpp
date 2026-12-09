@@ -83,36 +83,16 @@ bool IsLegacyNullable(Type type) {
 
 bool IsTypeVar(absl::string_view name) { return absl::StartsWith(name, "T%"); }
 
-bool IsUnionType(Type t) {
-  switch (t.kind()) {
-    case TypeKind::kAny:
-    case TypeKind::kBoolWrapper:
-    case TypeKind::kBytesWrapper:
-    case TypeKind::kDyn:
-    case TypeKind::kDoubleWrapper:
-    case TypeKind::kIntWrapper:
-    case TypeKind::kStringWrapper:
-    case TypeKind::kUintWrapper:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// Returns true if `a` is a subset of `b`.
-// (b is more general than a and admits a).
+// Returns true if `b` is a wrapper type and `a` is a subset of it: the
+// wrapper's primitive type or null.
 bool IsSubsetOf(Type a, Type b) {
   switch (b.kind()) {
-    case TypeKind::kAny:
-      return true;
     case TypeKind::kBoolWrapper:
       return a.IsBool() || a.IsNull();
     case TypeKind::kBytesWrapper:
       return a.IsBytes() || a.IsNull();
     case TypeKind::kDoubleWrapper:
       return a.IsDouble() || a.IsNull();
-    case TypeKind::kDyn:
-      return true;
     case TypeKind::kIntWrapper:
       return a.IsInt() || a.IsNull();
     case TypeKind::kStringWrapper:
@@ -329,37 +309,44 @@ bool TypeInferenceContext::IsAssignableInternal(
       prospective_substitutions.contains(to.GetTypeParam().name())) {
     TypeParamType to_param = to.GetTypeParam();
     absl::string_view to_name = to_param.name();
-    // Types have special unification: type(A) and type(B) unify to type(dyn)
-    // if A and B are not co-assignable (at any depth, e.g. list(type(int)) and
-    // list(type(uint)) unify to list(type(dyn))). This is the only widening
-    // other than for union types.
+    // Widen the binding to the join of the two types if either one needs to be
+    // widened to a more general type (dyn, a wrapper, type(dyn), or a legacy
+    // nullable type) at any depth, e.g. map(dyn, int) and map(string, dyn)
+    // unify to map(dyn, dyn).
+    //
+    // The join decides assignability for the whole of both types, including
+    // their parameters.
     SubstitutionMap join_subs = prospective_substitutions;
-    if (std::optional<Type> joined =
-            JoinTypeTypes(from_subs, to_subs, join_subs);
-        joined.has_value() && !OccursWithin(to_name, *joined, join_subs)) {
-      join_subs[to_name] = *std::move(joined);
+    JoinResult joined = JoinTypes(from, to, join_subs);
+    if (!joined.assignable) {
+      return false;
+    }
+    if (!joined.widened.has_value()) {
       prospective_substitutions = std::move(join_subs);
       return true;
     }
-    SubstitutionMap prospective_subs_cpy = prospective_substitutions;
-    if (CompareGenerality(from_subs, to_subs, prospective_subs_cpy) ==
-        RelativeGenerality::kMoreGeneral) {
-      if (IsAssignableInternal(to_subs, from_subs, prospective_subs_cpy) &&
-          !OccursWithin(to_name, from_subs, prospective_subs_cpy)) {
-        prospective_subs_cpy[to_name] = from_subs;
-        prospective_substitutions = std::move(prospective_subs_cpy);
-        return true;
-      }
-      // otherwise, continue with normal assignability check.
+    if (!OccursWithin(to_name, *joined.widened, join_subs)) {
+      join_subs[to_name] = *std::move(joined.widened);
+      prospective_substitutions = std::move(join_subs);
+      return true;
     }
+    // The widened type would be recursive. Continue with the assignability
+    // check without widening.
   }
 
+  return IsAssignableSubstituted(from_subs, to_subs,
+                                 to.kind() == TypeKind::kTypeParam,
+                                 prospective_substitutions);
+}
+
+bool TypeInferenceContext::IsAssignableSubstituted(
+    const Type& from_subs, const Type& to_subs, bool to_is_type_param,
+    SubstitutionMap& prospective_substitutions) {
   // Concrete type values are interchangeable for declared (non type param)
   // `type(...)` parameters, e.g. type(1) is accepted where type(string) is
   // declared.
-  if (from_subs.IsType() && to_subs.IsType() &&
-      to.kind() != TypeKind::kTypeParam && !HasTypeParam(from_subs) &&
-      !HasTypeParam(to_subs)) {
+  if (from_subs.IsType() && to_subs.IsType() && !to_is_type_param &&
+      !HasTypeParam(from_subs) && !HasTypeParam(to_subs)) {
     return true;
   }
 
@@ -399,6 +386,14 @@ bool TypeInferenceContext::IsAssignableInternal(
   }
 
   if (IsWildCardType(from_subs) || IsWildCardType(to_subs)) {
+    // A dyn (or any) value may hold any instance of a parameterized type, so
+    // its type params can't be inferred from other arguments, e.g.
+    // `dyn(optional.of('foo')).orValue(1)` is dyn, not int. Type params that
+    // were bound by an earlier check are left as is.
+    if (from_subs.kind() == TypeKind::kDyn ||
+        from_subs.kind() == TypeKind::kAny) {
+      BindTypeParamsToDyn(to_subs, prospective_substitutions);
+    }
     return true;
   }
 
@@ -422,6 +417,26 @@ bool TypeInferenceContext::IsAssignableInternal(
     }
   }
   return true;
+}
+
+void TypeInferenceContext::BindTypeParamsToDyn(
+    const Type& type, SubstitutionMap& prospective_substitutions) const {
+  if (type.kind() == TypeKind::kTypeParam) {
+    TypeParamType type_param = type.GetTypeParam();
+    absl::string_view name = type_param.name();
+    if (!prospective_substitutions.contains(name)) {
+      if (auto it = type_parameter_bindings_.find(name);
+          it != type_parameter_bindings_.end() && it->second.type.has_value()) {
+        // Inferred by an earlier check.
+        return;
+      }
+    }
+    prospective_substitutions[name] = DynType();
+    return;
+  }
+  for (const Type& param : type.GetParameters()) {
+    BindTypeParamsToDyn(param, prospective_substitutions);
+  }
 }
 
 Type TypeInferenceContext::Substitute(
@@ -450,140 +465,116 @@ Type TypeInferenceContext::Substitute(
   return subs;
 }
 
-std::optional<Type> TypeInferenceContext::JoinTypeTypes(
+TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
     const Type& from, const Type& to,
     SubstitutionMap& prospective_substitutions) {
   Type from_subs = Substitute(from, prospective_substitutions);
   Type to_subs = Substitute(to, prospective_substitutions);
-  if (from_subs.IsType() && to_subs.IsType()) {
-    SubstitutionMap scratch = prospective_substitutions;
-    if (IsAssignableInternal(from_subs.GetType().GetType(),
-                             to_subs.GetType().GetType(), scratch)) {
-      // Co-assignable: ordinary unification applies.
-      return std::nullopt;
-    }
-    return TypeOfDyn();
+  if (from_subs == to_subs) {
+    return JoinResult{.assignable = true};
   }
-  if (from_subs.kind() != to_subs.kind() ||
-      from_subs.name() != to_subs.name()) {
-    return std::nullopt;
+  // Free type params are bound instead of widened.
+  if (from_subs.kind() == TypeKind::kTypeParam ||
+      to_subs.kind() == TypeKind::kTypeParam) {
+    return JoinResult{.assignable = IsAssignableWithConstraints(
+                          from_subs, to_subs, prospective_substitutions)};
+  }
+  const bool to_is_type_param = to.kind() == TypeKind::kTypeParam;
+  // Errors don't constrain the other type.
+  if (from_subs.kind() == TypeKind::kError ||
+      to_subs.kind() == TypeKind::kError) {
+    return JoinResult{
+        .assignable = IsAssignableSubstituted(
+            from_subs, to_subs, to_is_type_param, prospective_substitutions)};
+  }
+  if (to_subs.kind() == TypeKind::kDyn) {
+    // Already the most general type.
+    return JoinResult{.assignable = true};
+  }
+  // Any is only preserved when joined with itself.
+  if (from_subs.kind() == TypeKind::kDyn ||
+      from_subs.kind() == TypeKind::kAny || to_subs.kind() == TypeKind::kAny) {
+    return JoinResult{.assignable = true, .widened = DynType()};
+  }
+  // A wrapper admits its primitive type and null.
+  if (IsSubsetOf(to_subs, from_subs)) {
+    return JoinResult{.assignable = true, .widened = from_subs};
+  }
+  // A legacy nullable type admits null.
+  if (enable_legacy_null_assignment_ && IsLegacyNullable(from_subs) &&
+      to_subs.IsNull()) {
+    return JoinResult{.assignable = true, .widened = from_subs};
+  }
+  if (from_subs.IsType() && to_subs.IsType()) {
+    Type from_param = from_subs.GetType().GetType();
+    Type to_param = to_subs.GetType().GetType();
+    // type(dyn) absorbs any other type(...) as is: the other parameter is not
+    // joined, so its type params are left alone.
+    if (Substitute(to_param, prospective_substitutions).IsDyn()) {
+      return JoinResult{.assignable = true};
+    }
+    if (Substitute(from_param, prospective_substitutions).IsDyn()) {
+      return JoinResult{.assignable = true, .widened = TypeOfDyn()};
+    }
+    // Join the parameters. Any two type values are admitted, so parameters that
+    // don't join decay to type(dyn).
+    SubstitutionMap scratch = prospective_substitutions;
+    JoinResult param = JoinTypes(from_param, to_param, scratch);
+    if (!param.assignable) {
+      return JoinResult{.assignable = true, .widened = TypeOfDyn()};
+    }
+    prospective_substitutions = std::move(scratch);
+    if (param.widened.has_value()) {
+      return JoinResult{.assignable = true,
+                        .widened = TypeType(arena_, *param.widened)};
+    }
+    return JoinResult{.assignable = true};
   }
   TypeParameters from_params = from_subs.GetParameters();
   TypeParameters to_params = to_subs.GetParameters();
-  if (to_params.empty() || from_params.size() != to_params.size()) {
-    return std::nullopt;
+  const bool joins_parameters =
+      (to_subs.IsList() || to_subs.IsMap() || to_subs.IsOpaque()) &&
+      from_subs.kind() == to_subs.kind() &&
+      from_subs.name() == to_subs.name() && !to_params.empty() &&
+      from_params.size() == to_params.size();
+  if (!joins_parameters) {
+    // Nothing to widen: the ordinary rules decide.
+    return JoinResult{
+        .assignable = IsAssignableSubstituted(
+            from_subs, to_subs, to_is_type_param, prospective_substitutions)};
   }
-  SubstitutionMap scratch = prospective_substitutions;
-  bool changed = false;
+  // Join each parameter. Every parameter must be assignable, and the type is
+  // widened if any of them is.
+  bool widened = false;
   std::vector<Type> joined;
   joined.reserve(to_params.size());
   for (size_t i = 0; i < to_params.size(); ++i) {
-    std::optional<Type> param =
-        JoinTypeTypes(from_params[i], to_params[i], scratch);
-    if (param.has_value()) {
-      changed = true;
-      joined.push_back(*std::move(param));
-    } else if (IsAssignableInternal(from_params[i], to_params[i], scratch)) {
-      // Positions that don't need widening must still be assignable.
-      joined.push_back(to_params[i]);
+    JoinResult param =
+        JoinTypes(from_params[i], to_params[i], prospective_substitutions);
+    if (!param.assignable) {
+      return JoinResult{};
+    }
+    if (param.widened.has_value()) {
+      widened = true;
+      joined.push_back(*std::move(param.widened));
     } else {
-      return std::nullopt;
+      joined.push_back(to_params[i]);
     }
   }
-  if (!changed) {
-    return std::nullopt;
+  if (!widened) {
+    return JoinResult{.assignable = true};
   }
-  std::optional<Type> result;
-  switch (to_subs.kind()) {
-    case TypeKind::kList:
-      result = ListType(arena_, joined[0]);
-      break;
-    case TypeKind::kMap:
-      result = MapType(arena_, joined[0], joined[1]);
-      break;
-    case TypeKind::kOpaque:
-      result = OpaqueType(arena_, to_subs.GetOpaque().name(), joined);
-      break;
-    default:
-      return std::nullopt;
+  if (to_subs.IsList()) {
+    return JoinResult{.assignable = true,
+                      .widened = ListType(arena_, joined[0])};
   }
-  prospective_substitutions = std::move(scratch);
-  return result;
-}
-
-TypeInferenceContext::RelativeGenerality
-TypeInferenceContext::CompareGenerality(
-    const Type& from, const Type& to,
-    const SubstitutionMap& prospective_substitutions) const {
-  Type from_subs = Substitute(from, prospective_substitutions);
-  Type to_subs = Substitute(to, prospective_substitutions);
-
-  if (from_subs == to_subs) {
-    return RelativeGenerality::kEquivalent;
+  if (to_subs.IsMap()) {
+    return JoinResult{.assignable = true,
+                      .widened = MapType(arena_, joined[0], joined[1])};
   }
-
-  if (IsUnionType(from_subs) && IsSubsetOf(to_subs, from_subs)) {
-    return RelativeGenerality::kMoreGeneral;
-  }
-
-  if (IsUnionType(to_subs)) {
-    return RelativeGenerality::kLessGeneral;
-  }
-
-  if (enable_legacy_null_assignment_ && IsLegacyNullable(from_subs) &&
-      to_subs.IsNull()) {
-    return RelativeGenerality::kMoreGeneral;
-  }
-
-  // Not a polytype. Check if it is a parameterized type and all parameters are
-  // equivalent and at least one is more general.
-  if (from_subs.IsList() && to_subs.IsList()) {
-    return CompareGenerality(from_subs.AsList()->GetElement(),
-                             to_subs.AsList()->GetElement(),
-                             prospective_substitutions);
-  }
-
-  if (from_subs.IsMap() && to_subs.IsMap()) {
-    RelativeGenerality key_generality =
-        CompareGenerality(from_subs.AsMap()->GetKey(),
-                          to_subs.AsMap()->GetKey(), prospective_substitutions);
-    RelativeGenerality value_generality = CompareGenerality(
-        from_subs.AsMap()->GetValue(), to_subs.AsMap()->GetValue(),
-        prospective_substitutions);
-    if (key_generality == RelativeGenerality::kLessGeneral ||
-        value_generality == RelativeGenerality::kLessGeneral) {
-      return RelativeGenerality::kLessGeneral;
-    }
-    if (key_generality == RelativeGenerality::kMoreGeneral ||
-        value_generality == RelativeGenerality::kMoreGeneral) {
-      return RelativeGenerality::kMoreGeneral;
-    }
-    return RelativeGenerality::kEquivalent;
-  }
-
-  if (from_subs.IsOpaque() && to_subs.IsOpaque() &&
-      from_subs.AsOpaque()->name() == to_subs.AsOpaque()->name() &&
-      from_subs.AsOpaque()->GetParameters().size() ==
-          to_subs.AsOpaque()->GetParameters().size()) {
-    RelativeGenerality max_generality = RelativeGenerality::kEquivalent;
-    for (int i = 0; i < from_subs.AsOpaque()->GetParameters().size(); ++i) {
-      RelativeGenerality generality = CompareGenerality(
-          from_subs.AsOpaque()->GetParameters()[i],
-          to_subs.AsOpaque()->GetParameters()[i], prospective_substitutions);
-      if (generality == RelativeGenerality::kLessGeneral) {
-        return RelativeGenerality::kLessGeneral;
-      }
-      if (generality == RelativeGenerality::kMoreGeneral) {
-        max_generality = RelativeGenerality::kMoreGeneral;
-      }
-    }
-    return max_generality;
-  }
-
-  // Default not comparable. Since we ruled out polytypes, they should be
-  // equivalent for the purposes of deciding the most general eligible
-  // substitution.
-  return RelativeGenerality::kEquivalent;
+  return JoinResult{
+      .assignable = true,
+      .widened = OpaqueType(arena_, to_subs.GetOpaque().name(), joined)};
 }
 
 bool TypeInferenceContext::OccursWithin(
@@ -710,10 +701,19 @@ TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
     if (is_match) {
       matching_overloads.push_back(ovl);
       assignability_context.UpdateInferredTypeAssignments();
+      // Compare the result types with the inferred bindings applied: each
+      // overload is instantiated with its own type params, so overloads that
+      // agree on the result (e.g. optional(dyn) for a dyn operand) would
+      // otherwise never compare equal.
+      Type overload_result_type = FullySubstitute(
+          call_type_instance.result_type, /*free_to_dyn=*/false);
       if (!result_type.has_value()) {
-        result_type = call_type_instance.result_type;
+        result_type = overload_result_type;
       } else {
-        if (!TypeEquivalent(*result_type, call_type_instance.result_type)) {
+        // Matching this overload may have bound type params in the result of
+        // the earlier ones.
+        result_type = FullySubstitute(*result_type, /*free_to_dyn=*/false);
+        if (!TypeEquivalent(*result_type, overload_result_type)) {
           result_type = DynType();
         }
       }

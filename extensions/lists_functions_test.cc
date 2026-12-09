@@ -380,6 +380,9 @@ std::vector<ListCheckerTestCase> createListsCheckerParams() {
         [TestAllTypes{single_int64: 2}, TestAllTypes{single_int64: 1}]
           .sortBy(x, x.single_int64) ==
         [TestAllTypes{single_int64: 1}, TestAllTypes{single_int64: 2}])"},
+      // The result is a list even if the element and key types aren't known.
+      {R"([].sortBy(x, dyn(x)) == [])"},
+      {R"([].sortBy(x, dyn(x)) == 'abc')", "no matching overload for '_==_'"},
   };
 }
 

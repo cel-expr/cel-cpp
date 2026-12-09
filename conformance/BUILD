@@ -185,18 +185,6 @@ _TESTS_TO_SKIP = [
     # Skip until fixed.
     "fields/qualified_identifier_resolution/map_value_repeat_key_heterogeneous",
 
-    # TODO(b/519683720): Fix dyn type-parameter unification and asymmetric dyn joins in cel-cpp checker.
-    "optionals/optionals/dyn_optional_nested_or_value_index",
-    "optionals/optionals/dyn_optional_or_value_optindex",
-    "optionals/optionals/dyn_optional_or_value_size",
-    "type_deductions/any/any_list_mixed_dyn_reverse",
-    "type_deductions/any/any_list_mixed_int",
-    "type_deductions/any/any_list_mixed_int_reverse",
-    "type_deductions/any/any_optional_or_value",
-    "type_deductions/any/any_ternary_mixed_int",
-    "type_deductions/any/any_ternary_mixed_int_reverse",
-    "type_deductions/dyn_type_parameter_unification",
-
     # Skip until duration/timestamp range and proto wrapper validation is updated for spec parity.
     "timestamps/timestamp_arithmetic/add_duration_to_duration_max",
     "timestamps/timestamp_arithmetic/subtract_duration_from_duration_min",
@@ -268,6 +256,15 @@ _TESTS_TO_SKIP_MODERN_DASHBOARD = [
 _TESTS_TO_SKIP_LEGACY = _TESTS_TO_SKIP + [
     # Legacy value does not support optional_type.
     "optionals/optionals",
+    # These use the optional index syntax or the optMap / optFlatMap macros, which aren't enabled
+    # for the legacy conformance service.
+    "type_deductions/dyn_type_parameter_unification/dyn_optional_nested_optflatmap_or_value",
+    "type_deductions/dyn_type_parameter_unification/dyn_optional_none_optmap_or_value",
+    "type_deductions/dyn_type_parameter_unification/dyn_optional_of_optflatmap_or_value",
+    "type_deductions/dyn_type_parameter_unification/dyn_optional_of_optmap_or_value",
+    "type_deductions/dyn_type_parameter_unification/dyn_optional_or_value_optindex",
+    "type_deductions/dyn_type_parameter_unification/optional_none_optflatmap_or_value",
+    "type_deductions/dyn_type_parameter_unification/optional_none_optmap_or_value",
 
     # TODO(uncreated-issue/81): Fix null assignment to a field
     "proto2/set_null/list_value",
