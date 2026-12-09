@@ -152,6 +152,7 @@ cc_test(
         "//runtime:activation",
         "//runtime:runtime_options",
         "//runtime:standard_runtime_builder_factory",
+        "//testutil:test_lazy_message_cc_proto",
         "@cel_conformance//proto/cel/expr/conformance/proto3:test_all_types_cc_proto",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",

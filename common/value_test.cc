@@ -14,6 +14,9 @@
 
 #include "common/value.h"
 
+#include <memory>
+#include <string>
+
 #include "google/protobuf/struct.pb.h"
 #include "google/protobuf/type.pb.h"
 #include "google/protobuf/descriptor.pb.h"
@@ -30,14 +33,18 @@
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
 #include "internal/testing_message_factory.h"
+#include "runtime/runtime_options.h"
+#include "testutil/test_lazy_message.pb.h"
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/dynamic_message.h"
 #include "google/protobuf/generated_enum_reflection.h"
+#include "google/protobuf/message.h"
 
 namespace cel {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::cel::internal::DynamicParseTextProto;
@@ -1010,6 +1017,349 @@ TEST(Value, WrapDynamicExtensionMessageField) {
   Value val =
       Value::WrapField(&test_msg, ext_desc, &pool, &dynamic_factory, &arena);
   EXPECT_TRUE(val.IsMessage());
+}
+
+TEST(Value, WrapGeneratedLazyMessageFieldWithNonDelegatingFactory) {
+  google::protobuf::DescriptorPool pool(google::protobuf::DescriptorPool::generated_pool());
+  google::protobuf::DynamicMessageFactory dynamic_factory(&pool);
+  dynamic_factory.SetDelegateToGeneratedFactory(false);
+  google::protobuf::Arena arena;
+
+  cel::cpp::testutil::TestLazyMessage source;
+  source.mutable_lazy_payload()->set_int32_value(42);
+  std::string wire = source.SerializeAsString();
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    const google::protobuf::FieldDescriptor* field =
+        parsed.GetDescriptor()->FindFieldByName("lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value val =
+        Value::WrapField(&parsed, field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(val.IsMessage());
+    Value nested_val;
+    ASSERT_THAT(
+        val.GetStruct().GetFieldByName("int32_value", &pool, &dynamic_factory,
+                                       &arena, &nested_val),
+        IsOk());
+    EXPECT_THAT(nested_val, test::IntValueIs(42));
+    EXPECT_EQ(parsed.lazy_payload().int32_value(), 42);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed;
+    EXPECT_EQ(copy.lazy_payload().int32_value(), 42);
+  }
+
+  {
+    // Exercise WrapFieldUnsafe on a freshly parsed message so the LazyField is
+    // still unparsed when WrapFieldUnsafe calls Reflection::GetMessage().
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    const google::protobuf::FieldDescriptor* field =
+        parsed.GetDescriptor()->FindFieldByName("lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value unsafe_val =
+        Value::WrapFieldUnsafe(ProtoWrapperTypeOptions::kUnsetNull, &parsed,
+                               field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(unsafe_val.IsMessage());
+    Value nested_val;
+    ASSERT_THAT(
+        unsafe_val.GetStruct().GetFieldByName(
+            "int32_value", &pool, &dynamic_factory, &arena, &nested_val),
+        IsOk());
+    EXPECT_THAT(nested_val, test::IntValueIs(42));
+    EXPECT_EQ(parsed.lazy_payload().int32_value(), 42);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed;
+    EXPECT_EQ(copy.lazy_payload().int32_value(), 42);
+  }
+
+  cel::cpp::testutil::TestLazyMessage empty_source;
+  empty_source.mutable_lazy_payload();
+  std::string empty_wire = empty_source.SerializeAsString();
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed_empty;
+    ASSERT_TRUE(parsed_empty.ParseFromString(empty_wire));
+
+    const google::protobuf::FieldDescriptor* field =
+        parsed_empty.GetDescriptor()->FindFieldByName("lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value val =
+        Value::WrapField(&parsed_empty, field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(val.IsMessage());
+    EXPECT_TRUE(parsed_empty.has_lazy_payload());
+    EXPECT_EQ(parsed_empty.lazy_payload().int32_value(), 0);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed_empty;
+    EXPECT_TRUE(copy.has_lazy_payload());
+    EXPECT_EQ(copy.lazy_payload().int32_value(), 0);
+  }
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed_empty;
+    ASSERT_TRUE(parsed_empty.ParseFromString(empty_wire));
+
+    const google::protobuf::FieldDescriptor* field =
+        parsed_empty.GetDescriptor()->FindFieldByName("lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value unsafe_val = Value::WrapFieldUnsafe(
+        ProtoWrapperTypeOptions::kUnsetNull, &parsed_empty, field, &pool,
+        &dynamic_factory, &arena);
+    ASSERT_TRUE(unsafe_val.IsMessage());
+    EXPECT_TRUE(parsed_empty.has_lazy_payload());
+    EXPECT_EQ(parsed_empty.lazy_payload().int32_value(), 0);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed_empty;
+    EXPECT_TRUE(copy.has_lazy_payload());
+    EXPECT_EQ(copy.lazy_payload().int32_value(), 0);
+  }
+
+  {
+    cel::cpp::testutil::TestLazyMessage unset;
+    const google::protobuf::FieldDescriptor* field =
+        unset.GetDescriptor()->FindFieldByName("lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value val =
+        Value::WrapField(&unset, field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(val.IsMessage());
+    EXPECT_FALSE(unset.has_lazy_payload());
+    EXPECT_EQ(unset.lazy_payload().int32_value(), 0);
+  }
+
+  cel::cpp::testutil::TestLazyMessage oneof_source;
+  oneof_source.mutable_oneof_lazy_payload()->set_int32_value(7);
+  std::string oneof_wire = oneof_source.SerializeAsString();
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(oneof_wire));
+
+    const google::protobuf::FieldDescriptor* field =
+        parsed.GetDescriptor()->FindFieldByName("oneof_lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value val =
+        Value::WrapField(&parsed, field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(val.IsMessage());
+    Value nested_val;
+    ASSERT_THAT(
+        val.GetStruct().GetFieldByName("int32_value", &pool, &dynamic_factory,
+                                       &arena, &nested_val),
+        IsOk());
+    EXPECT_THAT(nested_val, test::IntValueIs(7));
+    EXPECT_EQ(parsed.oneof_lazy_payload().int32_value(), 7);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed;
+    EXPECT_EQ(copy.oneof_lazy_payload().int32_value(), 7);
+  }
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(oneof_wire));
+
+    const google::protobuf::FieldDescriptor* field =
+        parsed.GetDescriptor()->FindFieldByName("oneof_lazy_payload");
+    ASSERT_NE(field, nullptr);
+
+    Value unsafe_val =
+        Value::WrapFieldUnsafe(ProtoWrapperTypeOptions::kUnsetNull, &parsed,
+                               field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(unsafe_val.IsMessage());
+    Value nested_val;
+    ASSERT_THAT(
+        unsafe_val.GetStruct().GetFieldByName(
+            "int32_value", &pool, &dynamic_factory, &arena, &nested_val),
+        IsOk());
+    EXPECT_THAT(nested_val, test::IntValueIs(7));
+    EXPECT_EQ(parsed.oneof_lazy_payload().int32_value(), 7);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed;
+    EXPECT_EQ(copy.oneof_lazy_payload().int32_value(), 7);
+  }
+}
+
+TEST(Value, WrapGeneratedLazyExtensionFieldWithNonDelegatingFactory) {
+  google::protobuf::DescriptorPool pool(google::protobuf::DescriptorPool::generated_pool());
+  google::protobuf::DynamicMessageFactory dynamic_factory(&pool);
+  dynamic_factory.SetDelegateToGeneratedFactory(false);
+  google::protobuf::Arena arena;
+
+  cel::cpp::testutil::TestLazyMessage source;
+  source.MutableExtension(cel::cpp::testutil::lazy_payload_ext)
+      ->set_int32_value(99);
+  std::string wire = source.SerializeAsString();
+
+  const google::protobuf::FieldDescriptor* ext_field =
+      pool.FindExtensionByName("cel.cpp.testutil.lazy_payload_ext");
+  ASSERT_NE(ext_field, nullptr);
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    Value val =
+        Value::WrapField(&parsed, ext_field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(val.IsMessage());
+    Value nested_val;
+    ASSERT_THAT(
+        val.GetStruct().GetFieldByName("int32_value", &pool, &dynamic_factory,
+                                       &arena, &nested_val),
+        IsOk());
+    EXPECT_THAT(nested_val, test::IntValueIs(99));
+    EXPECT_EQ(
+        parsed.GetExtension(cel::cpp::testutil::lazy_payload_ext).int32_value(),
+        99);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed;
+    EXPECT_EQ(
+        copy.GetExtension(cel::cpp::testutil::lazy_payload_ext).int32_value(),
+        99);
+  }
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    Value unsafe_val =
+        Value::WrapFieldUnsafe(ProtoWrapperTypeOptions::kUnsetNull, &parsed,
+                               ext_field, &pool, &dynamic_factory, &arena);
+    ASSERT_TRUE(unsafe_val.IsMessage());
+    Value nested_val;
+    ASSERT_THAT(
+        unsafe_val.GetStruct().GetFieldByName(
+            "int32_value", &pool, &dynamic_factory, &arena, &nested_val),
+        IsOk());
+    EXPECT_THAT(nested_val, test::IntValueIs(99));
+    EXPECT_EQ(
+        parsed.GetExtension(cel::cpp::testutil::lazy_payload_ext).int32_value(),
+        99);
+
+    cel::cpp::testutil::TestLazyMessage copy;
+    copy = parsed;
+    EXPECT_EQ(
+        copy.GetExtension(cel::cpp::testutil::lazy_payload_ext).int32_value(),
+        99);
+  }
+}
+
+TEST(Value, WrapOverlayExtensionFieldsWithNonDelegatingFactory) {
+  google::protobuf::DescriptorPool pool(google::protobuf::DescriptorPool::generated_pool());
+  google::protobuf::FileDescriptorProto file_proto;
+  file_proto.set_name("overlay_extensions.proto");
+  file_proto.set_package("cel.cpp.testutil");
+  file_proto.add_dependency(
+      cel::cpp::testutil::TestLazyMessage::descriptor()->file()->name());
+
+  auto* overlay_msg = file_proto.add_message_type();
+  overlay_msg->set_name("OverlayExtPayload");
+  auto* overlay_field = overlay_msg->add_field();
+  overlay_field->set_name("val");
+  overlay_field->set_number(1);
+  overlay_field->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
+  overlay_field->set_type(google::protobuf::FieldDescriptorProto::TYPE_INT32);
+
+  auto* overlay_container = file_proto.add_message_type();
+  overlay_container->set_name("OverlayContainer");
+  auto* ext_range = overlay_container->add_extension_range();
+  ext_range->set_start(100);
+  ext_range->set_end(200);
+
+  // Dynamic extension on a generated message whose value type is in the
+  // overlay DescriptorPool.
+  auto* dynamic_type_ext = file_proto.add_extension();
+  dynamic_type_ext->set_name("overlay_type_ext");
+  dynamic_type_ext->set_number(150);
+  dynamic_type_ext->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
+  dynamic_type_ext->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
+  dynamic_type_ext->set_type_name(".cel.cpp.testutil.OverlayExtPayload");
+  dynamic_type_ext->set_extendee(
+      cel::cpp::testutil::TestLazyMessage::descriptor()->full_name());
+
+  // Dynamic extension on a generated message whose value type is in the
+  // generated DescriptorPool.
+  auto* generated_type_ext = file_proto.add_extension();
+  generated_type_ext->set_name("generated_type_ext");
+  generated_type_ext->set_number(151);
+  generated_type_ext->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
+  generated_type_ext->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
+  generated_type_ext->set_type_name(
+      cel::cpp::testutil::TestLazyPayload::descriptor()->full_name());
+  generated_type_ext->set_extendee(
+      cel::cpp::testutil::TestLazyMessage::descriptor()->full_name());
+
+  // Extension on an overlay DynamicMessage whose value type is in the
+  // generated DescriptorPool.
+  auto* overlay_container_ext = file_proto.add_extension();
+  overlay_container_ext->set_name("overlay_container_gen_ext");
+  overlay_container_ext->set_number(152);
+  overlay_container_ext->set_label(
+      google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
+  overlay_container_ext->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
+  overlay_container_ext->set_type_name(
+      cel::cpp::testutil::TestLazyPayload::descriptor()->full_name());
+  overlay_container_ext->set_extendee(".cel.cpp.testutil.OverlayContainer");
+
+  const google::protobuf::FileDescriptor* file_desc = pool.BuildFile(file_proto);
+  ASSERT_NE(file_desc, nullptr);
+
+  google::protobuf::DynamicMessageFactory cel_factory(&pool);
+  cel_factory.SetDelegateToGeneratedFactory(false);
+  google::protobuf::Arena arena;
+
+  {
+    const google::protobuf::FieldDescriptor* ext_desc =
+        pool.FindExtensionByName("cel.cpp.testutil.overlay_type_ext");
+    ASSERT_NE(ext_desc, nullptr);
+
+    cel::cpp::testutil::TestLazyMessage msg;
+    Value val = Value::WrapField(&msg, ext_desc, &pool, &cel_factory, &arena);
+    EXPECT_TRUE(val.IsMessage());
+  }
+
+  {
+    const google::protobuf::FieldDescriptor* ext_desc =
+        pool.FindExtensionByName("cel.cpp.testutil.generated_type_ext");
+    ASSERT_NE(ext_desc, nullptr);
+
+    cel::cpp::testutil::TestLazyMessage msg;
+    Value val = Value::WrapField(&msg, ext_desc, &pool, &cel_factory, &arena);
+    EXPECT_TRUE(val.IsMessage());
+  }
+
+  {
+    const google::protobuf::Descriptor* container_desc =
+        pool.FindMessageTypeByName("cel.cpp.testutil.OverlayContainer");
+    ASSERT_NE(container_desc, nullptr);
+    const google::protobuf::FieldDescriptor* ext_desc =
+        pool.FindExtensionByName("cel.cpp.testutil.overlay_container_gen_ext");
+    ASSERT_NE(ext_desc, nullptr);
+
+    // Build the DynamicMessage with a caller-owned factory distinct from
+    // cel_factory to ensure WrapField defers to the DynamicMessage's own
+    // Reflection::GetMessageFactory().
+    google::protobuf::DynamicMessageFactory caller_factory(&pool);
+    caller_factory.SetDelegateToGeneratedFactory(false);
+    std::unique_ptr<google::protobuf::Message> container_msg(
+        caller_factory.GetPrototype(container_desc)->New());
+    Value val = Value::WrapField(container_msg.get(), ext_desc, &pool,
+                                 &cel_factory, &arena);
+    EXPECT_TRUE(val.IsMessage());
+  }
 }
 
 using ValueIteratorTest = common_internal::ValueTest<>;

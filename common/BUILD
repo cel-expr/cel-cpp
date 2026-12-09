@@ -848,6 +848,7 @@ cc_test(
         "//internal:testing_message_factory",
         "//runtime:runtime_options",
         "//runtime/internal:errors",
+        "//testutil:test_lazy_message_cc_proto",
         "@cel_conformance//proto/cel/expr/conformance/proto2:test_all_types_cc_proto",
         "@cel_conformance//proto/cel/expr/conformance/proto3:test_all_types_cc_proto",
         "@com_google_absl//absl/base:core_headers",

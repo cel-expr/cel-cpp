@@ -1620,21 +1620,37 @@ Value WrapFieldImpl(
     }
     case google::protobuf::FieldDescriptor::TYPE_GROUP:
       ABSL_FALLTHROUGH_INTENDED;
-    case google::protobuf::FieldDescriptor::TYPE_MESSAGE:
+    case google::protobuf::FieldDescriptor::TYPE_MESSAGE: {
       if (wrapper_type_options == ProtoWrapperTypeOptions::kUnsetNull &&
           IsWellKnownMessageWrapperType(field->message_type()) &&
           !reflection->HasField(*message, field)) {
         return NullValue();
       }
+      // Only forward CEL's MessageFactory for extensions on generated messages
+      // whose message type is not in the generated DescriptorPool (e.g. dynamic
+      // extensions registered in an overlay DescriptorPool). Passing a
+      // non-delegating DynamicMessageFactory for generated lazy fields or
+      // compiled-in lazy extensions causes Protobuf LazyField type mismatches,
+      // and DynamicMessage's own Reflection::GetMessageFactory() already
+      // resolves prototypes without substituting CEL's factory.
+      google::protobuf::MessageFactory* absl_nullable field_factory = nullptr;
+      if (field->is_extension() &&
+          reflection->GetMessageFactory() ==
+              google::protobuf::MessageFactory::generated_factory() &&
+          field->message_type()->file()->pool() !=
+              google::protobuf::DescriptorPool::generated_pool()) {
+        field_factory = message_factory;
+      }
       if constexpr (Unsafe::value) {
         return Value::WrapMessageUnsafe(
-            &reflection->GetMessage(*message, field, message_factory),
+            &reflection->GetMessage(*message, field, field_factory),
             descriptor_pool, message_factory, arena);
       } else {
         return Value::WrapMessage(
-            &reflection->GetMessage(*message, field, message_factory),
+            &reflection->GetMessage(*message, field, field_factory),
             descriptor_pool, message_factory, arena);
       }
+    }
     case google::protobuf::FieldDescriptor::TYPE_BYTES: {
       std::string scratch;
       return absl::visit(

@@ -32,6 +32,7 @@
 #include "runtime/runtime.h"
 #include "runtime/runtime_options.h"
 #include "runtime/standard_runtime_builder_factory.h"
+#include "testutil/test_lazy_message.pb.h"
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/message.h"
@@ -1082,6 +1083,97 @@ INSTANTIATE_TEST_SUITE_P(
          )pb",
          StringValueIs("abcd")},
     }));
+
+TEST(ProtobufValueEndToEndOverlayPoolTest, GeneratedLazyMessageField) {
+  google::protobuf::DescriptorPool overlay_pool(google::protobuf::DescriptorPool::generated_pool());
+
+  cel::cpp::testutil::TestLazyMessage source;
+  source.mutable_lazy_payload()->set_int32_value(42);
+  std::string wire = source.SerializeAsString();
+
+  cel::cpp::testutil::TestLazyMessage oneof_source;
+  oneof_source.mutable_oneof_lazy_payload()->set_int32_value(7);
+  std::string oneof_wire = oneof_source.SerializeAsString();
+
+  RuntimeOptions opts;
+  ASSERT_OK_AND_ASSIGN(auto builder,
+                       CreateStandardRuntimeBuilder(&overlay_pool, opts));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<const Runtime> runtime,
+                       std::move(builder).Build());
+
+  ASSERT_OK_AND_ASSIGN(ParsedExpr select_submsg_expr,
+                       Parse("msg.lazy_payload"));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TraceableProgram> select_submsg_program,
+      ProtobufRuntimeAdapter::CreateProgram(*runtime, select_submsg_expr));
+
+  ASSERT_OK_AND_ASSIGN(ParsedExpr select_field_expr,
+                       Parse("msg.lazy_payload.int32_value"));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TraceableProgram> select_field_program,
+      ProtobufRuntimeAdapter::CreateProgram(*runtime, select_field_expr));
+
+  ASSERT_OK_AND_ASSIGN(ParsedExpr select_oneof_expr,
+                       Parse("msg.oneof_lazy_payload.int32_value"));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TraceableProgram> select_oneof_program,
+      ProtobufRuntimeAdapter::CreateProgram(*runtime, select_oneof_expr));
+
+  google::protobuf::Arena arena;
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    Activation activation;
+    activation.InsertOrAssignValue(
+        "msg", Value::WrapMessage(&parsed, &overlay_pool,
+                                  runtime->GetMessageFactory(), &arena));
+
+    ASSERT_OK_AND_ASSIGN(Value submsg_result,
+                         select_submsg_program->Evaluate(&arena, activation));
+    EXPECT_TRUE(submsg_result.IsMessage());
+    EXPECT_EQ(parsed.lazy_payload().int32_value(), 42);
+    cel::cpp::testutil::TestLazyMessage copy = parsed;
+    EXPECT_EQ(copy.lazy_payload().int32_value(), 42);
+  }
+
+  {
+    // Evaluate nested field selection on a freshly parsed message so the
+    // LazyField is unparsed at evaluation time.
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    Activation activation;
+    activation.InsertOrAssignValue(
+        "msg", Value::WrapMessage(&parsed, &overlay_pool,
+                                  runtime->GetMessageFactory(), &arena));
+
+    ASSERT_OK_AND_ASSIGN(Value field_result,
+                         select_field_program->Evaluate(&arena, activation));
+    EXPECT_THAT(field_result, IntValueIs(42));
+    EXPECT_EQ(parsed.lazy_payload().int32_value(), 42);
+    cel::cpp::testutil::TestLazyMessage copy = parsed;
+    EXPECT_EQ(copy.lazy_payload().int32_value(), 42);
+  }
+
+  {
+    cel::cpp::testutil::TestLazyMessage parsed;
+    ASSERT_TRUE(parsed.ParseFromString(oneof_wire));
+
+    Activation activation;
+    activation.InsertOrAssignValue(
+        "msg", Value::WrapMessage(&parsed, &overlay_pool,
+                                  runtime->GetMessageFactory(), &arena));
+
+    ASSERT_OK_AND_ASSIGN(Value oneof_result,
+                         select_oneof_program->Evaluate(&arena, activation));
+    EXPECT_THAT(oneof_result, IntValueIs(7));
+    EXPECT_EQ(parsed.oneof_lazy_payload().int32_value(), 7);
+    cel::cpp::testutil::TestLazyMessage copy = parsed;
+    EXPECT_EQ(copy.oneof_lazy_payload().int32_value(), 7);
+  }
+}
 
 }  // namespace
 }  // namespace cel::extensions
