@@ -997,7 +997,7 @@ TEST(Value, WrapDynamicExtensionMessageField) {
 
   auto* ext = file_proto.add_extension();
   ext->set_name("dynamic_ext");
-  ext->set_number(1000);
+  ext->set_number(2000);
   ext->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
   ext->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
   ext->set_type_name(".cel.expr.conformance.proto2.DynamicExtensionMessage");
