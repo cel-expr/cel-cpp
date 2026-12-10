@@ -272,20 +272,89 @@ Type TypeInferenceContext::InstantiateTypeParams(
   });
 }
 
+std::optional<Type> TypeInferenceContext::SubstitutionTracker::Get(
+    absl::string_view name) const {
+  auto it = bindings_.find(name);
+  if (it == bindings_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+void TypeInferenceContext::SubstitutionTracker::Insert(absl::string_view name,
+                                                       const Type& type) {
+  ABSL_DCHECK(!bindings_.contains(name));
+  Set(name, type);
+}
+
+void TypeInferenceContext::SubstitutionTracker::Set(absl::string_view name,
+                                                    const Type& type) {
+  // Without an open checkpoint there is nothing to restore.
+  const bool record = checkpoint_depth_ > 0;
+  auto [it, inserted] = bindings_.try_emplace(name, type);
+  if (inserted) {
+    if (record) {
+      undo_log_.push_back(Change{name, std::nullopt});
+    }
+    return;
+  }
+  if (record) {
+    undo_log_.push_back(Change{name, it->second});
+  }
+  it->second = type;
+}
+
+size_t TypeInferenceContext::SubstitutionTracker::Checkpoint() {
+  ++checkpoint_depth_;
+  return undo_log_.size();
+}
+
+void TypeInferenceContext::SubstitutionTracker::Rollback(size_t mark) {
+  ABSL_DCHECK_GT(checkpoint_depth_, 0);
+  ABSL_DCHECK_GE(undo_log_.size(), mark);
+  --checkpoint_depth_;
+  // Undo the changes newest first, so that a type var changed more than once
+  // ends up with its oldest value.
+  while (undo_log_.size() > mark) {
+    Change& change = undo_log_.back();
+    if (change.previous.has_value()) {
+      bindings_.insert_or_assign(change.name, *std::move(change.previous));
+    } else {
+      bindings_.erase(change.name);
+    }
+    undo_log_.pop_back();
+  }
+}
+
+void TypeInferenceContext::SubstitutionTracker::Commit() {
+  ABSL_DCHECK_GT(checkpoint_depth_, 0);
+  --checkpoint_depth_;
+  if (checkpoint_depth_ == 0) {
+    // Nothing can be rolled back anymore.
+    undo_log_.clear();
+  }
+}
+
+void TypeInferenceContext::SubstitutionTracker::Clear() {
+  ABSL_DCHECK_EQ(checkpoint_depth_, 0);
+  bindings_.clear();
+  undo_log_.clear();
+}
+
 bool TypeInferenceContext::IsAssignable(const Type& from, const Type& to) {
-  SubstitutionMap prospective_substitutions;
-  bool result = IsAssignableInternal(from, to, prospective_substitutions);
+  SubstitutionTracker tracker;
+  bool result = IsAssignableInternal(from, to, tracker);
   if (result) {
-    UpdateTypeParameterBindings(prospective_substitutions);
+    UpdateTypeParameterBindings(tracker.bindings());
   }
   return result;
 }
 
-bool TypeInferenceContext::IsAssignableInternal(
-    const Type& from, const Type& to,
-    SubstitutionMap& prospective_substitutions) {
-  Type to_subs = Substitute(to, prospective_substitutions);
-  Type from_subs = Substitute(from, prospective_substitutions);
+bool TypeInferenceContext::IsAssignableInternal(const Type& from,
+                                                const Type& to,
+                                                SubstitutionTracker& tracker) {
+  Type to_subs = Substitute(to, tracker.bindings());
+  Type from_subs = Substitute(from, tracker.bindings());
 
   // Types always assignable to themselves.
   // Remainder is checking for assignability across different types.
@@ -296,8 +365,7 @@ bool TypeInferenceContext::IsAssignableInternal(
   // Resolve free type parameters.
   if (to_subs.kind() == TypeKind::kTypeParam ||
       from_subs.kind() == TypeKind::kTypeParam) {
-    return IsAssignableWithConstraints(from_subs, to_subs,
-                                       prospective_substitutions);
+    return IsAssignableWithConstraints(from_subs, to_subs, tracker);
   }
 
   // Maybe widen a prospective type binding if another potential binding is
@@ -306,7 +374,7 @@ bool TypeInferenceContext::IsAssignableInternal(
       // Checking assignability to a specific type var
       // that has a prospective type assignment.
       to.kind() == TypeKind::kTypeParam &&
-      prospective_substitutions.contains(to.GetTypeParam().name())) {
+      tracker.Get(to.GetTypeParam().name()).has_value()) {
     TypeParamType to_param = to.GetTypeParam();
     absl::string_view to_name = to_param.name();
     // Widen the binding to the join of the two types if either one needs to be
@@ -316,32 +384,33 @@ bool TypeInferenceContext::IsAssignableInternal(
     //
     // The join decides assignability for the whole of both types, including
     // their parameters.
-    SubstitutionMap join_subs = prospective_substitutions;
-    JoinResult joined = JoinTypes(from, to, join_subs);
+    //
+    // The bindings made by the join are only kept if it is used.
+    ScopedCheckpoint checkpoint(tracker);
+    JoinResult joined = JoinTypes(from, to, tracker);
     if (!joined.assignable) {
       return false;
     }
     if (!joined.widened.has_value()) {
-      prospective_substitutions = std::move(join_subs);
+      checkpoint.Commit();
       return true;
     }
-    if (!OccursWithin(to_name, *joined.widened, join_subs)) {
-      join_subs[to_name] = *std::move(joined.widened);
-      prospective_substitutions = std::move(join_subs);
+    if (!OccursWithin(to_name, *joined.widened, tracker)) {
+      tracker.Set(to_name, *joined.widened);
+      checkpoint.Commit();
       return true;
     }
     // The widened type would be recursive. Continue with the assignability
-    // check without widening.
+    // check without widening; `checkpoint` rolls back on scope exit.
   }
 
   return IsAssignableSubstituted(from_subs, to_subs,
-                                 to.kind() == TypeKind::kTypeParam,
-                                 prospective_substitutions);
+                                 to.kind() == TypeKind::kTypeParam, tracker);
 }
 
 bool TypeInferenceContext::IsAssignableSubstituted(
     const Type& from_subs, const Type& to_subs, bool to_is_type_param,
-    SubstitutionMap& prospective_substitutions) {
+    SubstitutionTracker& tracker) {
   // Concrete type values are interchangeable for declared (non type param)
   // `type(...)` parameters, e.g. type(1) is accepted where type(string) is
   // declared.
@@ -354,8 +423,7 @@ bool TypeInferenceContext::IsAssignableSubstituted(
   if (std::optional<Type> wrapped_type = WrapperToPrimitive(to_subs);
       wrapped_type.has_value()) {
     return from_subs.IsNull() ||
-           IsAssignableInternal(*wrapped_type, from_subs,
-                                prospective_substitutions);
+           IsAssignableInternal(*wrapped_type, from_subs, tracker);
   }
 
   // Wrapper types are assignable to their corresponding primitive type (
@@ -363,8 +431,7 @@ bool TypeInferenceContext::IsAssignableSubstituted(
   // but there isn't a dedicated syntax for narrowing from the nullable.
   if (auto from_wrapper = WrapperToPrimitive(from_subs);
       from_wrapper.has_value()) {
-    return IsAssignableInternal(*from_wrapper, to_subs,
-                                prospective_substitutions);
+    return IsAssignableInternal(*from_wrapper, to_subs, tracker);
   }
 
   if (enable_legacy_null_assignment_) {
@@ -392,7 +459,7 @@ bool TypeInferenceContext::IsAssignableSubstituted(
     // were bound by an earlier check are left as is.
     if (from_subs.kind() == TypeKind::kDyn ||
         from_subs.kind() == TypeKind::kAny) {
-      BindTypeParamsToDyn(to_subs, prospective_substitutions);
+      BindTypeParamsToDyn(to_subs, tracker);
     }
     return true;
   }
@@ -411,8 +478,7 @@ bool TypeInferenceContext::IsAssignableSubstituted(
     return false;
   }
   for (size_t i = 0; i < params_size; ++i) {
-    if (!IsAssignableInternal(from_params[i], to_params[i],
-                              prospective_substitutions)) {
+    if (!IsAssignableInternal(from_params[i], to_params[i], tracker)) {
       return false;
     }
   }
@@ -420,22 +486,22 @@ bool TypeInferenceContext::IsAssignableSubstituted(
 }
 
 void TypeInferenceContext::BindTypeParamsToDyn(
-    const Type& type, SubstitutionMap& prospective_substitutions) const {
+    const Type& type, SubstitutionTracker& tracker) const {
   if (type.kind() == TypeKind::kTypeParam) {
     TypeParamType type_param = type.GetTypeParam();
     absl::string_view name = type_param.name();
-    if (!prospective_substitutions.contains(name)) {
+    if (!tracker.Get(name).has_value()) {
       if (auto it = type_parameter_bindings_.find(name);
           it != type_parameter_bindings_.end() && it->second.type.has_value()) {
         // Inferred by an earlier check.
         return;
       }
     }
-    prospective_substitutions[name] = DynType();
+    tracker.Set(name, DynType());
     return;
   }
   for (const Type& param : type.GetParameters()) {
-    BindTypeParamsToDyn(param, prospective_substitutions);
+    BindTypeParamsToDyn(param, tracker);
   }
 }
 
@@ -466,26 +532,24 @@ Type TypeInferenceContext::Substitute(
 }
 
 TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
-    const Type& from, const Type& to,
-    SubstitutionMap& prospective_substitutions) {
-  Type from_subs = Substitute(from, prospective_substitutions);
-  Type to_subs = Substitute(to, prospective_substitutions);
+    const Type& from, const Type& to, SubstitutionTracker& tracker) {
+  Type from_subs = Substitute(from, tracker.bindings());
+  Type to_subs = Substitute(to, tracker.bindings());
   if (from_subs == to_subs) {
     return JoinResult{.assignable = true};
   }
   // Free type params are bound instead of widened.
   if (from_subs.kind() == TypeKind::kTypeParam ||
       to_subs.kind() == TypeKind::kTypeParam) {
-    return JoinResult{.assignable = IsAssignableWithConstraints(
-                          from_subs, to_subs, prospective_substitutions)};
+    return JoinResult{
+        .assignable = IsAssignableWithConstraints(from_subs, to_subs, tracker)};
   }
   const bool to_is_type_param = to.kind() == TypeKind::kTypeParam;
   // Errors don't constrain the other type.
   if (from_subs.kind() == TypeKind::kError ||
       to_subs.kind() == TypeKind::kError) {
-    return JoinResult{
-        .assignable = IsAssignableSubstituted(
-            from_subs, to_subs, to_is_type_param, prospective_substitutions)};
+    return JoinResult{.assignable = IsAssignableSubstituted(
+                          from_subs, to_subs, to_is_type_param, tracker)};
   }
   if (to_subs.kind() == TypeKind::kDyn) {
     // Already the most general type.
@@ -510,20 +574,21 @@ TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
     Type to_param = to_subs.GetType().GetType();
     // type(dyn) absorbs any other type(...) as is: the other parameter is not
     // joined, so its type params are left alone.
-    if (Substitute(to_param, prospective_substitutions).IsDyn()) {
+    if (Substitute(to_param, tracker.bindings()).IsDyn()) {
       return JoinResult{.assignable = true};
     }
-    if (Substitute(from_param, prospective_substitutions).IsDyn()) {
+    if (Substitute(from_param, tracker.bindings()).IsDyn()) {
       return JoinResult{.assignable = true, .widened = TypeOfDyn()};
     }
     // Join the parameters. Any two type values are admitted, so parameters that
     // don't join decay to type(dyn).
-    SubstitutionMap scratch = prospective_substitutions;
-    JoinResult param = JoinTypes(from_param, to_param, scratch);
+    ScopedCheckpoint checkpoint(tracker);
+    JoinResult param = JoinTypes(from_param, to_param, tracker);
     if (!param.assignable) {
+      // The bindings made by the failed join are rolled back.
       return JoinResult{.assignable = true, .widened = TypeOfDyn()};
     }
-    prospective_substitutions = std::move(scratch);
+    checkpoint.Commit();
     if (param.widened.has_value()) {
       return JoinResult{.assignable = true,
                         .widened = TypeType(arena_, *param.widened)};
@@ -539,9 +604,8 @@ TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
       from_params.size() == to_params.size();
   if (!joins_parameters) {
     // Nothing to widen: the ordinary rules decide.
-    return JoinResult{
-        .assignable = IsAssignableSubstituted(
-            from_subs, to_subs, to_is_type_param, prospective_substitutions)};
+    return JoinResult{.assignable = IsAssignableSubstituted(
+                          from_subs, to_subs, to_is_type_param, tracker)};
   }
   // Join each parameter. Every parameter must be assignable, and the type is
   // widened if any of them is.
@@ -549,8 +613,7 @@ TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
   std::vector<Type> joined;
   joined.reserve(to_params.size());
   for (size_t i = 0; i < to_params.size(); ++i) {
-    JoinResult param =
-        JoinTypes(from_params[i], to_params[i], prospective_substitutions);
+    JoinResult param = JoinTypes(from_params[i], to_params[i], tracker);
     if (!param.assignable) {
       return JoinResult{};
     }
@@ -579,7 +642,7 @@ TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
 
 bool TypeInferenceContext::OccursWithin(
     absl::string_view var_name, const Type& type,
-    const SubstitutionMap& substitutions) const {
+    const SubstitutionTracker& tracker) const {
   // This is difficult to trigger in normal CEL expressions, but may
   // happen with comprehensions where we can potentially reference a variable
   // with a free type var in different ways.
@@ -601,8 +664,9 @@ bool TypeInferenceContext::OccursWithin(
       return true;
     }
 
-    if (auto it = substitutions.find(param_name); it != substitutions.end()) {
-      substitution = it->second;
+    if (std::optional<Type> binding = tracker.Get(param_name);
+        binding.has_value()) {
+      substitution = *std::move(binding);
       continue;
     }
     if (auto it = type_parameter_bindings_.find(param_name);
@@ -616,7 +680,7 @@ bool TypeInferenceContext::OccursWithin(
   }
 
   for (const auto& param : substitution.GetParameters()) {
-    if (OccursWithin(var_name, param, substitutions)) {
+    if (OccursWithin(var_name, param, tracker)) {
       return true;
     }
   }
@@ -624,8 +688,7 @@ bool TypeInferenceContext::OccursWithin(
 }
 
 bool TypeInferenceContext::IsAssignableWithConstraints(
-    const Type& from, const Type& to,
-    SubstitutionMap& prospective_substitutions) {
+    const Type& from, const Type& to, SubstitutionTracker& tracker) {
   if (to.kind() == TypeKind::kTypeParam &&
       from.kind() == TypeKind::kTypeParam) {
     TypeParamType to_param = to.GetTypeParam();
@@ -633,7 +696,7 @@ bool TypeInferenceContext::IsAssignableWithConstraints(
     absl::string_view from_name = from_param.name();
     if (to_param.name() != from_name) {
       // Simple case, bind from to 'to' if both are free.
-      prospective_substitutions[from_name] = to;
+      tracker.Insert(from_name, to);
     }
     return true;
   }
@@ -641,8 +704,8 @@ bool TypeInferenceContext::IsAssignableWithConstraints(
   if (to.kind() == TypeKind::kTypeParam) {
     TypeParamType to_param = to.GetTypeParam();
     absl::string_view name = to_param.name();
-    if (!OccursWithin(name, from, prospective_substitutions)) {
-      prospective_substitutions[name] = from;
+    if (!OccursWithin(name, from, tracker)) {
+      tracker.Insert(name, from);
       return true;
     }
   }
@@ -650,8 +713,8 @@ bool TypeInferenceContext::IsAssignableWithConstraints(
   if (from.kind() == TypeKind::kTypeParam) {
     TypeParamType from_param = from.GetTypeParam();
     absl::string_view name = from_param.name();
-    if (!OccursWithin(name, to, prospective_substitutions)) {
-      prospective_substitutions[name] = to;
+    if (!OccursWithin(name, to, tracker)) {
+      tracker.Insert(name, to);
       return true;
     }
   }
@@ -822,8 +885,13 @@ Type TypeInferenceContext::GeneralizeWithCanonicalNames(
 
 bool TypeInferenceContext::AssignabilityContext::IsAssignable(const Type& from,
                                                               const Type& to) {
-  return inference_context_.IsAssignableInternal(from, to,
-                                                 prospective_substitutions_);
+  // A failed check leaves no bindings behind.
+  ScopedCheckpoint checkpoint(tracker_);
+  if (!inference_context_.IsAssignableInternal(from, to, tracker_)) {
+    return false;
+  }
+  checkpoint.Commit();
+  return true;
 }
 
 std::string TypeInferenceContext::DebugString() const {
@@ -841,12 +909,10 @@ std::string TypeInferenceContext::DebugString() const {
 
 void TypeInferenceContext::AssignabilityContext::
     UpdateInferredTypeAssignments() {
-  inference_context_.UpdateTypeParameterBindings(prospective_substitutions_);
-  prospective_substitutions_.clear();
+  inference_context_.UpdateTypeParameterBindings(tracker_.bindings());
+  tracker_.Clear();
 }
 
-void TypeInferenceContext::AssignabilityContext::Reset() {
-  prospective_substitutions_.clear();
-}
+void TypeInferenceContext::AssignabilityContext::Reset() { tracker_.Clear(); }
 
 }  // namespace cel::checker_internal

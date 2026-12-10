@@ -1439,10 +1439,7 @@ TEST(TypeInferenceContextTest, JoinFailureInLaterParameterIsNotAssignable) {
     // The keys could be widened to dyn, but the values don't unify.
     EXPECT_FALSE(assignability_context.IsAssignable(
         MapType(&arena, DynType(), IntType()), type_var));
-    // Substitutions must not be applied after a failed check.
-    assignability_context.Reset();
-    ASSERT_TRUE(assignability_context.IsAssignable(
-        MapType(&arena, StringType(), UintType()), type_var));
+    // The failed check leaves the earlier binding as it was.
     assignability_context.UpdateInferredTypeAssignments();
   }
 
@@ -1501,7 +1498,30 @@ TEST(TypeInferenceContextTest, JoinWithErrorDoesNotWiden) {
   EXPECT_EQ(JoinedTypeName(list_of_error, list_of_int), "list(*error*)");
 }
 
-TEST(TypeInferenceContextTest, AssignabilityContextResetAfterFailedCheck) {
+TEST(TypeInferenceContextTest, FailedCheckKeepsBindingsOfEarlierChecks) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type type_var_t = context.InstantiateTypeParams(TypeParamType("T"));
+  Type type_var_u = context.InstantiateTypeParams(TypeParamType("U"));
+
+  {
+    TypeInferenceContext::AssignabilityContext assignability_context =
+        context.CreateAssignabilityContext();
+    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), type_var_t));
+    // The keys are checked (binding U) before the values fail to match.
+    EXPECT_FALSE(assignability_context.IsAssignable(
+        MapType(&arena, StringType(), StringType()),
+        MapType(&arena, type_var_u, type_var_t)));
+    // U is free again, and T is still bound.
+    EXPECT_TRUE(assignability_context.IsAssignable(UintType(), type_var_u));
+    assignability_context.UpdateInferredTypeAssignments();
+  }
+
+  EXPECT_THAT(context.FinalizeType(type_var_t), IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(type_var_u), IsTypeKind(TypeKind::kUint));
+}
+
+TEST(TypeInferenceContextTest, FailedCheckRestoresReplacedBinding) {
   google::protobuf::Arena arena;
   TypeInferenceContext context(&arena);
   Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
@@ -1509,18 +1529,74 @@ TEST(TypeInferenceContextTest, AssignabilityContextResetAfterFailedCheck) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    // The keys are checked (binding T) before the values fail to match.
+    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), type_var));
+    // The dyn key rebinds T to dyn before the values fail to match.
     EXPECT_FALSE(assignability_context.IsAssignable(
-        MapType(&arena, IntType(), StringType()),
-        MapType(&arena, type_var, UintType())));
-    assignability_context.Reset();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        MapType(&arena, StringType(), UintType()),
-        MapType(&arena, type_var, UintType())));
+        MapType(&arena, DynType(), StringType()),
+        MapType(&arena, ListType(&arena, type_var), IntType())));
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(type_var), IsTypeKind(TypeKind::kString));
+  EXPECT_THAT(context.FinalizeType(type_var), IsTypeKind(TypeKind::kInt));
+}
+
+TEST(TypeInferenceContextTest, FailedCheckUnwindsMultipleChangesInOrder) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type unbound = context.InstantiateTypeParams(TypeParamType("T"));
+  Type bound = context.InstantiateTypeParams(TypeParamType("U"));
+
+  {
+    TypeInferenceContext::AssignabilityContext assignability_context =
+        context.CreateAssignabilityContext();
+    // Param 0 binds T to int, param 1 widens T to dyn, and param 2 fails.
+    // Rolling back newest first leaves T unbound rather than bound to int.
+    EXPECT_FALSE(assignability_context.IsAssignable(
+        OpaqueType(&arena, "opaque", {IntType(), DynType(), StringType()}),
+        OpaqueType(&arena, "opaque", {unbound, unbound, IntType()})));
+    EXPECT_TRUE(assignability_context.IsAssignable(StringType(), unbound));
+
+    // Start with U bound to int. Param 0 widens U to int_wrapper, param 1
+    // widens U to dyn, and param 2 fails. Rolling back newest first restores
+    // U to int rather than int_wrapper.
+    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), bound));
+    EXPECT_FALSE(assignability_context.IsAssignable(
+        OpaqueType(&arena, "opaque",
+                   {IntWrapperType(), DynType(), StringType()}),
+        OpaqueType(&arena, "opaque", {bound, bound, IntType()})));
+    assignability_context.UpdateInferredTypeAssignments();
+  }
+
+  EXPECT_THAT(context.FinalizeType(unbound), IsTypeKind(TypeKind::kString));
+  EXPECT_THAT(context.FinalizeType(bound), IsTypeKind(TypeKind::kInt));
+}
+
+TEST(TypeInferenceContextTest, NestedJoinDiscardsBindingsOfFailedUnification) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type elem_var = context.InstantiateTypeParams(TypeParamType("E"));
+  Type key_var = context.InstantiateTypeParams(TypeParamType("K"));
+  auto nested_list_of_type = [&arena](const Type& type) {
+    return ListType(&arena, ListType(&arena, TypeType(&arena, type)));
+  };
+
+  {
+    TypeInferenceContext::AssignabilityContext assignability_context =
+        context.CreateAssignabilityContext();
+    ASSERT_TRUE(assignability_context.IsAssignable(
+        nested_list_of_type(MapType(&arena, key_var, IntType())), elem_var));
+    // The failed unification is two levels below the join of the lists.
+    EXPECT_TRUE(assignability_context.IsAssignable(
+        nested_list_of_type(MapType(&arena, StringType(), StringType())),
+        elem_var));
+    // K is still free.
+    EXPECT_TRUE(assignability_context.IsAssignable(UintType(), key_var));
+    assignability_context.UpdateInferredTypeAssignments();
+  }
+
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(elem_var)),
+            "list(list(type(dyn)))");
+  EXPECT_THAT(context.FinalizeType(key_var), IsTypeKind(TypeKind::kUint));
 }
 
 TEST(TypeInferenceContextTest, DynArgWithMultipleOverloadsKeepsCommonResult) {

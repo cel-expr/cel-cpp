@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_TYPE_INFERENCE_CONTEXT_H_
 #define THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_TYPE_INFERENCE_CONTEXT_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -59,6 +60,86 @@ class TypeInferenceContext {
   // without affecting final assigned types.
   using SubstitutionMap = absl::flat_hash_map<absl::string_view, Type>;
 
+  // The speculative type var bindings made during assignability checks.
+  //
+  // Bindings can be marked with a checkpoint and later restored to it, so
+  // that a part of a check that does not work out leaves no bindings behind.
+  class SubstitutionTracker {
+   public:
+    SubstitutionTracker() = default;
+
+    SubstitutionTracker(const SubstitutionTracker&) = delete;
+    SubstitutionTracker& operator=(const SubstitutionTracker&) = delete;
+
+    // Returns the speculative binding of the type var, if it has one.
+    std::optional<Type> Get(absl::string_view name) const;
+
+    // Binds a type var that has no speculative binding.
+    //
+    // `name` must outlive the tracker.
+    void Insert(absl::string_view name, const Type& type);
+
+    // Binds a type var, replacing its speculative binding if it has one.
+    //
+    // `name` must outlive the tracker.
+    void Set(absl::string_view name, const Type& type);
+
+    // Marks the current bindings and returns a mark to pass to `Rollback()`.
+    // Each call is ended by one `Rollback(mark)`, which restores the bindings
+    // to the mark, or one `Commit()`, which keeps the changes made since.
+    // Checkpoints nest and must be ended in LIFO order.
+    size_t Checkpoint();
+    void Rollback(size_t mark);
+    void Commit();
+
+    const SubstitutionMap& bindings() const { return bindings_; }
+
+    // Removes all bindings. There must be no open checkpoint.
+    void Clear();
+
+   private:
+    // A change to `bindings_` that an open checkpoint may have to undo.
+    struct Change {
+      absl::string_view name;
+      // The binding that was replaced, if any.
+      std::optional<Type> previous;
+    };
+
+    SubstitutionMap bindings_;
+    // The changes made since the outermost open checkpoint, in order.
+    std::vector<Change> undo_log_;
+    // The number of open checkpoints.
+    size_t checkpoint_depth_ = 0;
+  };
+
+  // Opens a checkpoint on a tracker and rolls it back when destroyed, unless
+  // it was committed before.
+  class ScopedCheckpoint {
+   public:
+    explicit ScopedCheckpoint(SubstitutionTracker& tracker)
+        : tracker_(tracker), mark_(tracker_.Checkpoint()) {}
+
+    ScopedCheckpoint(const ScopedCheckpoint&) = delete;
+    ScopedCheckpoint& operator=(const ScopedCheckpoint&) = delete;
+
+    ~ScopedCheckpoint() {
+      if (open_) {
+        tracker_.Rollback(mark_);
+      }
+    }
+
+    void Commit() {
+      ABSL_DCHECK(open_);
+      tracker_.Commit();
+      open_ = false;
+    }
+
+   private:
+    SubstitutionTracker& tracker_;
+    size_t mark_;
+    bool open_ = true;
+  };
+
  public:
   // Helper class for managing several dependent type assignability checks.
   //
@@ -70,9 +151,9 @@ class TypeInferenceContext {
     // substitutions and any additional prospective substitutions in the parent
     // inference context.
     //
-    // If this returns false, the context may be left holding substitutions
-    // from the parts of the types that were checked before the mismatch. The
-    // caller must not apply them: discard the context or call `Reset()`.
+    // If this returns false, the context is left as it was before the call:
+    // substitutions from the parts of the types that were checked before the
+    // mismatch are discarded.
     bool IsAssignable(const Type& from, const Type& to);
 
     // Applies any prospective type assignments to the parent inference context.
@@ -100,7 +181,7 @@ class TypeInferenceContext {
     friend class TypeInferenceContext;
 
     TypeInferenceContext& inference_context_;
-    SubstitutionMap prospective_substitutions_;
+    SubstitutionTracker tracker_;
   };
 
   explicit TypeInferenceContext(google::protobuf::Arena* arena,
@@ -193,22 +274,22 @@ class TypeInferenceContext {
   // Returns true if `from` is assignable to `to` with the current type
   // substitutions and any additional prospective substitutions.
   //
-  // `prospective_substitutions` is a map from type var name to the type it
+  // `tracker` holds the prospective substitutions: the types that type vars
   // should be bound to in the current context, augmenting any existing
   // substitutions.
   //
-  // If the types are assignable, returns true and updates
-  // `prospective_substitutions` with any new type parameter bindings.
+  // If the types are assignable, returns true and adds any new type parameter
+  // bindings to `tracker`.
   //
-  // If the types are not assignable, returns false. `prospective_substitutions`
-  // may have been modified (e.g. with bindings for the parameters that were
-  // checked before the mismatch), so the caller is responsible for discarding
-  // it.
+  // If the types are not assignable, returns false. `tracker` may have been
+  // modified (e.g. with bindings for the parameters that were checked before
+  // the mismatch), so the caller is responsible for rolling it back to a
+  // checkpoint or discarding it.
   bool IsAssignableInternal(const Type& from, const Type& to,
-                            SubstitutionMap& prospective_substitutions);
+                            SubstitutionTracker& tracker);
 
   bool IsAssignableWithConstraints(const Type& from, const Type& to,
-                                   SubstitutionMap& prospective_substitutions);
+                                   SubstitutionTracker& tracker);
 
   // The assignability rules for types that are already substituted, neither of
   // which is a free type param. Unlike `IsAssignableInternal`, this never
@@ -218,11 +299,11 @@ class TypeInferenceContext {
   // `to_is_type_param` is whether the type `to_subs` was substituted from is a
   // type param.
   //
-  // As with `IsAssignableInternal`, the caller is responsible for discarding
-  // `prospective_substitutions` if this returns false.
+  // As with `IsAssignableInternal`, the caller is responsible for rolling
+  // back or discarding `tracker` if this returns false.
   bool IsAssignableSubstituted(const Type& from_subs, const Type& to_subs,
                                bool to_is_type_param,
-                               SubstitutionMap& prospective_substitutions);
+                               SubstitutionTracker& tracker);
 
   Type Substitute(const Type& type, const SubstitutionMap& substitutions) const;
 
@@ -263,24 +344,23 @@ class TypeInferenceContext {
   //
   // The result covers the whole of both types, including their parameters. If
   // the result is assignable, the type parameter bindings it depends on are
-  // added to `prospective_substitutions`. If it is not, the caller is
-  // responsible for discarding `prospective_substitutions`, which may be left
-  // with partial bindings.
+  // added to `tracker`. If it is not, the caller is responsible for rolling
+  // back or discarding `tracker`, which may be left with partial bindings.
   JoinResult JoinTypes(const Type& from, const Type& to,
-                       SubstitutionMap& prospective_substitutions);
+                       SubstitutionTracker& tracker);
 
   // Binds the type params that occur in `type` (directly or transitively) to
-  // dyn in `prospective_substitutions`.
+  // dyn in `tracker`.
   //
   // Type params that were bound before the current checks (bound in this
-  // context but not in `prospective_substitutions`) are left as is: they were
-  // inferred from another expression. Bindings are not followed: a type param
-  // that another one is bound to keeps its own binding.
+  // context but not in `tracker`) are left as is: they were inferred from
+  // another expression. Bindings are not followed: a type param that another
+  // one is bound to keeps its own binding.
   void BindTypeParamsToDyn(const Type& type,
-                           SubstitutionMap& prospective_substitutions) const;
+                           SubstitutionTracker& tracker) const;
 
   bool OccursWithin(absl::string_view var_name, const Type& type,
-                    const SubstitutionMap& substitutions) const;
+                    const SubstitutionTracker& tracker) const;
 
   void UpdateTypeParameterBindings(
       const SubstitutionMap& prospective_substitutions);
