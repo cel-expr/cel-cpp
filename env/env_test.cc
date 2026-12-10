@@ -924,8 +924,9 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 TEST(TypeConfigTest, DeeplyNestedVariableTypeResolves) {
-  // Just below `kMaxTypeNodeCount` nodes.
-  constexpr int kDepth = 999;
+  // Exercise nesting well beyond the default `max_type_decl_nesting` (13)
+  // while staying within ASAN's stack budget for recursive helpers.
+  constexpr int kDepth = 200;
   Config::TypeInfo type_info{.name = "int"};
   for (int i = 1; i < kDepth; ++i) {
     Config::TypeInfo outer{.name = "foo.Opaque"};
