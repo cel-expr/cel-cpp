@@ -31,6 +31,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "absl/types/span.h"
@@ -62,7 +63,6 @@
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/io/zero_copy_stream_impl.h"
 #include "google/protobuf/message.h"
-#include "google/protobuf/repeated_ptr_field.h"
 #include "google/protobuf/text_format.h"
 #include "google/protobuf/util/message_differencer.h"
 
@@ -80,6 +80,7 @@ using ExprTestCase = cel::expr::conformance::test::TestCase;
 using ExprTestOutput = cel::expr::conformance::test::TestOutput;
 using absl_testing::IsOk;
 using cel::expr::conformance::test::InputValue;
+using cel::expr::conformance::test::env::ErrorMatcher;
 using cel::expr::conformance::test::env::TestCase;
 using cel::expr::conformance::test::env::TestOutput;
 using cel::expr::conformance::test::env::TestSuite;
@@ -185,13 +186,30 @@ absl::StatusOr<cel::Value> ResolveInputValue(const InputValue& input_value,
   return absl::InvalidArgumentError("unknown input value kind");
 }
 
-void VerifyErrorMessages(
-    absl::string_view actual_message,
-    const google::protobuf::RepeatedPtrField<std::string>& expected_errors) {
-  for (absl::string_view expected_err : expected_errors) {
-    if (!expected_err.empty()) {
-      EXPECT_THAT(actual_message, HasSubstr(expected_err));
+void VerifyErrorMessages(absl::string_view actual_message,
+                         const TestOutput& expected_output) {
+  for (const ErrorMatcher& matcher : expected_output.errors()) {
+    if (matcher.error().empty()) {
+      continue;
     }
+    bool has_empty = false;
+    bool matched = false;
+    for (absl::string_view expected_substr : matcher.error()) {
+      if (expected_substr.empty()) {
+        has_empty = true;
+        continue;
+      }
+      if (absl::StrContains(actual_message, expected_substr)) {
+        matched = true;
+      }
+    }
+    EXPECT_FALSE(has_empty)
+        << "ErrorMatcher.error entries must be non-empty; use an empty "
+           "ErrorMatcher (errors {}) to match any error.";
+    EXPECT_TRUE(matched) << "Actual error message:\n  \"" << actual_message
+                         << "\"\n"
+                         << "did not match any of:\n  [\""
+                         << absl::StrJoin(matcher.error(), "\", \"") << "\"]";
   }
 }
 
@@ -405,10 +423,10 @@ class EnvConformanceTest : public testing::Test {
                << full_test_name_;
       }
       if (!config_or.ok()) {
-        VerifyErrorMessages(config_or.status().message(), output.errors());
+        VerifyErrorMessages(config_or.status().message(), output);
         return;
       }
-      VerifyEnvBuildError(*config_or, output.errors());
+      VerifyEnvBuildError(*config_or, output);
       return;
     }
 
@@ -432,9 +450,8 @@ class EnvConformanceTest : public testing::Test {
   }
 
  private:
-  void VerifyEnvBuildError(
-      const Config& config,
-      const google::protobuf::RepeatedPtrField<std::string>& expected_errors) {
+  void VerifyEnvBuildError(const Config& config,
+                           const TestOutput& expected_output) {
     std::shared_ptr<const google::protobuf::DescriptorPool> descriptor_pool =
         GetSharedTestingDescriptorPool();
 
@@ -445,7 +462,7 @@ class EnvConformanceTest : public testing::Test {
 
     absl::StatusOr<std::unique_ptr<Compiler>> compiler_or = env.NewCompiler();
     if (!compiler_or.ok()) {
-      VerifyErrorMessages(compiler_or.status().message(), expected_errors);
+      VerifyErrorMessages(compiler_or.status().message(), expected_output);
       return;
     }
 
@@ -457,7 +474,7 @@ class EnvConformanceTest : public testing::Test {
     absl::StatusOr<std::unique_ptr<Runtime>> runtime_or =
         env_runtime.NewRuntime();
     if (!runtime_or.ok()) {
-      VerifyErrorMessages(runtime_or.status().message(), expected_errors);
+      VerifyErrorMessages(runtime_or.status().message(), expected_output);
       return;
     }
 
