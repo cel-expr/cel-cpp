@@ -75,7 +75,7 @@ bazel_dep(
 # TODO(b/582952496): Remove git_override once cel-conformance is published on BCR.
 git_override(
     module_name = "cel-conformance",
-    commit = "f097409a75f4189e0ddf04be930ce57b9a3cc5ed",
+    commit = "52622f3ad3929e7266320f2cf6f88ba87f8d8582",
     remote = "https://github.com/cel-expr/cel-conformance",
 )
 
