@@ -52,11 +52,11 @@
 #include "common/type_kind.h"
 #include "compiler/compiler.h"
 #include "internal/status_macros.h"
+#include "optimizer/optimizer_expr_factory.h"
 #include "policy/cel_policy.h"
 #include "policy/cel_policy_parse_result.h"
 #include "policy/cel_policy_validation_result.h"
 #include "policy/internal/issue_reporter.h"
-#include "policy/internal/optimizer_expr_factory.h"
 #include "google/protobuf/arena.h"
 
 namespace cel {

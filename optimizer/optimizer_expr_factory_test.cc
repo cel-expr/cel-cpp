@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "policy/internal/optimizer_expr_factory.h"
+#include "optimizer/optimizer_expr_factory.h"
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -22,7 +24,6 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "common/ast.h"
 #include "common/ast_proto.h"
@@ -586,6 +587,339 @@ TEST(OptimizerExprFactory, PruneMetadataSingle) {
             factory.ast().source_info().macro_calls().end());
   EXPECT_NE(factory.ast().source_info().macro_calls().find(2),
             factory.ast().source_info().macro_calls().end());
+}
+
+TEST(OptimizerExprFactory, SeedsNextIdPastMaxIdInBasis) {
+  Ast ast;
+  ast.mutable_root_expr().set_id(5);
+  ast.mutable_source_info().mutable_positions()[10] = 42;
+  ast.mutable_type_map()[12] = TypeSpec(PrimitiveType::kBool);
+  ast.mutable_reference_map()[15] = Reference("x", {}, Constant());
+
+  TestOptimizerExprFactory factory(std::move(ast));
+  EXPECT_EQ(factory.ast().root_expr().id(), 5);
+  EXPECT_EQ(factory.NextId(), 16);
+  EXPECT_FALSE(factory.id_overflow());
+  EXPECT_FALSE(factory.node_budget_exceeded());
+
+  SourceInfo to_merge;
+  to_merge.mutable_positions()[16] = 100;
+  factory.MergeSourceInfo(to_merge);
+
+  Ast result = std::move(factory.mutable_ast());
+  EXPECT_EQ(result.root_expr().id(), 5);
+  EXPECT_EQ(result.source_info().positions().at(16), 100);
+}
+
+TEST(OptimizerExprFactory, SeedsNextIdPastMaxIdInPositions) {
+  Ast ast;
+  ast.mutable_root_expr().set_id(3);
+  ast.mutable_source_info().mutable_positions()[20] = 42;
+
+  TestOptimizerExprFactory factory(std::move(ast));
+  EXPECT_EQ(factory.NextId(), 21);
+}
+
+TEST(OptimizerExprFactory, SeedsNextIdPastMaxIdInMetadataMaps) {
+  Ast macro_ast;
+  macro_ast.mutable_root_expr().set_id(3);
+  macro_ast.mutable_source_info().mutable_macro_calls()[20] = Expr();
+  TestOptimizerExprFactory macro_factory(std::move(macro_ast));
+  EXPECT_EQ(macro_factory.NextId(), 21);
+
+  Ast typed_ast;
+  typed_ast.mutable_root_expr().set_id(3);
+  typed_ast.mutable_type_map()[30] = TypeSpec(PrimitiveType::kBool);
+  TestOptimizerExprFactory type_factory(std::move(typed_ast));
+  EXPECT_EQ(type_factory.NextId(), 31);
+
+  Ast ref_ast;
+  ref_ast.mutable_root_expr().set_id(3);
+  ref_ast.mutable_reference_map()[40] = Reference("x", {}, Constant());
+  TestOptimizerExprFactory ref_factory(std::move(ref_ast));
+  EXPECT_EQ(ref_factory.NextId(), 41);
+}
+
+TEST(OptimizerExprFactory, SeedsNextIdPastMaxIdInStructFieldAndMapEntry) {
+  TestOptimizerExprFactory scratch;
+  std::vector<StructExprField> fields;
+  fields.push_back(scratch.NewStructField(30, "a", scratch.NewIdent(2, "x")));
+  TestOptimizerExprFactory struct_factory(
+      Ast(scratch.NewStruct(1, "Msg", std::move(fields)), SourceInfo()));
+  EXPECT_EQ(struct_factory.NextId(), 31);
+
+  std::vector<MapExprEntry> entries;
+  entries.push_back(scratch.NewMapEntry(40, scratch.NewIdent(2, "k"),
+                                        scratch.NewIdent(3, "v")));
+  TestOptimizerExprFactory map_factory(
+      Ast(scratch.NewMap(1, std::move(entries)), SourceInfo()));
+  EXPECT_EQ(map_factory.NextId(), 41);
+}
+
+TEST(OptimizerExprFactory, RemapSourceInfoSaturatesPositions) {
+  TestOptimizerExprFactory factory{Ast()};
+  Expr orig = factory.NewIdent("foo");
+  Expr copied = factory.Copy(orig);
+
+  SourceInfo info;
+  info.mutable_positions()[orig.id()] = std::numeric_limits<int32_t>::max();
+
+  SourceInfo remapped = factory.RemapSourceInfo(info, 10);
+  EXPECT_EQ(remapped.positions().at(copied.id()),
+            std::numeric_limits<int32_t>::max());
+}
+
+TEST(OptimizerExprFactory, RecordReplacementIgnoresUnsetId) {
+  TestOptimizerExprFactory factory{Ast()};
+  SourceInfo info;
+  // Parsers store macro calls with an unset (0) ID on the root call.
+  info.mutable_macro_calls()[5] =
+      factory.NewCall(0, "has", std::vector<Expr>{factory.NewIdent(6, "x")});
+  info.mutable_positions()[0] = 7;
+
+  factory.RecordReplacement(info, 0, factory.NewIdent(9, "y"));
+
+  EXPECT_TRUE(info.macro_calls().at(5).has_call_expr());
+  EXPECT_TRUE(info.positions().contains(0));
+}
+
+TEST(OptimizerExprFactory, SeedsNextIdPastMaxIdInMacroCalls) {
+  TestOptimizerExprFactory scratch;
+  Ast ast;
+  ast.mutable_root_expr().set_id(3);
+  // The largest ID appears only inside a `macro_calls` expression.
+  ast.mutable_source_info().mutable_macro_calls()[3] =
+      scratch.NewCall(4, "has", std::vector<Expr>{scratch.NewIdent(50, "x")});
+
+  TestOptimizerExprFactory factory(std::move(ast));
+  EXPECT_EQ(factory.NextId(), 51);
+}
+
+TEST(OptimizerExprFactory, NodeBudgetExceeded) {
+  Ast ast;
+  ast.mutable_root_expr().set_id(2);
+  TestOptimizerExprFactory factory(std::move(ast), /*max_ast_node_count=*/2);
+  EXPECT_EQ(factory.NextId(), 3);
+  EXPECT_FALSE(factory.node_budget_exceeded());
+  EXPECT_EQ(factory.NextId(), 4);
+  EXPECT_FALSE(factory.node_budget_exceeded());
+  EXPECT_EQ(factory.NextId(), 5);
+  EXPECT_TRUE(factory.node_budget_exceeded());
+}
+
+TEST(OptimizerExprFactory, NodeBudgetDisabledWhenZero) {
+  TestOptimizerExprFactory factory(Ast(), /*max_ast_node_count=*/0);
+  for (int i = 0; i < 100; ++i) {
+    (void)factory.NextId();
+  }
+  EXPECT_FALSE(factory.node_budget_exceeded());
+  EXPECT_FALSE(factory.id_overflow());
+}
+
+TEST(OptimizerExprFactory, IdOverflowDetection) {
+  constexpr ExprId kMaxId = std::numeric_limits<ExprId>::max();
+
+  Ast near_max_ast;
+  near_max_ast.mutable_root_expr().set_id(kMaxId - 2);
+  TestOptimizerExprFactory factory(std::move(near_max_ast));
+  EXPECT_FALSE(factory.id_overflow());
+  EXPECT_EQ(factory.NextId(), kMaxId - 1);
+  EXPECT_FALSE(factory.id_overflow());
+  EXPECT_EQ(factory.NextId(), kMaxId);
+  EXPECT_TRUE(factory.id_overflow());
+  // Saturates without wrapping.
+  EXPECT_EQ(factory.NextId(), kMaxId);
+  EXPECT_TRUE(factory.id_overflow());
+
+  Ast at_max_ast;
+  at_max_ast.mutable_root_expr().set_id(kMaxId);
+  TestOptimizerExprFactory overflow_factory(std::move(at_max_ast));
+  EXPECT_TRUE(overflow_factory.id_overflow());
+}
+
+TEST(OptimizerExprFactory, CloneSubtreeAssignsFreshNonCollidingIds) {
+  TestOptimizerExprFactory factory;
+  // Build a subtree with id == 0 on nodes, struct fields, and map entries.
+  std::vector<StructExprField> fields;
+  fields.push_back(factory.NewStructField(0, "f", factory.NewIdent(0, "a")));
+  Expr struct_expr = factory.NewStruct(0, "MyMsg", std::move(fields));
+
+  std::vector<MapExprEntry> entries;
+  entries.push_back(factory.NewMapEntry(0, factory.NewStringConst("k"),
+                                        std::move(struct_expr)));
+  Expr map_expr = factory.NewMap(0, std::move(entries));
+
+  Expr clone1 = factory.CloneSubtree(map_expr);
+  Expr clone2 = factory.CloneSubtree(map_expr);
+
+  EXPECT_NE(clone1.id(), 0);
+  EXPECT_NE(clone2.id(), 0);
+  EXPECT_NE(clone1.id(), clone2.id());
+
+  const MapExprEntry& entry1 = clone1.map_expr().entries()[0];
+  const MapExprEntry& entry2 = clone2.map_expr().entries()[0];
+  EXPECT_NE(entry1.id(), 0);
+  EXPECT_NE(entry2.id(), 0);
+  EXPECT_NE(entry1.id(), entry2.id());
+  EXPECT_NE(entry1.key().id(), entry2.key().id());
+  EXPECT_NE(entry1.value().id(), entry2.value().id());
+
+  const StructExprField& field1 = entry1.value().struct_expr().fields()[0];
+  const StructExprField& field2 = entry2.value().struct_expr().fields()[0];
+  EXPECT_NE(field1.id(), 0);
+  EXPECT_NE(field2.id(), 0);
+  EXPECT_NE(field1.id(), field2.id());
+  EXPECT_NE(field1.value().id(), field2.value().id());
+}
+
+TEST(OptimizerExprFactory, CloneSubtreeClonesMacroCallsAndPositions) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                       CreateTestCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       compiler->Compile("[1].exists(x, x > 0)"));
+  ASSERT_TRUE(result.IsValid());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> compiled, result.ReleaseAst());
+
+  OptimizerExprFactory factory(std::move(*compiled));
+  const Ast& ast = factory.ast();
+  ExprId orig_id = ast.root_expr().id();
+  ASSERT_TRUE(ast.source_info().macro_calls().contains(orig_id));
+
+  // Verify a macro-only node inside macro_calls (the loop variable ident `x` in
+  // `[1].exists(x, x > 0)`) has a position that is also cloned.
+  const Expr& orig_macro = ast.source_info().macro_calls().at(orig_id);
+  ASSERT_TRUE(orig_macro.has_call_expr());
+  ASSERT_GE(orig_macro.call_expr().args().size(), 1);
+  ExprId macro_only_id = orig_macro.call_expr().args()[0].id();
+  ASSERT_TRUE(ast.source_info().positions().contains(macro_only_id));
+  int32_t macro_only_pos = ast.source_info().positions().at(macro_only_id);
+
+  Expr cloned = factory.CloneSubtree(ast.root_expr());
+  EXPECT_NE(cloned.id(), orig_id);
+  ASSERT_TRUE(ast.source_info().macro_calls().contains(cloned.id()));
+  EXPECT_TRUE(ast.source_info().positions().contains(cloned.id()));
+
+  const Expr& cloned_macro = ast.source_info().macro_calls().at(cloned.id());
+  ASSERT_TRUE(cloned_macro.has_call_expr());
+  ASSERT_GE(cloned_macro.call_expr().args().size(), 1);
+  ExprId cloned_macro_only_id = cloned_macro.call_expr().args()[0].id();
+  EXPECT_NE(cloned_macro_only_id, macro_only_id);
+  ASSERT_TRUE(ast.source_info().positions().contains(cloned_macro_only_id));
+  EXPECT_EQ(ast.source_info().positions().at(cloned_macro_only_id),
+            macro_only_pos);
+}
+
+TEST(OptimizerExprFactory, RemapSourceInfoPreservesExtensions) {
+  TestOptimizerExprFactory factory;
+  Expr orig = factory.NewIdent("x");
+  (void)factory.Copy(orig);
+
+  SourceInfo info;
+  info.mutable_positions()[orig.id()] = 5;
+  info.mutable_extensions().push_back(
+      ExtensionSpec("cel_block", std::make_unique<ExtensionSpec::Version>(1, 0),
+                    {ExtensionSpec::Component::kRuntime}));
+
+  SourceInfo remapped = factory.RemapSourceInfo(info, 3);
+  ASSERT_THAT(remapped.extensions(), SizeIs(1));
+  EXPECT_EQ(remapped.extensions()[0].id(), "cel_block");
+  EXPECT_EQ(remapped.extensions()[0].version().major(), 1);
+}
+
+TEST(OptimizerExprFactory, CopyAstSubtreeMergesMetadataTypesAndReferences) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler,
+                       CreateTestCompiler());
+  ASSERT_OK_AND_ASSIGN(ValidationResult src_result,
+                       compiler->Compile("[1].exists(x, x > 0)"));
+  ASSERT_TRUE(src_result.IsValid());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> src_ast, src_result.ReleaseAst());
+  src_ast->mutable_source_info().mutable_extensions().push_back(
+      ExtensionSpec("test_ext", std::make_unique<ExtensionSpec::Version>(1, 0),
+                    {ExtensionSpec::Component::kRuntime}));
+
+  Ast basis;
+  basis.mutable_root_expr().set_id(100);
+  OptimizerExprFactory factory(std::move(basis));
+  Ast& target_ast = factory.mutable_ast();
+
+  Expr copied = factory.CopyAstSubtree(*src_ast, target_ast, /*offset=*/10);
+  EXPECT_GT(copied.id(), 100);
+  EXPECT_TRUE(target_ast.source_info().macro_calls().contains(copied.id()));
+  EXPECT_TRUE(target_ast.source_info().positions().contains(copied.id()));
+  EXPECT_EQ(
+      target_ast.source_info().positions().at(copied.id()),
+      src_ast->source_info().positions().at(src_ast->root_expr().id()) + 10);
+  ASSERT_THAT(target_ast.source_info().extensions(), SizeIs(1));
+  EXPECT_EQ(target_ast.source_info().extensions()[0].id(), "test_ext");
+  EXPECT_TRUE(target_ast.type_map().contains(copied.id()));
+  EXPECT_FALSE(target_ast.reference_map().empty());
+
+  // Second CopyAstSubtree produces disjoint IDs and deduplicates extensions.
+  Expr copied2 = factory.CopyAstSubtree(*src_ast, target_ast, /*offset=*/20);
+  EXPECT_NE(copied2.id(), copied.id());
+  EXPECT_THAT(target_ast.source_info().extensions(), SizeIs(1));
+
+  // Self-aliasing CopyAstSubtree (source_ast == target_ast) is safe.
+  Expr self_copied = factory.CopyAstSubtree(target_ast, target_ast);
+  EXPECT_NE(self_copied.id(), target_ast.root_expr().id());
+}
+
+TEST(OptimizerExprFactory, ExplicitSourceInfoOverloads) {
+  TestOptimizerExprFactory factory;
+  SourceInfo target_info;
+  target_info.mutable_positions()[1] = 10;
+  target_info.mutable_macro_calls()[1] =
+      factory.NewCall("has", factory.NewIdent(1, "x"));
+  target_info.mutable_macro_calls()[2] =
+      factory.NewCall("outer", factory.NewUnspecified(1));
+
+  // keep_metadata = true preserves positions[1] and macro_calls[1] while
+  // updating outer macro reference.
+  Expr idx = factory.NewBlockIndexIdent(0);
+  factory.RecordReplacement(target_info, 1, idx, /*keep_metadata=*/true);
+  EXPECT_TRUE(target_info.positions().contains(1));
+  EXPECT_TRUE(target_info.macro_calls().contains(1));
+  EXPECT_EQ(target_info.macro_calls().at(2).call_expr().args()[0].id(),
+            idx.id());
+
+  // keep_metadata = false prunes metadata and expands UnspecifiedExpr hole.
+  SourceInfo target_info2;
+  target_info2.mutable_positions()[1] = 10;
+  target_info2.mutable_macro_calls()[1] =
+      factory.NewCall("has", factory.NewIdent(1, "x"));
+  target_info2.mutable_macro_calls()[2] =
+      factory.NewCall("outer", factory.NewUnspecified(1));
+  Expr replacement =
+      factory.NewCall("_!=_", factory.NewIdent("x"), factory.NewNullConst());
+  factory.RecordReplacement(target_info2, 1, replacement,
+                            /*keep_metadata=*/false);
+  EXPECT_FALSE(target_info2.positions().contains(1));
+  EXPECT_FALSE(target_info2.macro_calls().contains(1));
+  EXPECT_EQ(target_info2.macro_calls().at(2).call_expr().args()[0],
+            replacement);
+
+  // Explicit MergeSourceInfo does not mutate factory's own AST.
+  SourceInfo external_info;
+  SourceInfo incoming;
+  incoming.mutable_positions()[7] = 77;
+  factory.MergeSourceInfo(external_info, incoming);
+  EXPECT_EQ(external_info.positions().at(7), 77);
+  EXPECT_FALSE(factory.ast().source_info().positions().contains(7));
+}
+
+TEST(OptimizerExprFactory, NewBlockAndIndexIdent) {
+  OptimizerExprFactory factory;
+  std::vector<ListExprElement> bindings;
+  bindings.push_back(factory.NewListElement(factory.NewIntConst(42)));
+  Expr block =
+      factory.NewBlock(std::move(bindings), factory.NewBlockIndexIdent(0));
+  ASSERT_TRUE(block.has_call_expr());
+  EXPECT_EQ(block.call_expr().function(), "cel.@block");
+  ASSERT_THAT(block.call_expr().args(), SizeIs(2));
+  ASSERT_TRUE(block.call_expr().args()[0].has_list_expr());
+  ASSERT_THAT(block.call_expr().args()[0].list_expr().elements(), SizeIs(1));
+  ASSERT_TRUE(block.call_expr().args()[1].has_ident_expr());
+  EXPECT_EQ(block.call_expr().args()[1].ident_expr().name(), "@index0");
 }
 
 }  // namespace

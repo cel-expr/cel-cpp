@@ -12,24 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "policy/internal/optimizer_expr_factory.h"
+#include "optimizer/optimizer_expr_factory.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
 #include "common/ast.h"
 #include "common/ast_rewrite.h"
 #include "common/ast_traverse.h"
 #include "common/ast_visitor_base.h"
-#include "common/constant.h"
 #include "common/expr.h"
 #include "common/expr_factory.h"
 #include "common/source.h"
@@ -37,6 +40,8 @@
 namespace cel {
 
 namespace {
+
+constexpr absl::string_view kCelBlock = "cel.@block";
 
 class MaxIdVisitor final : public AstVisitorBase {
  public:
@@ -78,6 +83,12 @@ ExprId GetMaxId(const Ast& ast) {
   for (const auto& [id, expr] : ast.source_info().macro_calls()) {
     max_id = std::max(max_id, id);
     max_id = std::max(max_id, GetMaxId(expr));
+  }
+  for (const auto& [id, _] : ast.type_map()) {
+    max_id = std::max(max_id, id);
+  }
+  for (const auto& [id, _] : ast.reference_map()) {
+    max_id = std::max(max_id, id);
   }
   return max_id;
 }
@@ -173,10 +184,18 @@ class IdRewriter : public AstRewriterBase {
 
 }  // namespace
 
-OptimizerExprFactory::OptimizerExprFactory(Ast basis)
-    : ast_(std::move(basis)), next_id_(GetMaxId(ast_) + 1) {}
+OptimizerExprFactory::OptimizerExprFactory() = default;
 
-OptimizerExprFactory::OptimizerExprFactory() : next_id_(1) {}
+OptimizerExprFactory::OptimizerExprFactory(Ast basis, int max_ast_node_count)
+    : ast_(std::move(basis)), max_ast_node_count_(max_ast_node_count) {
+  ExprId max_id = GetMaxId(ast_);
+  if (max_id >= std::numeric_limits<ExprId>::max()) {
+    next_id_ = std::numeric_limits<ExprId>::max();
+    id_overflow_ = true;
+  } else {
+    next_id_ = std::max<ExprId>(max_id + 1, 1);
+  }
+}
 
 Expr OptimizerExprFactory::Copy(const Expr& expr) {
   Expr copied = expr;
@@ -190,21 +209,99 @@ ListExprElement OptimizerExprFactory::Copy(const ListExprElement& element) {
 }
 
 StructExprField OptimizerExprFactory::Copy(const StructExprField& field) {
-  auto field_id = CopyId(field.id());
-  auto field_value = Copy(field.value());
+  ExprId field_id = CopyId(field.id());
+  Expr field_value = Copy(field.value());
   return NewStructField(field_id, field.name(), std::move(field_value),
                         field.optional());
 }
 
 MapExprEntry OptimizerExprFactory::Copy(const MapExprEntry& entry) {
-  auto entry_id = CopyId(entry.id());
-  auto entry_key = Copy(entry.key());
-  auto entry_value = Copy(entry.value());
+  ExprId entry_id = CopyId(entry.id());
+  Expr entry_key = Copy(entry.key());
+  Expr entry_value = Copy(entry.value());
   return NewMapEntry(entry_id, std::move(entry_key), std::move(entry_value),
                      entry.optional());
 }
 
-ExprId OptimizerExprFactory::NextId() { return next_id_++; }
+Expr OptimizerExprFactory::CloneSubtree(const Expr& expr) {
+  StartCopyContext();
+  Expr cloned = expr;
+  IdRewriter rewriter([this](ExprId old_id) {
+    ExprId new_id = NextId();
+    if (old_id != 0) {
+      renumbers_.try_emplace(old_id, new_id);
+    }
+    return new_id;
+  });
+  AstRewrite(cloned, rewriter);
+
+  SourceInfo& source_info = ast_.mutable_source_info();
+  std::vector<std::pair<ExprId, ExprId>> macro_ids_to_clone;
+  for (const auto& [old_id, new_id] : renumbers_) {
+    if (source_info.macro_calls().find(old_id) !=
+        source_info.macro_calls().end()) {
+      macro_ids_to_clone.push_back({old_id, new_id});
+    }
+  }
+  // Sort by old_id for deterministic ExprId allocation when cloning macro
+  // expressions, and clone macro_calls before positions so macro-only node IDs
+  // added to `renumbers_` also receive cloned positions.
+  absl::c_sort(macro_ids_to_clone);
+  for (const auto& [old_id, new_id] : macro_ids_to_clone) {
+    Expr macro_copy = Copy(source_info.macro_calls().at(old_id));
+    source_info.mutable_macro_calls().try_emplace(new_id,
+                                                  std::move(macro_copy));
+  }
+  std::vector<std::pair<ExprId, int32_t>> positions_to_clone;
+  for (const auto& [old_id, new_id] : renumbers_) {
+    if (auto pos_it = source_info.positions().find(old_id);
+        pos_it != source_info.positions().end()) {
+      positions_to_clone.push_back({new_id, pos_it->second});
+    }
+  }
+  for (const auto& [new_id, pos] : positions_to_clone) {
+    source_info.mutable_positions().try_emplace(new_id, pos);
+  }
+  return cloned;
+}
+
+Expr OptimizerExprFactory::CopyAstSubtree(const Ast& source_ast,
+                                          Ast& target_ast,
+                                          SourcePosition offset) {
+  StartCopyContext();
+  Expr copied = Copy(source_ast.root_expr());
+  SourceInfo remapped_info = RemapSourceInfo(source_ast.source_info(), offset);
+  MergeSourceInfo(target_ast.mutable_source_info(), remapped_info);
+
+  for (const auto& [old_id, new_id] : renumbers_) {
+    if (auto type_it = source_ast.type_map().find(old_id);
+        type_it != source_ast.type_map().end()) {
+      TypeSpec type_copy = type_it->second;
+      target_ast.mutable_type_map()[new_id] = std::move(type_copy);
+    }
+    if (auto ref_it = source_ast.reference_map().find(old_id);
+        ref_it != source_ast.reference_map().end()) {
+      Reference ref_copy = ref_it->second;
+      target_ast.mutable_reference_map()[new_id] = std::move(ref_copy);
+    }
+  }
+  return copied;
+}
+
+ExprId OptimizerExprFactory::NextId() {
+  if (max_ast_node_count_ > 0) {
+    if (allocated_node_count_ >= max_ast_node_count_) {
+      node_budget_exceeded_ = true;
+    } else {
+      ++allocated_node_count_;
+    }
+  }
+  if (next_id_ == std::numeric_limits<ExprId>::max()) {
+    id_overflow_ = true;
+    return next_id_;
+  }
+  return next_id_++;
+}
 
 ExprId OptimizerExprFactory::CopyId(ExprId id) {
   if (id == 0) {
@@ -232,16 +329,26 @@ SourceInfo OptimizerExprFactory::RemapSourceInfo(const SourceInfo& info,
 
   for (const auto& [old_id, new_id] : renumbers_) {
     if (auto it = info.positions().find(old_id); it != info.positions().end()) {
-      out.mutable_positions()[new_id] = it->second + offset;
+      // Saturate rather than overflow on out-of-range positions.
+      int64_t position = static_cast<int64_t>(it->second) + offset;
+      out.mutable_positions()[new_id] =
+          static_cast<SourcePosition>(std::clamp<int64_t>(
+              position, std::numeric_limits<SourcePosition>::min(),
+              std::numeric_limits<SourcePosition>::max()));
     }
   }
+
+  out.mutable_extensions() = info.extensions();
 
   return out;
 }
 
 void OptimizerExprFactory::MergeSourceInfo(const SourceInfo& info) {
-  auto& target_info = ast_.mutable_source_info();
+  MergeSourceInfo(ast_.mutable_source_info(), info);
+}
 
+void OptimizerExprFactory::MergeSourceInfo(SourceInfo& target_info,
+                                           const SourceInfo& info) {
   for (const auto& [id, pos] : info.positions()) {
     auto [it, inserted] = target_info.mutable_positions().insert({id, pos});
     if (!inserted) {
@@ -269,20 +376,41 @@ void OptimizerExprFactory::MergeSourceInfo(const SourceInfo& info) {
 
 void OptimizerExprFactory::RecordReplacement(ExprId id, const Expr& replacement,
                                              bool keep_metadata) {
-  auto& source_info = ast_.mutable_source_info();
+  RecordReplacement(ast_.mutable_source_info(), id, replacement, keep_metadata);
+}
+
+void OptimizerExprFactory::RecordReplacement(SourceInfo& target_info, ExprId id,
+                                             const Expr& replacement,
+                                             bool keep_metadata) {
+  if (id == 0) {
+    // Unset ID; it would also match the root of parser-generated macro calls.
+    return;
+  }
   if (!keep_metadata) {
-    PruneMetadata(id);
+    PruneMetadata(target_info, id);
   }
 
-  for (auto& [macro_id, macro_expr] : source_info.mutable_macro_calls()) {
-    ReplaceSubExpr(macro_expr, id, replacement, source_info);
+  for (auto& [macro_id, macro_expr] : target_info.mutable_macro_calls()) {
+    ReplaceSubExpr(macro_expr, id, replacement, target_info);
   }
 }
 
 void OptimizerExprFactory::PruneMetadata(ExprId id) {
-  SourceInfo& source_info = ast_.mutable_source_info();
-  source_info.mutable_positions().erase(id);
-  source_info.mutable_macro_calls().erase(id);
+  PruneMetadata(ast_.mutable_source_info(), id);
+}
+
+void OptimizerExprFactory::PruneMetadata(SourceInfo& target_info, ExprId id) {
+  target_info.mutable_positions().erase(id);
+  target_info.mutable_macro_calls().erase(id);
+}
+
+Expr OptimizerExprFactory::NewBlock(std::vector<ListExprElement> bindings,
+                                    Expr expr) {
+  return NewCall(kCelBlock, NewList(std::move(bindings)), std::move(expr));
+}
+
+Expr OptimizerExprFactory::NewBlockIndexIdent(size_t index) {
+  return NewIdent(absl::StrCat("@index", index));
 }
 
 Expr OptimizerExprFactory::ReportError(absl::string_view message) {
@@ -331,7 +459,7 @@ Expr OptimizerExprFactory::NewBytesConst(absl::string_view value) {
   return NewBytesConst(NextId(), value);
 }
 
-Expr OptimizerExprFactory::NewBytesConst(const char* value) {
+Expr OptimizerExprFactory::NewBytesConst(const char* absl_nullable value) {
   return NewBytesConst(NextId(), value);
 }
 
@@ -343,7 +471,7 @@ Expr OptimizerExprFactory::NewStringConst(absl::string_view value) {
   return NewStringConst(NextId(), value);
 }
 
-Expr OptimizerExprFactory::NewStringConst(const char* value) {
+Expr OptimizerExprFactory::NewStringConst(const char* absl_nullable value) {
   return NewStringConst(NextId(), value);
 }
 

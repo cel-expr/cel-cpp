@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_CEL_CPP_POLICY_INTERNAL_OPTIMIZER_EXPR_FACTORY_H_
-#define THIRD_PARTY_CEL_CPP_POLICY_INTERNAL_OPTIMIZER_EXPR_FACTORY_H_
+#ifndef THIRD_PARTY_CEL_CPP_OPTIMIZER_OPTIMIZER_EXPR_FACTORY_H_
+#define THIRD_PARTY_CEL_CPP_OPTIMIZER_OPTIMIZER_EXPR_FACTORY_H_
 
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -36,9 +36,9 @@ namespace cel {
 class ParserMacroExprFactory;
 class TestOptimizerExprFactory;
 
-// `OptimizerExprFactory` is a specialization of `ExprFactory` used for AST
-// optimization. It provides utilities for correcting metadata for modified
-// ASTs.
+// Specialization of `ExprFactory` used for AST optimization. Manages monotonic
+// ID allocation, node creation budget tracking, node construction, subtree
+// cloning, and metadata reconciliation.
 class OptimizerExprFactory : protected ExprFactory {
  public:
   struct Issue {
@@ -46,8 +46,18 @@ class OptimizerExprFactory : protected ExprFactory {
     std::string message;
   };
 
-  explicit OptimizerExprFactory(Ast basis);
+  // Constructs a factory owning an empty `Ast`.
   OptimizerExprFactory();
+
+  // Constructs a factory owning `basis`, allocating IDs past the maximum ID in
+  // `basis`. `max_ast_node_count <= 0` disables the node creation budget.
+  explicit OptimizerExprFactory(Ast basis, int max_ast_node_count = 0);
+
+  // Not copyable or movable (`ExprFactory` is neither).
+  OptimizerExprFactory(const OptimizerExprFactory&) = delete;
+  OptimizerExprFactory& operator=(const OptimizerExprFactory&) = delete;
+  OptimizerExprFactory(OptimizerExprFactory&&) = delete;
+  OptimizerExprFactory& operator=(OptimizerExprFactory&&) = delete;
 
  protected:
   using ExprFactory::IsArrayLike;
@@ -60,35 +70,58 @@ class OptimizerExprFactory : protected ExprFactory {
             std::disjunction_v<std::is_same<T, U>, std::is_same<T, U&&>>> {};
 
  public:
-  // Consume the current set of renumberings.
+  // Returns true if `ExprId` allocation saturated
+  // `std::numeric_limits<ExprId>::max()`.
+  bool id_overflow() const { return id_overflow_; }
+
+  // Returns true if node allocations exceeded `max_ast_node_count`.
+  bool node_budget_exceeded() const { return node_budget_exceeded_; }
+
+  // Consumes and clears the current `old_id -> new_id` renumbering map.
   absl::flat_hash_map<ExprId, ExprId> ConsumeRenumbers();
 
-  // Starts a new copy context. The current set of renumberings are cleared.
+  // Starts a new copy context, clearing the `old_id -> new_id` renumbering map.
   void StartCopyContext();
 
   const std::vector<Issue>& issues() const;
 
-  // Record that a node in the working AST was replaced. This is used to correct
-  // metadata referencing the old ID.
+  // Records that a node in the factory's AST (or `target_info`) was replaced,
+  // updating macro call and position metadata referencing `id`.
+  //
+  // When `keep_metadata` is false, erases `positions[id]` and `macro_calls[id]`
+  // and expands any `UnspecifiedExpr(id)` holes in enclosing `macro_calls`
+  // entries with `replacement`. When `keep_metadata` is true, preserves
+  // `positions[id]` and `macro_calls[id]` while updating enclosing
+  // `macro_calls` references to `id`.
   void RecordReplacement(ExprId id, const Expr& replacement,
                          bool keep_metadata = false);
+  void RecordReplacement(SourceInfo& target_info, ExprId id,
+                         const Expr& replacement, bool keep_metadata = false);
 
-  // Prunes metadata for the given ID from source info.
+  // Prunes position and macro call metadata for `id` from the factory's AST
+  // (or `target_info`).
   void PruneMetadata(ExprId id);
+  void PruneMetadata(SourceInfo& target_info, ExprId id);
 
-  // Makes a copy of source metadata that is remapped to new expr Ids using
-  // current renumberings. This is suitable for merging into the main source
-  // info.
+  // Makes a copy of `info` remapped to new ExprIds using current renumberings
+  // (including `positions` shifted by `offset`, `macro_calls`, and
+  // `extensions`).
   SourceInfo RemapSourceInfo(const SourceInfo& info, SourcePosition offset = 0);
 
-  // Merge a remapped SourceInfo into the current one.
+  // Merges a remapped `SourceInfo` into the factory's AST's `SourceInfo` (or
+  // `target_info`).
   void MergeSourceInfo(const SourceInfo& info);
+  void MergeSourceInfo(SourceInfo& target_info, const SourceInfo& info);
 
+  // The AST owned by this factory. Take the result out with
+  // `std::move(factory.mutable_ast())`; afterward the factory must only be
+  // destroyed.
   const Ast& ast() const;
   Ast& mutable_ast();
 
   absl::string_view AccuVarName();
 
+  // Copies `expr` using the current copy context's renumbering map.
   ABSL_MUST_USE_RESULT Expr Copy(const Expr& expr);
 
   ABSL_MUST_USE_RESULT ListExprElement Copy(const ListExprElement& element);
@@ -96,6 +129,26 @@ class OptimizerExprFactory : protected ExprFactory {
   ABSL_MUST_USE_RESULT StructExprField Copy(const StructExprField& field);
 
   ABSL_MUST_USE_RESULT MapExprEntry Copy(const MapExprEntry& entry);
+
+  // Clones `expr` in a fresh copy context, unconditionally assigning fresh
+  // non-colliding `ExprId`s to all nodes, struct fields, and map entries
+  // (including nodes with `id == 0`). If `expr` contains IDs present in the
+  // factory's AST's `SourceInfo` (`positions` / `macro_calls`), corresponding
+  // entries are cloned under the newly minted IDs.
+  //
+  // To copy a subtree from a different `Ast`, use `CopyAstSubtree` instead.
+  ABSL_MUST_USE_RESULT Expr CloneSubtree(const Expr& expr);
+
+  // Copies `source_ast.root_expr()` in a fresh copy context, remaps and merges
+  // `source_ast.source_info()` (shifted by `offset`, including `positions`,
+  // `macro_calls`, and `extensions`), `type_map()`, and `reference_map()` into
+  // `target_ast`.
+  //
+  // Precondition: `target_ast` is `mutable_ast()`, or an AST whose IDs are all
+  // below the factory's next allocated ID.
+  ABSL_MUST_USE_RESULT Expr CopyAstSubtree(const Ast& source_ast,
+                                           Ast& target_ast,
+                                           SourcePosition offset = 0);
 
   ABSL_MUST_USE_RESULT Expr NewUnspecified();
 
@@ -240,6 +293,14 @@ class OptimizerExprFactory : protected ExprFactory {
       AccuVar accu_var, AccuInit accu_init, LoopCondition loop_condition,
       LoopStep loop_step, Result result);
 
+  // Creates a `cel.@block([bindings...], expr)` call expression.
+  ABSL_MUST_USE_RESULT Expr NewBlock(std::vector<ListExprElement> bindings,
+                                     Expr expr);
+
+  // Creates an `@index<N>` identifier expression referencing a `cel.@block`
+  // slot.
+  ABSL_MUST_USE_RESULT Expr NewBlockIndexIdent(size_t index);
+
   ABSL_MUST_USE_RESULT Expr ReportError(absl::string_view message);
 
   // Reports an error at the id in the optimized AST.
@@ -285,6 +346,10 @@ class OptimizerExprFactory : protected ExprFactory {
   std::vector<Issue> issues_;
 
   ExprId next_id_ = 1;
+  int max_ast_node_count_ = 0;
+  int allocated_node_count_ = 0;
+  bool id_overflow_ = false;
+  bool node_budget_exceeded_ = false;
 };
 
 // Implementation details.
@@ -419,4 +484,4 @@ Expr OptimizerExprFactory::NewComprehension(
 
 }  // namespace cel
 
-#endif  // THIRD_PARTY_CEL_CPP_POLICY_INTERNAL_OPTIMIZER_EXPR_FACTORY_H_
+#endif  // THIRD_PARTY_CEL_CPP_OPTIMIZER_OPTIMIZER_EXPR_FACTORY_H_
