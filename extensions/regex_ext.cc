@@ -113,29 +113,33 @@ Value ExtractAll(int regex_max_program_size, const StringValue& target,
   }
 
   auto builder = NewListValueBuilder(arena);
-  absl::string_view temp_target = target_view;
+  size_t pos = 0;
 
   // Space for the full match (\0) and the first capture group (\1).
   absl::string_view submatches[2];
   const int group_to_extract = (group_count == 1) ? 1 : 0;
 
-  while (re2.Match(temp_target, 0, temp_target.length(), RE2::UNANCHORED,
+  while (pos <= target_view.length() &&
+         re2.Match(target_view, pos, target_view.length(), RE2::UNANCHORED,
                    submatches, group_count + 1)) {
     const absl::string_view& full_match = submatches[0];
     const absl::string_view& desired_capture = submatches[group_to_extract];
+    const size_t match_end =
+        static_cast<size_t>(full_match.data() - target_view.data()) +
+        full_match.length();
 
-    // Avoid infinite loops on zero-length matches
+    // Avoid infinite loops on zero-length matches.
     if (full_match.empty()) {
-      if (temp_target.empty()) {
+      if (match_end >= target_view.length()) {
         break;
       }
-      temp_target.remove_prefix(1);
+      pos = match_end + cel::internal::Utf8Decode(target_view.substr(match_end),
+                                                  /*code_point=*/nullptr);
       continue;
     }
 
     if (group_count == 1 && desired_capture.empty()) {
-      temp_target.remove_prefix(full_match.data() - temp_target.data() +
-                                full_match.length());
+      pos = match_end;
       continue;
     }
 
@@ -144,8 +148,7 @@ Value ExtractAll(int regex_max_program_size, const StringValue& target,
     if (!status.ok()) {
       return ErrorValue::From(status, arena);
     }
-    temp_target.remove_prefix(full_match.data() - temp_target.data() +
-                              full_match.length());
+    pos = match_end;
   }
 
   return std::move(*builder).Build();

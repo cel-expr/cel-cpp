@@ -300,6 +300,11 @@ std::vector<RegexExtTestCase> regexTestCases() {
        "regex.extractAll('abc', 'a|b*') == ['a','b']"},
       {EvaluationType::kBoolTrue,
        "regex.extractAll('abc', 'a|(b)|c*') == ['b']"},
+      {EvaluationType::kBoolTrue, "regex.extractAll('aa', '^a') == ['a']"},
+      {EvaluationType::kBoolTrue,
+       R"(regex.extractAll('hello', r'\b\w') == ['h'])"},
+      {EvaluationType::kBoolTrue, "regex.extractAll('a😀b', 'b*') == ['b']"},
+      {EvaluationType::kBoolTrue, "regex.extractAll('abc', '$') == []"},
 
       // Tests for replace Function
       {EvaluationType::kBoolTrue,
