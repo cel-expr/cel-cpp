@@ -25,6 +25,8 @@
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "common/ast.h"
 #include "common/expr.h"
@@ -41,11 +43,6 @@ class TestOptimizerExprFactory;
 // cloning, and metadata reconciliation.
 class OptimizerExprFactory : protected ExprFactory {
  public:
-  struct Issue {
-    ExprId location = 0;
-    std::string message;
-  };
-
   // Constructs a factory owning an empty `Ast`.
   OptimizerExprFactory();
 
@@ -83,8 +80,6 @@ class OptimizerExprFactory : protected ExprFactory {
   // Starts a new copy context, clearing the `old_id -> new_id` renumbering map.
   void StartCopyContext();
 
-  const std::vector<Issue>& issues() const;
-
   // Records that a node in the factory's AST (or `target_info`) was replaced,
   // updating macro call and position metadata referencing `id`.
   //
@@ -93,6 +88,11 @@ class OptimizerExprFactory : protected ExprFactory {
   // entries with `replacement`. When `keep_metadata` is true, preserves
   // `positions[id]` and `macro_calls[id]` while updating enclosing
   // `macro_calls` references to `id`.
+  //
+  // `replacement` may contain nodes that keep `id` (e.g. a replacement that
+  // wraps the original node); those nodes are left as is. Pass
+  // `keep_metadata = true` in that case, since the metadata for `id` still
+  // describes a live node.
   void RecordReplacement(ExprId id, const Expr& replacement,
                          bool keep_metadata = false);
   void RecordReplacement(SourceInfo& target_info, ExprId id,
@@ -109,9 +109,11 @@ class OptimizerExprFactory : protected ExprFactory {
   SourceInfo RemapSourceInfo(const SourceInfo& info, SourcePosition offset = 0);
 
   // Merges a remapped `SourceInfo` into the factory's AST's `SourceInfo` (or
-  // `target_info`).
-  void MergeSourceInfo(const SourceInfo& info);
-  void MergeSourceInfo(SourceInfo& target_info, const SourceInfo& info);
+  // `target_info`). Returns `InternalError` if an ID in `info` is already
+  // present in the target: the existing entry is kept, and entries that do not
+  // conflict (and extensions) are still merged.
+  absl::Status MergeSourceInfo(const SourceInfo& info);
+  absl::Status MergeSourceInfo(SourceInfo& target_info, const SourceInfo& info);
 
   // The AST owned by this factory. Take the result out with
   // `std::move(factory.mutable_ast())`; afterward the factory must only be
@@ -145,10 +147,12 @@ class OptimizerExprFactory : protected ExprFactory {
   // `target_ast`.
   //
   // Precondition: `target_ast` is `mutable_ast()`, or an AST whose IDs are all
-  // below the factory's next allocated ID.
-  ABSL_MUST_USE_RESULT Expr CopyAstSubtree(const Ast& source_ast,
-                                           Ast& target_ast,
-                                           SourcePosition offset = 0);
+  // below the factory's next allocated ID. Returns `InternalError` if the
+  // remapped `SourceInfo` conflicts with `target_ast` (see `MergeSourceInfo`);
+  // `target_ast` then holds partially merged `SourceInfo` and should be
+  // discarded.
+  absl::StatusOr<Expr> CopyAstSubtree(const Ast& source_ast, Ast& target_ast,
+                                      SourcePosition offset = 0);
 
   ABSL_MUST_USE_RESULT Expr NewUnspecified();
 
@@ -301,15 +305,6 @@ class OptimizerExprFactory : protected ExprFactory {
   // slot.
   ABSL_MUST_USE_RESULT Expr NewBlockIndexIdent(size_t index);
 
-  ABSL_MUST_USE_RESULT Expr ReportError(absl::string_view message);
-
-  // Reports an error at the id in the optimized AST.
-  ABSL_MUST_USE_RESULT Expr ReportErrorAt(const Expr& expr,
-                                          absl::string_view message);
-  // Reports an error at the mapped id of the copy of expr in the optimized AST.
-  ABSL_MUST_USE_RESULT Expr ReportErrorAtCopy(const Expr& expr,
-                                              absl::string_view message);
-
  protected:
   ABSL_MUST_USE_RESULT ExprId NextId();
 
@@ -343,7 +338,6 @@ class OptimizerExprFactory : protected ExprFactory {
  private:
   Ast ast_;
   absl::flat_hash_map<ExprId, ExprId> renumbers_;
-  std::vector<Issue> issues_;
 
   ExprId next_id_ = 1;
   int max_ast_node_count_ = 0;
