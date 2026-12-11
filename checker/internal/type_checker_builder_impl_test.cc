@@ -230,6 +230,43 @@ INSTANTIATE_TEST_SUITE_P(
                 MapTypeSpec(std::make_unique<TypeSpec>(PrimitiveType::kString),
                             std::make_unique<TypeSpec>(DynTypeSpec())))}));
 
+TEST(ContextDeclsTest, RepeatedEnumContextFieldWidensWithWrapperToInt) {
+  google::protobuf::Arena arena;
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  ASSERT_THAT(
+      builder.AddContextDeclaration("cel.expr.conformance.proto3.TestAllTypes"),
+      IsOk());
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl index_op,
+      MakeFunctionDecl(
+          "_[_]",
+          MakeOverloadDecl("index_list", TypeParamType("A"),
+                           ListType(&arena, TypeParamType("A")), IntType())));
+  ASSERT_THAT(builder.AddFunction(std::move(index_op)), IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> type_checker,
+                       builder.Build());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Ast> ast,
+      MakeTestParsedAst("[repeated_nested_enum[0], single_int64_wrapper]"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       type_checker->Check(std::move(ast), &arena));
+  ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_EQ(result.GetAst()->GetReturnType(),
+            TypeSpec(ListTypeSpec(std::make_unique<TypeSpec>(
+                PrimitiveTypeWrapper(PrimitiveType::kInt64)))));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> enum_ast,
+                       MakeTestParsedAst("repeated_nested_enum[0]"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult enum_result,
+                       type_checker->Check(std::move(enum_ast), &arena));
+  ASSERT_TRUE(enum_result.IsValid()) << enum_result.FormatError();
+  EXPECT_TRUE(enum_result.GetResolvedTypeMap()
+                  .at(enum_result.GetAst()->root_expr().id())
+                  .IsInt());
+}
+
 TEST(ContextDeclsWithProtoTypeMaskTest, FieldsInMaskAreVisibleFieldAccess) {
   TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
                                  {});

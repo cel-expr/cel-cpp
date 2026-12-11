@@ -57,6 +57,7 @@
 #include "testutil/baseline_tests.h"
 #include "testutil/test_macros.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
 #include "google/protobuf/message.h"
 #include "google/protobuf/text_format.h"
 
@@ -260,6 +261,12 @@ absl::Status RegisterMinimalBuiltins(google::protobuf::Arena* absl_nonnull arena
       "index",
       /*return_type=*/
       TypeParamType("A"), ListType(arena, TypeParamType("A")), IntType())));
+  CEL_RETURN_IF_ERROR(index_op.AddOverload(
+      MakeOverloadDecl("index_map",
+                       /*return_type=*/
+                       TypeParamType("B"),
+                       MapType(arena, TypeParamType("A"), TypeParamType("B")),
+                       TypeParamType("A"))));
 
   FunctionDecl to_int;
   to_int.set_name("int");
@@ -868,6 +875,20 @@ INSTANTIATE_TEST_SUITE_P(
                           "list(type(wrapper(int)))"},
         TypeDecayTestCase{"[type(test_msg.single_int64_wrapper), type(1)]",
                           "list(type(wrapper(int)))"},
+        TypeDecayTestCase{"[type(test_msg.repeated_nested_enum[0]), "
+                          "type(test_msg.single_int64_wrapper)]",
+                          "list(type(wrapper(int)))"},
+        TypeDecayTestCase{"[type(test_msg.single_int64_wrapper), "
+                          "type(test_msg.repeated_nested_enum[0])]",
+                          "list(type(wrapper(int)))"},
+        TypeDecayTestCase{
+            "[cel.expr.conformance.proto3.TestAllTypes.NestedEnum, "
+            "type(test_msg.single_int64_wrapper)]",
+            "list(type(wrapper(int)))"},
+        TypeDecayTestCase{
+            "[cel.expr.conformance.proto3.TestAllTypes.NestedEnum, "
+            "cel.expr.conformance.proto3.GlobalEnum]",
+            "list(type(int))"},
         TypeDecayTestCase{"[type([dyn(1)]), type([1])]",
                           "list(type(list(dyn)))"},
         TypeDecayTestCase{"[type([1]), type([dyn(1)])]",
@@ -2653,6 +2674,25 @@ TEST(AliasTest, AliasPreventsDisambiguation) {
   }
 }
 
+bool ContainsEnumType(const Type& type) {
+  if (type.IsEnum()) {
+    return true;
+  }
+  for (const Type& param : type.GetParameters()) {
+    if (ContainsEnumType(param)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ExpectNoResolvedEnumTypes(const ValidationResult& result) {
+  for (const auto& [id, type] : result.GetResolvedTypeMap()) {
+    EXPECT_FALSE(ContainsEnumType(type))
+        << "expr id " << id << " has enum type " << type.DebugString();
+  }
+}
+
 class GenericMessagesTest : public testing::TestWithParam<CheckedExprTestCase> {
 };
 
@@ -2671,8 +2711,10 @@ TEST_P(GenericMessagesTest, TypeChecksProto3Imports) {
   ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
 
   TypeCheckerImpl impl(std::move(env));
-  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(test_case.expr));
-  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                       MakeTestParsedAst(test_case.expr));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       impl.Check(std::move(ast), &arena));
 
   if (!test_case.error_substring.empty()) {
     EXPECT_THAT(result.GetIssues(),
@@ -2682,6 +2724,8 @@ TEST_P(GenericMessagesTest, TypeChecksProto3Imports) {
   }
 
   ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_THAT(result.GetIssues(), IsEmpty());
+  ExpectNoResolvedEnumTypes(result);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> checked_ast, result.ReleaseAst());
 
@@ -2704,8 +2748,10 @@ TEST_P(GenericMessagesTest, TypeChecksProto3Container) {
   ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
 
   TypeCheckerImpl impl(std::move(env));
-  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(test_case.expr));
-  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                       MakeTestParsedAst(test_case.expr));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       impl.Check(std::move(ast), &arena));
 
   if (!test_case.error_substring.empty()) {
     EXPECT_THAT(result.GetIssues(),
@@ -2715,6 +2761,8 @@ TEST_P(GenericMessagesTest, TypeChecksProto3Container) {
   }
 
   ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_THAT(result.GetIssues(), IsEmpty());
+  ExpectNoResolvedEnumTypes(result);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> checked_ast, result.ReleaseAst());
 
@@ -3265,6 +3313,55 @@ INSTANTIATE_TEST_SUITE_P(
                             .expected_result_type = AstType(ListTypeSpec(
                                 std::make_unique<AstType>(PrimitiveTypeWrapper(
                                     PrimitiveType::kInt64))))},
+        CheckedExprTestCase{.expr = "[test_msg.repeated_nested_enum[0], "
+                                    "test_msg.single_int64_wrapper]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{.expr = "[test_msg.single_int64_wrapper, "
+                                    "test_msg.repeated_nested_enum[0]]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{.expr = "[test_msg.repeated_nested_enum[0], "
+                                    "test_msg.single_int64_wrapper, null]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            .expr = "[test_msg.repeated_nested_enum, "
+                    "[test_msg.single_int64_wrapper]]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(
+                    ListTypeSpec(std::make_unique<AstType>(
+                        PrimitiveTypeWrapper(PrimitiveType::kInt64))))))},
+        CheckedExprTestCase{.expr = "true ? test_msg.repeated_nested_enum : "
+                                    "[test_msg.single_int64_wrapper]",
+                            .expected_result_type = AstType(ListTypeSpec(
+                                std::make_unique<AstType>(PrimitiveTypeWrapper(
+                                    PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            .expr = "{'a': test_msg.map_string_enum['a'], 'b': "
+                    "test_msg.single_int64_wrapper}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
+                            std::make_unique<AstType>(
+                                PrimitiveTypeWrapper(PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            .expr = "{'a': test_msg.map_string_enum.a, 'b': "
+                    "test_msg.single_int64_wrapper}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
+                            std::make_unique<AstType>(
+                                PrimitiveTypeWrapper(PrimitiveType::kInt64))))},
+        CheckedExprTestCase{
+            .expr = "[test_msg.map_string_enum, {'a': "
+                    "test_msg.single_int64_wrapper}]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MapTypeSpec(
+                    std::make_unique<AstType>(PrimitiveType::kString),
+                    std::make_unique<AstType>(
+                        PrimitiveTypeWrapper(PrimitiveType::kInt64))))))},
         CheckedExprTestCase{
             .expr = "[1, 2, test_msg.single_int64_wrapper, dyn(1)]",
             .expected_result_type = AstType(
@@ -3457,6 +3554,70 @@ INSTANTIATE_TEST_SUITE_P(
             .expr = "[test_msg.single_int64_wrapper,"
                     " test_msg.single_string_wrapper][0]",
             .expected_result_type = AstType(DynTypeSpec()),
+        }));
+
+INSTANTIATE_TEST_SUITE_P(
+    EnumResolution, GenericMessagesTest,
+    ::testing::Values(
+        CheckedExprTestCase{
+            .expr = "test_msg.repeated_nested_enum",
+            .expected_result_type = AstType(
+                ListTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64))),
+        },
+        CheckedExprTestCase{
+            .expr = "test_msg.repeated_nested_enum[0]",
+            .expected_result_type = AstType(PrimitiveType::kInt64),
+        },
+        CheckedExprTestCase{
+            .expr = "test_msg.map_string_enum",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kString),
+                            std::make_unique<AstType>(PrimitiveType::kInt64))),
+        },
+        CheckedExprTestCase{
+            .expr = "test_msg.map_string_enum.a",
+            .expected_result_type = AstType(PrimitiveType::kInt64),
+        },
+        CheckedExprTestCase{
+            .expr = "TestAllTypes.NestedEnum",
+            .expected_result_type =
+                AstType(std::make_unique<AstType>(PrimitiveType::kInt64)),
+        },
+        CheckedExprTestCase{
+            .expr = "TestAllTypes{repeated_nested_enum: []}",
+            .expected_result_type = AstType(
+                MessageTypeSpec("cel.expr.conformance.proto3.TestAllTypes")),
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, TestAllTypes{single_nested_enum: x})",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MessageTypeSpec(
+                    "cel.expr.conformance.proto3.TestAllTypes")))),
+        },
+        CheckedExprTestCase{
+            .expr = "{test_msg.repeated_nested_enum[0]: 'a'}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64),
+                            std::make_unique<AstType>(PrimitiveType::kString))),
+        },
+        CheckedExprTestCase{
+            .expr = "{test_msg.single_nested_enum: 'a'}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64),
+                            std::make_unique<AstType>(PrimitiveType::kString))),
+        },
+        CheckedExprTestCase{
+            .expr = "{test_msg.map_string_enum.a: 'a'}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64),
+                            std::make_unique<AstType>(PrimitiveType::kString))),
+        },
+        CheckedExprTestCase{
+            .expr = "[].map(x, x == 1 ? {x: 'a'} : {})",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(MapTypeSpec(
+                    std::make_unique<AstType>(PrimitiveType::kInt64),
+                    std::make_unique<AstType>(PrimitiveType::kString))))),
         }));
 
 class StrictNullAssignmentTest
@@ -3962,6 +4123,154 @@ INSTANTIATE_TEST_SUITE_P(
         NestedMapConditionsTestCase{"[{}].all(x0, %s)", 4},
         // The result is a list of `x0`: 64 nodes with 4 conditions.
         NestedMapConditionsTestCase{"[{}].map(x0, (%s) ? x0 : x0)", 4}));
+
+class DeclaredEnumTypesTest
+    : public testing::TestWithParam<CheckedExprTestCase> {};
+
+TEST_P(DeclaredEnumTypesTest, Check) {
+  const CheckedExprTestCase& test_case = GetParam();
+  google::protobuf::Arena arena;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_OK_AND_ASSIGN(ExpressionContainer container,
+                       MakeExpressionContainer("cel.expr.conformance.proto3"));
+  env.set_container(std::move(container));
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+
+  const google::protobuf::EnumDescriptor* nested_desc =
+      GetSharedTestingDescriptorPool()->FindEnumTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes.NestedEnum");
+  const google::protobuf::EnumDescriptor* global_desc =
+      GetSharedTestingDescriptorPool()->FindEnumTypeByName(
+          "cel.expr.conformance.proto3.GlobalEnum");
+  ASSERT_NE(nested_desc, nullptr);
+  ASSERT_NE(global_desc, nullptr);
+  Type nested_enum = EnumType(nested_desc);
+  Type global_enum = EnumType(global_desc);
+
+  ASSERT_TRUE(
+      env.InsertVariableIfAbsent(MakeVariableDecl("nested_enum", nested_enum)));
+  ASSERT_TRUE(
+      env.InsertVariableIfAbsent(MakeVariableDecl("global_enum", global_enum)));
+  ASSERT_TRUE(env.InsertVariableIfAbsent(
+      MakeVariableDecl("nested_enums", ListType(&arena, nested_enum))));
+  ASSERT_TRUE(env.InsertVariableIfAbsent(
+      MakeVariableDecl("global_enums", ListType(&arena, global_enum))));
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl fn_decl,
+      MakeFunctionDecl(
+          "takes_global",
+          MakeOverloadDecl("takes_global", global_enum, global_enum)));
+  ASSERT_TRUE(env.InsertFunctionIfAbsent(std::move(fn_decl)));
+
+  TypeCheckerImpl impl(std::move(env));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                       MakeTestParsedAst(test_case.expr));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       impl.Check(std::move(ast), &arena));
+  ASSERT_TRUE(result.IsValid())
+      << test_case.expr << ": " << result.FormatError();
+  EXPECT_THAT(result.GetIssues(), IsEmpty()) << test_case.expr;
+  ExpectNoResolvedEnumTypes(result);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> checked_ast, result.ReleaseAst());
+  EXPECT_THAT(checked_ast->type_map(),
+              Contains(Pair(checked_ast->root_expr().id(),
+                            Eq(test_case.expected_result_type))))
+      << cel::test::FormatBaselineAst(*checked_ast);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DeclaredEnumTypes, DeclaredEnumTypesTest,
+    ::testing::Values(
+        CheckedExprTestCase{
+            .expr = "{nested_enum: 'a'}",
+            .expected_result_type = AstType(
+                MapTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64),
+                            std::make_unique<AstType>(PrimitiveType::kString))),
+        },
+        CheckedExprTestCase{
+            .expr = "nested_enum == global_enum",
+            .expected_result_type = AstType(PrimitiveType::kBool),
+        },
+        CheckedExprTestCase{
+            .expr = "[nested_enum, global_enum]",
+            .expected_result_type = AstType(
+                ListTypeSpec(std::make_unique<AstType>(PrimitiveType::kInt64))),
+        },
+        CheckedExprTestCase{
+            .expr = "[nested_enums, global_enums]",
+            .expected_result_type =
+                AstType(ListTypeSpec(std::make_unique<AstType>(ListTypeSpec(
+                    std::make_unique<AstType>(PrimitiveType::kInt64))))),
+        },
+        CheckedExprTestCase{
+            .expr = "takes_global(nested_enum)",
+            .expected_result_type = AstType(PrimitiveType::kInt64),
+        }));
+
+TEST(TypeCheckerImplTest, ExpectedEnumTypeNormalizesInferredTypeToInt) {
+  google::protobuf::Arena arena;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  const google::protobuf::EnumDescriptor* nested_desc =
+      GetSharedTestingDescriptorPool()->FindEnumTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes.NestedEnum");
+  ASSERT_NE(nested_desc, nullptr);
+  env.set_expected_type(ListType(&arena, EnumType(nested_desc)));
+  TypeCheckerImpl impl(std::move(env));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, MakeTestParsedAst("[]"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       impl.Check(std::move(ast), &arena));
+  ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_THAT(result.GetIssues(), IsEmpty());
+  ExpectNoResolvedEnumTypes(result);
+  Type resolved =
+      result.GetResolvedTypeMap().at(result.GetAst()->root_expr().id());
+  ASSERT_TRUE(resolved.IsList());
+  EXPECT_TRUE(resolved.GetList().GetElement().IsInt());
+}
+
+TEST(TypeCheckerImplTest, BoundTypeVarInOptionalContainerLiteral) {
+  google::protobuf::Arena arena;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  ASSERT_TRUE(env.InsertVariableIfAbsent(
+      MakeVariableDecl("opt_int", OptionalType(&arena, IntType()))));
+  TypeCheckerImpl impl(std::move(env));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Ast> ast,
+        MakeTestParsedAst("[].map(x, x == opt_int ? [?x] : [])"));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                         impl.Check(std::move(ast), &arena));
+    ASSERT_TRUE(result.IsValid()) << result.FormatError();
+    EXPECT_THAT(result.GetIssues(), IsEmpty());
+    ExpectNoResolvedEnumTypes(result);
+    Type resolved =
+        result.GetResolvedTypeMap().at(result.GetAst()->root_expr().id());
+    ASSERT_TRUE(resolved.IsList());
+    ASSERT_TRUE(resolved.GetList().GetElement().IsList());
+    EXPECT_TRUE(resolved.GetList().GetElement().GetList().GetElement().IsInt());
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Ast> ast,
+        MakeTestParsedAst("[].map(x, x == opt_int ? {?'a': x} : {})"));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                         impl.Check(std::move(ast), &arena));
+    ASSERT_TRUE(result.IsValid()) << result.FormatError();
+    EXPECT_THAT(result.GetIssues(), IsEmpty());
+    ExpectNoResolvedEnumTypes(result);
+    Type resolved =
+        result.GetResolvedTypeMap().at(result.GetAst()->root_expr().id());
+    ASSERT_TRUE(resolved.IsList());
+    ASSERT_TRUE(resolved.GetList().GetElement().IsMap());
+    EXPECT_TRUE(resolved.GetList().GetElement().GetMap().GetKey().IsString());
+    EXPECT_TRUE(resolved.GetList().GetElement().GetMap().GetValue().IsInt());
+  }
+}
 
 }  // namespace
 }  // namespace checker_internal

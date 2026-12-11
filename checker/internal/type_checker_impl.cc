@@ -328,7 +328,7 @@ class ResolveVisitor : public AstVisitorBase {
   }
 
   void AssertExpectedType(const Expr& expr, const Type& expected_type) {
-    CheckAssignable(expr.id(), GetDeducedType(&expr), expected_type);
+    CheckAssignable(expr.id(), RawType(&expr), expected_type);
   }
 
  private:
@@ -488,7 +488,7 @@ class ResolveVisitor : public AstVisitorBase {
                                      absl::string_view resolved_name) {
     for (const auto& field : create_struct.fields()) {
       const Expr* value = &field.value();
-      Type value_type = GetDeducedType(value);
+      Type value_type = RawType(value);
 
       // Lookup message type by name to support WellKnownType creation.
       CEL_ASSIGN_OR_RETURN(
@@ -532,20 +532,17 @@ class ResolveVisitor : public AstVisitorBase {
     return absl::OkStatus();
   }
 
-  // Returns the type deduced for the operand of a field selection, with the
-  // current type parameter bindings applied.
-  //
-  // The type recorded for a reference to a variable may be a type parameter
-  // that was bound after the variable was declared (e.g. a comprehension
-  // variable over an empty list). The field is checked against the binding.
+  // Returns the deduced type of `expr`, with current type parameter bindings
+  // applied and enum types normalized to `int`. Use this when inspecting a
+  // subexpression's type directly.
   //
   // Returns nullopt if that type exceeds the type complexity limit. That is
-  // reported for the operand.
-  std::optional<Type> GetSelectOperandType(const Expr& operand) {
+  // reported for `expr`.
+  std::optional<Type> GetDeducedType(const Expr* expr) {
     std::optional<Type> type = inference_context_->FullySubstitute(
-        GetDeducedType(&operand), /*free_to_dyn=*/false);
+        RawType(expr), /*free_to_dyn=*/false);
     if (!type.has_value()) {
-      ReportTypeComplexityLimitExceeded(operand.id());
+      ReportTypeComplexityLimitExceeded(expr->id());
     }
     return type;
   }
@@ -554,23 +551,25 @@ class ResolveVisitor : public AstVisitorBase {
   // or nullopt (after reporting an issue) if the type does not support the
   // selection. Selecting from an error is dyn, without another issue.
   //
-  // `operand_type` must have the current type parameter bindings applied (see
-  // `GetSelectOperandType`).
+  // `operand_type` must have the current type parameter bindings applied and
+  // enum types normalized (see `GetDeducedType`).
   std::optional<Type> CheckFieldType(int64_t expr_id, const Type& operand_type,
                                      absl::string_view field_name);
 
   void HandleOptSelect(const Expr& expr);
   void HandleBlockIndex(const Expr* expr);
 
-  // Get the assigned type of the given subexpression. Should only be called if
-  // the given subexpression is expected to have already been checked.
+  // Get the raw type recorded for the given subexpression (without applying
+  // current type parameter bindings or normalizing enums). This is suitable
+  // for use with the inference context, but GetDeducedType should be used
+  // when inspecting a subexpression's type directly.
   //
   // If unknown, returns DynType as a placeholder and reports an error.
   // Whether or not the subexpression is valid for the checker configuration,
   // the type checker should have assigned a type (possibly ErrorType). If there
   // is no assigned type, the type checker failed to handle the subexpression
   // and should not attempt to continue type checking.
-  Type GetDeducedType(const Expr* expr) {
+  Type RawType(const Expr* expr) {
     auto iter = types_.find(expr);
     if (iter != types_.end()) {
       return iter->second;
@@ -595,7 +594,7 @@ class ResolveVisitor : public AstVisitorBase {
       auto iter = types_.find(&part);
       return iter != types_.end() ? iter->second : ErrorType();
     }
-    return GetDeducedType(&part);
+    return RawType(&part);
   }
 
   NamespaceGenerator namespace_generator_;
@@ -754,8 +753,11 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
   auto assignability_context = inference_context_->CreateAssignabilityContext();
   for (const auto& entry : map.entries()) {
     const Expr* key = &entry.key();
-    Type key_type = GetDeducedType(key);
-    if (!IsSupportedKeyType(key_type)) {
+    std::optional<Type> key_type = GetDeducedType(key);
+    if (!key_type.has_value()) {
+      return;
+    }
+    if (!IsSupportedKeyType(*key_type)) {
       // The Go type checker implementation can allow any type as a map key, but
       // per the spec this should be limited to the types listed in
       // IsSupportedKeyType.
@@ -763,7 +765,7 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
       // To match the Go implementation, we just warn here, but in the future
       // we should consider making this an error.
       std::optional<std::string> key_type_name =
-          FormatFinalizedType(key->id(), key_type);
+          FormatFinalizedType(key->id(), *key_type);
       if (!key_type_name.has_value()) {
         return;
       }
@@ -772,7 +774,7 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
           absl::StrCat("unsupported map key type: ", *key_type_name)));
     }
 
-    switch (assignability_context.IsAssignable(key_type, overall_key_type)) {
+    switch (assignability_context.IsAssignable(*key_type, overall_key_type)) {
       case Assignability::kAssignable:
         break;
       case Assignability::kNotAssignable:
@@ -791,15 +793,19 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
   assignability_context.Reset();
   for (const auto& entry : map.entries()) {
     const Expr* value = &entry.value();
-    Type value_type = GetDeducedType(value);
+    Type value_type = RawType(value);
     OptionalType opt_value_type;
     if (entry.optional()) {
-      if (value_type.IsOptional()) {
-        opt_value_type = value_type.GetOptional();
+      std::optional<Type> substituted = GetDeducedType(value);
+      if (!substituted.has_value()) {
+        return;
+      }
+      if (substituted->IsOptional()) {
+        opt_value_type = substituted->GetOptional();
         value_type = opt_value_type.GetParameter();
       } else {
-        ReportTypeMismatch(entry.value().id(), OptionalType(arena_, value_type),
-                           value_type);
+        ReportTypeMismatch(entry.value().id(),
+                           OptionalType(arena_, *substituted), *substituted);
         if (type_complexity_limit_exceeded_) {
           return;
         }
@@ -842,15 +848,19 @@ void ResolveVisitor::PostVisitList(const Expr& expr, const ListExpr& list) {
   auto assignability_context = inference_context_->CreateAssignabilityContext();
   for (const auto& element : list.elements()) {
     const Expr* value = &element.expr();
-    Type value_type = GetDeducedType(value);
+    Type value_type = RawType(value);
     OptionalType opt_value_type;
     if (element.optional()) {
-      if (value_type.IsOptional()) {
-        opt_value_type = value_type.GetOptional();
+      std::optional<Type> substituted = GetDeducedType(value);
+      if (!substituted.has_value()) {
+        return;
+      }
+      if (substituted->IsOptional()) {
+        opt_value_type = substituted->GetOptional();
         value_type = opt_value_type.GetParameter();
       } else {
         ReportTypeMismatch(element.expr().id(),
-                           OptionalType(arena_, value_type), value_type);
+                           OptionalType(arena_, *substituted), *substituted);
         if (type_complexity_limit_exceeded_) {
           return;
         }
@@ -1216,10 +1226,10 @@ void ResolveVisitor::ResolveFunctionOverloads(const Expr& expr,
   std::vector<Type> arg_types;
   arg_types.reserve(arg_count);
   if (is_receiver) {
-    arg_types.push_back(GetDeducedType(&expr.call_expr().target()));
+    arg_types.push_back(RawType(&expr.call_expr().target()));
   }
   for (int i = 0; i < expr.call_expr().args().size(); ++i) {
-    arg_types.push_back(GetDeducedType(&expr.call_expr().args()[i]));
+    arg_types.push_back(RawType(&expr.call_expr().args()[i]));
   }
 
   TypeInferenceContext::OverloadResolutionResult result =
@@ -1286,11 +1296,6 @@ const VariableDecl* absl_nullable ResolveVisitor::LookupGlobalIdentifier(
   }
 
   if (constant->has_value()) {
-    if (constant->value().type().kind() == TypeKind::kEnum) {
-      // Treat enum constant as just an int after resolving the reference.
-      // This preserves existing behavior in the other type checkers.
-      constant->value().set_type(IntType());
-    }
     return google::protobuf::Arena::Create<VariableDecl>(
         arena_, std::move(constant).value().value());
   }
@@ -1433,12 +1438,7 @@ std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
         ReportUndefinedField(id, field, struct_type.name());
         return std::nullopt;
       }
-      auto type = field_info->value().GetType();
-      if (type.kind() == TypeKind::kEnum) {
-        // Treat enum as just an int.
-        return IntType();
-      }
-      return type;
+      return field_info->value().GetType();
     }
 
     case TypeKind::kMap: {
@@ -1473,7 +1473,7 @@ std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
 void ResolveVisitor::ResolveSelectOperation(const Expr& expr,
                                             absl::string_view field,
                                             const Expr& operand) {
-  std::optional<Type> substituted_operand_type = GetSelectOperandType(operand);
+  std::optional<Type> substituted_operand_type = GetDeducedType(&operand);
   if (!substituted_operand_type.has_value()) {
     return;
   }
@@ -1521,7 +1521,7 @@ void ResolveVisitor::HandleOptSelect(const Expr& expr) {
     return;
   }
 
-  std::optional<Type> substituted_operand_type = GetSelectOperandType(*operand);
+  std::optional<Type> substituted_operand_type = GetDeducedType(operand);
   if (!substituted_operand_type.has_value()) {
     return;
   }
@@ -1575,9 +1575,8 @@ void ResolveVisitor::HandleBlockIndex(const Expr* expr) {
   std::optional<Type> type =
       use_polymorphic_bind_
           ? inference_context_->Generalize(
-                GetDeducedType(expr),
-                VisibleLocalVariableTypes(*current_scope_))
-          : inference_context_->FinalizeType(GetDeducedType(expr));
+                RawType(expr), VisibleLocalVariableTypes(*current_scope_))
+          : inference_context_->FinalizeType(RawType(expr));
   if (!type.has_value()) {
     ReportTypeComplexityLimitExceeded(expr->id());
     return;

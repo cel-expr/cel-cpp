@@ -281,6 +281,7 @@ cc_test(
         "//common:type",
         "//common:type_kind",
         "//internal:testing",
+        "//internal:testing_descriptor_pool",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:optional",

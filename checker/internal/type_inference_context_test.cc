@@ -27,7 +27,9 @@
 #include "common/type.h"
 #include "common/type_kind.h"
 #include "internal/testing.h"
+#include "internal/testing_descriptor_pool.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
 
 namespace cel::checker_internal {
 namespace {
@@ -2265,6 +2267,146 @@ TEST(TypeInferenceContextTest, InstantiateTypeParamsDeeplyNestedType) {
     instantiated = instantiated.GetList().GetElement();
   }
   EXPECT_THAT(instantiated, IsTypeKind(TypeKind::kTypeParam));
+}
+
+TEST(TypeInferenceContextTest, SubstitutionNormalizesEnumsToInt) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  const google::protobuf::EnumDescriptor* enum_desc =
+      cel::internal::GetSharedTestingDescriptorPool()->FindEnumTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes.NestedEnum");
+  ASSERT_NE(enum_desc, nullptr);
+  Type enum_type = EnumType(enum_desc);
+
+  for (const auto& [input, matcher] :
+       std::vector<std::pair<Type, testing::Matcher<Type>>>{
+           {enum_type, IsTypeKind(TypeKind::kInt)},
+           {ListType(&arena, enum_type),
+            IsListType(IsTypeKind(TypeKind::kInt))},
+           {MapType(&arena, StringType(), enum_type),
+            IsMapType(IsTypeKind(TypeKind::kString),
+                      IsTypeKind(TypeKind::kInt))},
+           {TypeType(&arena, enum_type),
+            IsTypeType(IsTypeKind(TypeKind::kInt))},
+       }) {
+    EXPECT_THAT(context.FullySubstitute(input).value(), matcher);
+    EXPECT_THAT(context.FinalizeType(input).value(), matcher);
+    EXPECT_THAT(context.Generalize(input).value(), matcher);
+    EXPECT_THAT(context.GeneralizeWithCanonicalNames(input).value(), matcher);
+  }
+
+  Type opt_enum = OptionalType(&arena, enum_type);
+  for (const Type& result : {
+           context.FullySubstitute(opt_enum).value(),
+           context.FinalizeType(opt_enum).value(),
+           context.Generalize(opt_enum).value(),
+           context.GeneralizeWithCanonicalNames(opt_enum).value(),
+       }) {
+    ASSERT_THAT(result, IsTypeKind(TypeKind::kOpaque));
+    EXPECT_EQ(result.GetOpaque().name(), "optional_type");
+    EXPECT_THAT(result.GetOpaque().GetParameters(),
+                ElementsAre(IsTypeKind(TypeKind::kInt)));
+  }
+
+  // Free type parameters are preserved alongside normalized enums.
+  Type free_var = context.InstantiateTypeParams(TypeParamType("K"));
+  Type map_with_var = MapType(&arena, free_var, enum_type);
+  EXPECT_THAT(context.FullySubstitute(map_with_var).value(),
+              IsMapType(IsTypeParam("T%1"), IsTypeKind(TypeKind::kInt)));
+  EXPECT_THAT(
+      context.FinalizeType(map_with_var).value(),
+      IsMapType(IsTypeKind(TypeKind::kDyn), IsTypeKind(TypeKind::kInt)));
+  EXPECT_THAT(context.Generalize(map_with_var).value(),
+              IsMapType(IsTypeParam("%G1"), IsTypeKind(TypeKind::kInt)));
+  EXPECT_THAT(context.GeneralizeWithCanonicalNames(map_with_var).value(),
+              IsMapType(IsTypeParam("T1"), IsTypeKind(TypeKind::kInt)));
+}
+
+TEST(TypeInferenceContextTest, EnumTypesBehaveIdenticallyToInt) {
+  google::protobuf::Arena arena;
+  const google::protobuf::EnumDescriptor* nested_enum_desc =
+      cel::internal::GetSharedTestingDescriptorPool()->FindEnumTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes.NestedEnum");
+  const google::protobuf::EnumDescriptor* global_enum_desc =
+      cel::internal::GetSharedTestingDescriptorPool()->FindEnumTypeByName(
+          "cel.expr.conformance.proto3.GlobalEnum");
+  ASSERT_NE(nested_enum_desc, nullptr);
+  ASSERT_NE(global_enum_desc, nullptr);
+  Type nested_enum = EnumType(nested_enum_desc);
+  Type global_enum = EnumType(global_enum_desc);
+
+  // Distinct enums and int are mutually assignable and finalize to int.
+  {
+    TypeInferenceContext context(&arena);
+    EXPECT_EQ(context.IsAssignable(nested_enum, global_enum),
+              Assignability::kAssignable);
+    EXPECT_EQ(context.IsAssignable(global_enum, nested_enum),
+              Assignability::kAssignable);
+    EXPECT_EQ(context.IsAssignable(ListType(&arena, nested_enum),
+                                   ListType(&arena, global_enum)),
+              Assignability::kAssignable);
+
+    Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+    ASSERT_EQ(context.IsAssignable(ListType(&arena, nested_enum), type_var),
+              Assignability::kAssignable);
+    EXPECT_EQ(context.IsAssignable(ListType(&arena, global_enum), type_var),
+              Assignability::kAssignable);
+    std::optional<Type> finalized = context.FinalizeType(type_var);
+    ASSERT_TRUE(finalized.has_value());
+    EXPECT_THAT(*finalized, IsListType(IsTypeKind(TypeKind::kInt)));
+  }
+
+  // Widening with wrapper(int) succeeds in either order at any depth and
+  // resolves to wrapper(int).
+  EXPECT_EQ(JoinedTypeName(nested_enum, IntWrapperType()), "wrapper(int)");
+  EXPECT_EQ(JoinedTypeName(IntWrapperType(), nested_enum), "wrapper(int)");
+  EXPECT_EQ(JoinedTypeName(ListType(&arena, nested_enum),
+                           ListType(&arena, IntWrapperType())),
+            "list(wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(ListType(&arena, IntWrapperType()),
+                           ListType(&arena, nested_enum)),
+            "list(wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(MapType(&arena, StringType(), nested_enum),
+                           MapType(&arena, StringType(), IntWrapperType())),
+            "map(string, wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(MapType(&arena, StringType(), IntWrapperType()),
+                           MapType(&arena, StringType(), nested_enum)),
+            "map(string, wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(TypeType(&arena, nested_enum),
+                           TypeType(&arena, IntWrapperType())),
+            "type(wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(TypeType(&arena, IntWrapperType()),
+                           TypeType(&arena, nested_enum)),
+            "type(wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(OptionalType(&arena, nested_enum),
+                           OptionalType(&arena, IntWrapperType())),
+            "optional_type(wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(OptionalType(&arena, IntWrapperType()),
+                           OptionalType(&arena, nested_enum)),
+            "optional_type(wrapper(int))");
+  EXPECT_EQ(JoinedTypeName(nested_enum, global_enum), "int");
+  EXPECT_EQ(JoinedTypeName(ListType(&arena, nested_enum),
+                           ListType(&arena, global_enum)),
+            "list(int)");
+
+  // Overload resolution treats enum overloads and int overloads as equivalent.
+  {
+    TypeInferenceContext context(&arena);
+    ASSERT_OK_AND_ASSIGN(
+        FunctionDecl decl,
+        MakeFunctionDecl(
+            "f",
+            MakeOverloadDecl("f_nested", ListType(&arena, nested_enum),
+                             IntType()),
+            MakeOverloadDecl("f_global", ListType(&arena, global_enum),
+                             StringType())));
+    TypeInferenceContext::OverloadResolutionResult result =
+        context.ResolveOverload(decl, {DynType()}, /*is_receiver=*/false);
+    ASSERT_TRUE(result.resolution.has_value());
+    EXPECT_THAT(result.resolution->overloads, SizeIs(2));
+    EXPECT_THAT(result.resolution->result_type,
+                IsListType(IsTypeKind(TypeKind::kInt)));
+  }
 }
 
 }  // namespace

@@ -107,9 +107,6 @@ absl::Status AddWellKnownContextDeclarationVariables(
       continue;
     }
     Type type = MessageTypeField(field).GetType();
-    if (type.IsEnum()) {
-      type = IntType();
-    }
     absl::string_view name = field->name();
     if (use_json_name) {
       name = field->json_name();
@@ -145,9 +142,6 @@ absl::Status AddContextDeclarationVariables(
   }
   for (const auto& field_entry : *fields) {
     Type type = field_entry.field.GetType();
-    if (type.IsEnum()) {
-      type = IntType();
-    }
 
     absl::string_view name = field_entry.name;
 

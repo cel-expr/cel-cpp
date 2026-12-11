@@ -569,13 +569,7 @@ bool TypeInferenceContext::IsAssignableSubstituted(
     }
   }
 
-  if (to_subs.kind() == TypeKind::kEnum && from_subs.kind() == TypeKind::kInt) {
-    return true;
-  }
-
-  if (from_subs.kind() == TypeKind::kEnum && to_subs.kind() == TypeKind::kInt) {
-    return true;
-  }
+  ABSL_DCHECK(!from_subs.IsEnum() && !to_subs.IsEnum());
 
   if (IsWildCardType(from_subs) || IsWildCardType(to_subs)) {
     // A dyn (or any) value may hold any instance of a parameterized type, so
@@ -652,6 +646,10 @@ Type TypeInferenceContext::Substitute(
       }
     }
     break;
+  }
+  // Enums are treated as ints until strong enum typing is specified.
+  if (subs.IsEnum()) {
+    return IntType();
   }
   // A parameterless `type` is equivalent to `type(dyn)`. Normalize so
   // structural comparisons treat them alike.
@@ -970,6 +968,10 @@ std::optional<Type> TypeInferenceContext::FullySubstitute(
   return TransformTypePreorder(
       arena_, type,
       [&](Type& t) {
+        if (t.IsEnum()) {
+          t = IntType();
+          return;
+        }
         if (t.kind() != TypeKind::kTypeParam) {
           return;
         }
@@ -989,6 +991,10 @@ std::optional<Type> TypeInferenceContext::SubstituteFreeVars(
   return TransformTypePreorder(
       arena_, type,
       [&](Type& t) {
+        if (t.IsEnum()) {
+          t = IntType();
+          return;
+        }
         if (t.kind() != TypeKind::kTypeParam) {
           return;
         }
