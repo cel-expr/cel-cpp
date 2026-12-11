@@ -615,8 +615,8 @@ class PolicyComposer {
 
   void MapVariables(Ast& ast);
 
-  void ComposeRuleVariables(const CompiledRule& rule, Expr& init,
-                            Expr& insertion_expr);
+  absl::Status ComposeRuleVariables(const CompiledRule& rule, Expr& init,
+                                    Expr& insertion_expr);
 
   google::protobuf::Arena* absl_nonnull arena_;
   policy_internal::IssueReporter& issues_;
@@ -842,7 +842,7 @@ absl::StatusOr<bool> PolicyComposer::ComposeFirstMatchRule(
   ABSL_DCHECK(rule.semantics == RuleSemantics::kFirstMatch);
   scopes_.emplace_back();
   auto pop_scope = absl::MakeCleanup([this]() { scopes_.pop_back(); });
-  ComposeRuleVariables(rule, init, insertion_expr);
+  CEL_RETURN_IF_ERROR(ComposeRuleVariables(rule, init, insertion_expr));
   Expr* insertion_point = &insertion_expr;
   const bool has_default = IsTriviallyTrueCondition(rule.matches.back());
   const bool needs_wrap = !IsExhaustive(rule);
@@ -868,7 +868,7 @@ absl::StatusOr<bool> PolicyComposer::ComposeFirstMatchRule(
       auto copy = factory_.Copy(condition.root_expr());
       auto source_info = factory_.RemapSourceInfo(
           condition.source_info(), GetAstOffset(match.condition->id));
-      factory_.MergeSourceInfo(source_info);
+      CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(source_info));
       *insertion_point = factory_.NewCall("_?_:_", std::move(copy));
       insertion_point->mutable_call_expr().mutable_args().push_back(
           std::move(production));
@@ -915,7 +915,7 @@ absl::Status PolicyComposer::ComposeAggregateRule(const CompiledRule& rule,
   ABSL_DCHECK(rule.semantics == RuleSemantics::kAggregate);
   scopes_.emplace_back();
   auto pop_scope = absl::MakeCleanup([this]() { scopes_.pop_back(); });
-  ComposeRuleVariables(rule, init, insertion_expr);
+  CEL_RETURN_IF_ERROR(ComposeRuleVariables(rule, init, insertion_expr));
 
   std::vector<ListExprElement> elements;
   elements.reserve(rule.matches.size());
@@ -942,7 +942,7 @@ absl::Status PolicyComposer::ComposeAggregateRule(const CompiledRule& rule,
     Expr cond_copy = factory_.Copy(condition.root_expr());
     SourceInfo source_info = factory_.RemapSourceInfo(
         condition.source_info(), GetAstOffset(match.condition->id));
-    factory_.MergeSourceInfo(source_info);
+    CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(source_info));
 
     Expr ternary =
         factory_.NewCall("_?_:_", std::move(cond_copy), std::move(production),
@@ -974,7 +974,7 @@ absl::StatusOr<bool> PolicyComposer::ComposeProduction(
   Expr to_insert = factory_.Copy(ast.root_expr());
   auto source_info =
       factory_.RemapSourceInfo(ast.source_info(), GetAstOffset(output_ast.id));
-  factory_.MergeSourceInfo(source_info);
+  CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(source_info));
   insertion_expr = std::move(to_insert);
 
   return false;
@@ -1007,8 +1007,9 @@ void PolicyComposer::MapVariables(Ast& ast) {
   ast = std::move(ast_factory.mutable_ast());
 }
 
-void PolicyComposer::ComposeRuleVariables(const CompiledRule& rule, Expr& init,
-                                          Expr& insertion_expr) {
+absl::Status PolicyComposer::ComposeRuleVariables(const CompiledRule& rule,
+                                                  Expr& init,
+                                                  Expr& insertion_expr) {
   for (const auto& variable : rule.variables) {
     Ast ast = *variable.ast.ast;
     MapVariables(ast);
@@ -1016,13 +1017,14 @@ void PolicyComposer::ComposeRuleVariables(const CompiledRule& rule, Expr& init,
     auto insertion = factory_.Copy(ast.root_expr());
     auto info = factory_.RemapSourceInfo(ast.source_info(),
                                          GetAstOffset(variable.ast.id));
-    factory_.MergeSourceInfo(info);
+    CEL_RETURN_IF_ERROR(factory_.MergeSourceInfo(info));
     ABSL_DCHECK(init.has_list_expr());
     int index = init.mutable_list_expr().elements().size();
     init.mutable_list_expr().mutable_elements().push_back(
         factory_.NewListElement(std::move(insertion)));
     scopes_.back()[variable.ident] = index;
   }
+  return absl::OkStatus();
 }
 
 bool HasComprehensionParent(const NavigableAstNode& node) {

@@ -26,9 +26,12 @@
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
+#include "absl/types/span.h"
 #include "common/ast.h"
 #include "common/ast_rewrite.h"
 #include "common/ast_traverse.h"
@@ -36,6 +39,7 @@
 #include "common/expr.h"
 #include "common/expr_factory.h"
 #include "common/source.h"
+#include "internal/status_macros.h"
 
 namespace cel {
 
@@ -128,11 +132,26 @@ class ReplaceMacroCallRewrite final : public AstRewriterBase {
       : old_id_(old_id), replacement_(replacement), source_info_(source_info) {}
 
   bool PreVisitRewrite(Expr& expr) override {
+    if (replacement_depth_ != 0) {
+      // Inside a replacement that was just inserted. It may contain nodes that
+      // keep `old_id_` (e.g. a replacement wrapping the original node), which
+      // must not be expanded again.
+      return false;
+    }
     if (expr.id() == old_id_) {
       expr = macro_replacement();
+      replacement_depth_ = depth_;
       return true;
     }
     return false;
+  }
+
+  void TraversalStackUpdate(
+      absl::Span<const Expr* absl_nonnull> path) override {
+    depth_ = path.size();
+    if (depth_ < replacement_depth_) {
+      replacement_depth_ = 0;
+    }
   }
 
   Expr macro_replacement() {
@@ -149,6 +168,11 @@ class ReplaceMacroCallRewrite final : public AstRewriterBase {
   const Expr& replacement_;
   absl::optional<Expr> macro_replacement_;
   const SourceInfo& source_info_;
+  // Depth of the node currently being visited (the root is 1).
+  size_t depth_ = 0;
+  // Depth of the most recently inserted replacement while the traversal is
+  // still inside it, otherwise 0.
+  size_t replacement_depth_ = 0;
 };
 
 void ReplaceSubExpr(Expr& expr, ExprId old_id, const Expr& replacement,
@@ -265,13 +289,13 @@ Expr OptimizerExprFactory::CloneSubtree(const Expr& expr) {
   return cloned;
 }
 
-Expr OptimizerExprFactory::CopyAstSubtree(const Ast& source_ast,
-                                          Ast& target_ast,
-                                          SourcePosition offset) {
+absl::StatusOr<Expr> OptimizerExprFactory::CopyAstSubtree(
+    const Ast& source_ast, Ast& target_ast, SourcePosition offset) {
   StartCopyContext();
   Expr copied = Copy(source_ast.root_expr());
   SourceInfo remapped_info = RemapSourceInfo(source_ast.source_info(), offset);
-  MergeSourceInfo(target_ast.mutable_source_info(), remapped_info);
+  CEL_RETURN_IF_ERROR(
+      MergeSourceInfo(target_ast.mutable_source_info(), remapped_info));
 
   for (const auto& [old_id, new_id] : renumbers_) {
     if (auto type_it = source_ast.type_map().find(old_id);
@@ -320,10 +344,18 @@ SourceInfo OptimizerExprFactory::RemapSourceInfo(const SourceInfo& info,
                                                  SourcePosition offset) {
   SourceInfo out;
 
-  for (const auto& [old_id, macro_expr] : info.macro_calls()) {
+  // Visit macro calls in ID order so that the IDs `Copy` allocates for
+  // macro-only nodes do not depend on hash map iteration order.
+  std::vector<ExprId> macro_ids;
+  macro_ids.reserve(info.macro_calls().size());
+  for (const auto& [old_id, _] : info.macro_calls()) {
+    macro_ids.push_back(old_id);
+  }
+  absl::c_sort(macro_ids);
+  for (ExprId old_id : macro_ids) {
     if (auto it = renumbers_.find(old_id); it != renumbers_.end()) {
       ExprId new_id = it->second;
-      out.mutable_macro_calls()[new_id] = Copy(macro_expr);
+      out.mutable_macro_calls()[new_id] = Copy(info.macro_calls().at(old_id));
     }
   }
 
@@ -343,23 +375,26 @@ SourceInfo OptimizerExprFactory::RemapSourceInfo(const SourceInfo& info,
   return out;
 }
 
-void OptimizerExprFactory::MergeSourceInfo(const SourceInfo& info) {
-  MergeSourceInfo(ast_.mutable_source_info(), info);
+absl::Status OptimizerExprFactory::MergeSourceInfo(const SourceInfo& info) {
+  return MergeSourceInfo(ast_.mutable_source_info(), info);
 }
 
-void OptimizerExprFactory::MergeSourceInfo(SourceInfo& target_info,
-                                           const SourceInfo& info) {
+absl::Status OptimizerExprFactory::MergeSourceInfo(SourceInfo& target_info,
+                                                   const SourceInfo& info) {
+  absl::Status status;
   for (const auto& [id, pos] : info.positions()) {
     auto [it, inserted] = target_info.mutable_positions().insert({id, pos});
-    if (!inserted) {
-      issues_.push_back(Issue{id, "conflicting ID in positions merge"});
+    if (!inserted && status.ok()) {
+      status = absl::InternalError(
+          absl::StrCat("conflicting ID in positions merge: ", id));
     }
   }
 
   for (const auto& [id, expr] : info.macro_calls()) {
     auto [it, inserted] = target_info.mutable_macro_calls().insert({id, expr});
-    if (!inserted) {
-      issues_.push_back(Issue{id, "conflicting ID in macro calls merge"});
+    if (!inserted && status.ok()) {
+      status = absl::InternalError(
+          absl::StrCat("conflicting ID in macro calls merge: ", id));
     }
   }
 
@@ -372,6 +407,7 @@ void OptimizerExprFactory::MergeSourceInfo(SourceInfo& target_info,
       target_exts.push_back(ext);
     }
   }
+  return status;
 }
 
 void OptimizerExprFactory::RecordReplacement(ExprId id, const Expr& replacement,
@@ -411,24 +447,6 @@ Expr OptimizerExprFactory::NewBlock(std::vector<ListExprElement> bindings,
 
 Expr OptimizerExprFactory::NewBlockIndexIdent(size_t index) {
   return NewIdent(absl::StrCat("@index", index));
-}
-
-Expr OptimizerExprFactory::ReportError(absl::string_view message) {
-  ExprId id = NextId();
-  issues_.push_back(Issue{id, std::string(message)});
-  return NewUnspecified(id);
-}
-
-Expr OptimizerExprFactory::ReportErrorAt(const Expr& expr,
-                                         absl::string_view message) {
-  issues_.push_back(Issue{expr.id(), std::string(message)});
-  return NewUnspecified(NextId());
-}
-
-Expr OptimizerExprFactory::ReportErrorAtCopy(const Expr& expr,
-                                             absl::string_view message) {
-  issues_.push_back(Issue{CopyId(expr.id()), std::string(message)});
-  return NewUnspecified(NextId());
 }
 
 Expr OptimizerExprFactory::NewUnspecified() { return NewUnspecified(NextId()); }
@@ -483,11 +501,6 @@ absl::flat_hash_map<ExprId, ExprId> OptimizerExprFactory::ConsumeRenumbers() {
 }
 
 void OptimizerExprFactory::StartCopyContext() { renumbers_.clear(); }
-
-const std::vector<OptimizerExprFactory::Issue>& OptimizerExprFactory::issues()
-    const {
-  return issues_;
-}
 
 const Ast& OptimizerExprFactory::ast() const { return ast_; }
 

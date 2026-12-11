@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -44,6 +45,9 @@
 
 namespace cel {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 using ::testing::SizeIs;
 
 // Expose protected members of OptimizerExprFactory for use in tests
@@ -224,37 +228,6 @@ TEST(OptimizerExprFactory, RemapSourceInfoWithMacroCalls) {
   EXPECT_EQ(it->second.ident_expr().name(), "bar");
 }
 
-TEST(OptimizerExprFactory, ReportError) {
-  TestOptimizerExprFactory factory{Ast()};
-  Expr err_expr = factory.ReportError("something went wrong");
-
-  // err_expr should be unspecified with ID 1
-  EXPECT_EQ(err_expr.id(), 1);
-  EXPECT_EQ(err_expr.kind_case(), ExprKindCase::kUnspecifiedExpr);
-
-  // issues_ should have 1 entry with ID 1 and correct message
-  ASSERT_EQ(factory.issues().size(), 1);
-  EXPECT_EQ(factory.issues()[0].location, 1);
-  EXPECT_EQ(factory.issues()[0].message, "something went wrong");
-}
-
-TEST(OptimizerExprFactory, ReportErrorAt) {
-  TestOptimizerExprFactory factory{Ast()};
-  Expr orig = factory.NewIdent("foo");  // allocates ID 1
-  Expr copied = factory.Copy(orig);     // copies ID 1 to mapped ID 2
-
-  Expr err_expr = factory.ReportErrorAtCopy(orig, "error on foo");
-
-  // err_expr should be unspecified with ID 3 (NextId)
-  EXPECT_EQ(err_expr.id(), 3);
-  EXPECT_EQ(err_expr.kind_case(), ExprKindCase::kUnspecifiedExpr);
-
-  // issues_ should have 1 entry with mapped ID 2 and correct message
-  ASSERT_EQ(factory.issues().size(), 1);
-  EXPECT_EQ(factory.issues()[0].location, 2);
-  EXPECT_EQ(factory.issues()[0].message, "error on foo");
-}
-
 TEST(OptimizerExprFactory, MergeSourceInfo) {
   // Create a base AST with some source info
   SourceInfo base_info;
@@ -270,7 +243,7 @@ TEST(OptimizerExprFactory, MergeSourceInfo) {
   SourceInfo new_info;
   new_info.mutable_positions()[2] = 20;
 
-  factory.MergeSourceInfo(new_info);
+  ASSERT_THAT(factory.MergeSourceInfo(new_info), IsOk());
 
   // The merged source info should have both positions
   const auto& merged_info = factory.ast().source_info();
@@ -295,13 +268,14 @@ TEST(OptimizerExprFactory, MergeSourceInfoConflict) {
 
   SourceInfo new_info;
   new_info.mutable_positions()[1] = 20;  // conflicting ID 1
+  new_info.mutable_positions()[2] = 30;
 
-  factory.MergeSourceInfo(new_info);
-
-  // Should report an error for the conflict
-  ASSERT_EQ(factory.issues().size(), 1);
-  EXPECT_EQ(factory.issues()[0].location, 1);
-  EXPECT_EQ(factory.issues()[0].message, "conflicting ID in positions merge");
+  EXPECT_THAT(factory.MergeSourceInfo(new_info),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("conflicting ID in positions merge")));
+  // The existing entry is kept; the non-conflicting entry is still merged.
+  EXPECT_EQ(factory.ast().source_info().positions().at(1), 10);
+  EXPECT_EQ(factory.ast().source_info().positions().at(2), 30);
 }
 
 TEST(OptimizerExprFactory, RecordReplacement) {
@@ -393,7 +367,7 @@ TEST(OptimizerExprFactory, UnparseCopiedMacroCall) {
   TestOptimizerExprFactory factory{std::move(*basis_ast)};
   Expr copied_expr = factory.Copy(copy_ast->root_expr());
   SourceInfo remapped_info = factory.RemapSourceInfo(copy_ast->source_info());
-  factory.MergeSourceInfo(remapped_info);
+  ASSERT_THAT(factory.MergeSourceInfo(remapped_info), IsOk());
 
   ReplaceExprInTree(factory.mutable_ast().mutable_root_expr(), to_replace_id,
                     copied_expr);
@@ -560,11 +534,9 @@ TEST(OptimizerExprFactory, MergeSourceInfoMacroConflict) {
   SourceInfo new_info;
   new_info.mutable_macro_calls()[1] = Expr();
 
-  factory.MergeSourceInfo(new_info);
-
-  ASSERT_EQ(factory.issues().size(), 1);
-  EXPECT_EQ(factory.issues()[0].location, 1);
-  EXPECT_EQ(factory.issues()[0].message, "conflicting ID in macro calls merge");
+  EXPECT_THAT(factory.MergeSourceInfo(new_info),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("conflicting ID in macro calls merge")));
 }
 
 TEST(OptimizerExprFactory, PruneMetadataSingle) {
@@ -604,7 +576,7 @@ TEST(OptimizerExprFactory, SeedsNextIdPastMaxIdInBasis) {
 
   SourceInfo to_merge;
   to_merge.mutable_positions()[16] = 100;
-  factory.MergeSourceInfo(to_merge);
+  ASSERT_THAT(factory.MergeSourceInfo(to_merge), IsOk());
 
   Ast result = std::move(factory.mutable_ast());
   EXPECT_EQ(result.root_expr().id(), 5);
@@ -842,7 +814,8 @@ TEST(OptimizerExprFactory, CopyAstSubtreeMergesMetadataTypesAndReferences) {
   OptimizerExprFactory factory(std::move(basis));
   Ast& target_ast = factory.mutable_ast();
 
-  Expr copied = factory.CopyAstSubtree(*src_ast, target_ast, /*offset=*/10);
+  ASSERT_OK_AND_ASSIGN(
+      Expr copied, factory.CopyAstSubtree(*src_ast, target_ast, /*offset=*/10));
   EXPECT_GT(copied.id(), 100);
   EXPECT_TRUE(target_ast.source_info().macro_calls().contains(copied.id()));
   EXPECT_TRUE(target_ast.source_info().positions().contains(copied.id()));
@@ -855,12 +828,14 @@ TEST(OptimizerExprFactory, CopyAstSubtreeMergesMetadataTypesAndReferences) {
   EXPECT_FALSE(target_ast.reference_map().empty());
 
   // Second CopyAstSubtree produces disjoint IDs and deduplicates extensions.
-  Expr copied2 = factory.CopyAstSubtree(*src_ast, target_ast, /*offset=*/20);
+  ASSERT_OK_AND_ASSIGN(Expr copied2, factory.CopyAstSubtree(
+                                         *src_ast, target_ast, /*offset=*/20));
   EXPECT_NE(copied2.id(), copied.id());
   EXPECT_THAT(target_ast.source_info().extensions(), SizeIs(1));
 
   // Self-aliasing CopyAstSubtree (source_ast == target_ast) is safe.
-  Expr self_copied = factory.CopyAstSubtree(target_ast, target_ast);
+  ASSERT_OK_AND_ASSIGN(Expr self_copied,
+                       factory.CopyAstSubtree(target_ast, target_ast));
   EXPECT_NE(self_copied.id(), target_ast.root_expr().id());
 }
 
@@ -902,7 +877,7 @@ TEST(OptimizerExprFactory, ExplicitSourceInfoOverloads) {
   SourceInfo external_info;
   SourceInfo incoming;
   incoming.mutable_positions()[7] = 77;
-  factory.MergeSourceInfo(external_info, incoming);
+  ASSERT_THAT(factory.MergeSourceInfo(external_info, incoming), IsOk());
   EXPECT_EQ(external_info.positions().at(7), 77);
   EXPECT_FALSE(factory.ast().source_info().positions().contains(7));
 }
@@ -920,6 +895,97 @@ TEST(OptimizerExprFactory, NewBlockAndIndexIdent) {
   ASSERT_THAT(block.call_expr().args()[0].list_expr().elements(), SizeIs(1));
   ASSERT_TRUE(block.call_expr().args()[1].has_ident_expr());
   EXPECT_EQ(block.call_expr().args()[1].ident_expr().name(), "@index0");
+}
+
+TEST(OptimizerExprFactory, RemapSourceInfoCopiesMacroCallsInIdOrder) {
+  constexpr int kMacroCount = 8;
+  TestOptimizerExprFactory factory{Ast()};
+  SourceInfo info;
+  for (int i = 1; i <= kMacroCount; ++i) {
+    // Old IDs 101..108 are copied to new IDs 1..8.
+    Expr copied = factory.Copy(factory.NewIdent(100 + i, "foo"));
+    ASSERT_EQ(copied.id(), i);
+    // Each macro call holds a node that only exists in `macro_calls`.
+    info.mutable_macro_calls()[100 + i] = factory.NewIdent(200 + i, "bar");
+  }
+
+  SourceInfo remapped = factory.RemapSourceInfo(info);
+
+  ASSERT_THAT(remapped.macro_calls(), SizeIs(kMacroCount));
+  for (int i = 1; i <= kMacroCount; ++i) {
+    auto it = remapped.macro_calls().find(i);
+    ASSERT_NE(it, remapped.macro_calls().end());
+    EXPECT_EQ(it->second.id(), kMacroCount + i);
+  }
+}
+
+TEST(OptimizerExprFactory, RecordReplacementWithReplacementKeepingOldId) {
+  TestOptimizerExprFactory factory{Ast()};
+  SourceInfo base_info;
+  // macro_calls[20] is "baz(foo)", where "foo" has ID 10.
+  base_info.mutable_macro_calls()[20] =
+      factory.NewCall("baz", factory.NewIdent(10, "foo"));
+
+  TestOptimizerExprFactory optimizer{Ast(Expr(), std::move(base_info))};
+
+  // Replace ID 10 with "wrap(foo)", where the wrapped "foo" keeps ID 10.
+  Expr replacement = factory.NewCall("wrap", factory.NewIdent(10, "foo"));
+  optimizer.RecordReplacement(10, replacement, /*keep_metadata=*/true);
+
+  auto it = optimizer.ast().source_info().macro_calls().find(20);
+  ASSERT_NE(it, optimizer.ast().source_info().macro_calls().end());
+  ASSERT_TRUE(it->second.has_call_expr());
+  ASSERT_THAT(it->second.call_expr().args(), SizeIs(1));
+  EXPECT_EQ(it->second.call_expr().args()[0], replacement);
+}
+
+TEST(OptimizerExprFactory, RecordReplacementReplacesEveryMatch) {
+  TestOptimizerExprFactory factory{Ast()};
+  SourceInfo base_info;
+  // macro_calls[20] is "baz(foo, foo)", where both "foo" nodes have ID 10.
+  base_info.mutable_macro_calls()[20] = factory.NewCall(
+      "baz", factory.NewIdent(10, "foo"), factory.NewIdent(10, "foo"));
+
+  TestOptimizerExprFactory optimizer{Ast(Expr(), std::move(base_info))};
+
+  Expr replacement = factory.NewCall("wrap", factory.NewIdent(10, "foo"));
+  optimizer.RecordReplacement(10, replacement, /*keep_metadata=*/true);
+
+  auto it = optimizer.ast().source_info().macro_calls().find(20);
+  ASSERT_NE(it, optimizer.ast().source_info().macro_calls().end());
+  ASSERT_TRUE(it->second.has_call_expr());
+  ASSERT_THAT(it->second.call_expr().args(), SizeIs(2));
+  EXPECT_EQ(it->second.call_expr().args()[0], replacement);
+  EXPECT_EQ(it->second.call_expr().args()[1], replacement);
+}
+
+TEST(OptimizerExprFactory, RecordReplacementWrappingMacroKeepsMacroHole) {
+  TestOptimizerExprFactory factory{Ast()};
+  SourceInfo base_info;
+  // ID 10 is itself a macro expansion, referenced as a hole by macro_calls[20].
+  base_info.mutable_macro_calls()[10] =
+      factory.NewCall("inner", factory.NewIdent(11, "x"));
+  base_info.mutable_macro_calls()[20] =
+      factory.NewCall("outer", factory.NewUnspecified(10));
+
+  TestOptimizerExprFactory optimizer{Ast(Expr(), std::move(base_info))};
+
+  optimizer.RecordReplacement(
+      10, factory.NewCall("wrap", factory.NewIdent(10, "expanded")),
+      /*keep_metadata=*/true);
+
+  const SourceInfo& result_info = optimizer.ast().source_info();
+  EXPECT_NE(result_info.macro_calls().find(10),
+            result_info.macro_calls().end());
+  auto it = result_info.macro_calls().find(20);
+  ASSERT_NE(it, result_info.macro_calls().end());
+  ASSERT_TRUE(it->second.has_call_expr());
+  ASSERT_THAT(it->second.call_expr().args(), SizeIs(1));
+  const Expr& wrapped = it->second.call_expr().args()[0];
+  ASSERT_TRUE(wrapped.has_call_expr());
+  EXPECT_EQ(wrapped.call_expr().function(), "wrap");
+  ASSERT_THAT(wrapped.call_expr().args(), SizeIs(1));
+  EXPECT_EQ(wrapped.call_expr().args()[0], factory.NewUnspecified(10));
 }
 
 }  // namespace
