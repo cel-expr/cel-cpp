@@ -39,7 +39,8 @@ If an issue relates to something listed under **Outside of Threat Model
         `error_recovery_token_lookahead_limit = 512`).
     *   **Type Checker (`cel::CheckerOptions`):** Keep
         `max_expression_node_count` (default `100000`), `max_error_issues`
-        (default `20`), and `max_type_decl_nesting` (default `13`) bounded. If
+        (default `20`), `max_type_decl_nesting` (default `13`), and
+        `max_type_complexity` (default `64`) bounded. If
         type declarations themselves are not fully trusted, lower
         `max_type_decl_nesting` (for example, to `3`) to prevent compounding
         type nesting.
@@ -144,8 +145,8 @@ arbitrary, untrusted expression text, assuming defensive limits
 
 *   **Structural defenses:** The parser enforces recursion depth, codepoint
     length, AST node count, and error recovery limits. The type checker uses
-    iterative AST traversal and enforces expression node count, error count, and
-    type nesting limits.
+    iterative AST traversal and enforces expression node count, error count,
+    type nesting, and type complexity limits.
 *   **Fuzzing:** Lexing, parsing, and type checking are continuously fuzzed.
 *   **Scope:** Memory safety bugs (such as out-of-bounds reads/writes,
     use-after-free, or uncontrolled stack recursion) and crashes on arbitrary
@@ -340,7 +341,8 @@ For best security practice:
 Configured limits (such as `ParserOptions::max_recursion_depth`,
 `ParserOptions::expression_node_limit`,
 `CheckerOptions::max_expression_node_count`,
-`CheckerOptions::max_type_decl_nesting`, and
+`CheckerOptions::max_type_decl_nesting`,
+`CheckerOptions::max_type_complexity`, and
 `RuntimeOptions::comprehension_max_iterations`) are defensive bounds intended to
 prevent uncontrolled recursion and resource exhaustion. They are not guaranteed
 to map exactly to specific syntactic input or output features (for example,

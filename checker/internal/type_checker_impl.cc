@@ -212,6 +212,15 @@ absl::StatusOr<AstType> FlattenType(const Type& type) {
   }
 }
 
+// Returns the issue reported when the type deduced for the expression with
+// the given id exceeds `CheckerOptions::max_type_complexity`.
+TypeCheckIssue MakeTypeComplexityLimitIssue(const Ast& ast, int64_t expr_id,
+                                            int max_type_complexity) {
+  return TypeCheckIssue::CreateError(
+      ast.ComputeSourceLocation(expr_id),
+      absl::StrCat("maximum type complexity exceeded: ", max_type_complexity));
+}
+
 class ResolveVisitor : public AstVisitorBase {
  public:
   struct FunctionResolution {
@@ -229,7 +238,8 @@ class ResolveVisitor : public AstVisitorBase {
                  const TypeCheckEnv& env, const Ast& ast,
                  TypeInferenceContext& inference_context,
                  std::vector<TypeCheckIssue>& issues,
-                 google::protobuf::Arena* absl_nonnull arena, bool use_polymorphic_bind)
+                 google::protobuf::Arena* absl_nonnull arena, bool use_polymorphic_bind,
+                 int max_type_complexity)
       : namespace_generator_(std::move(namespace_generator)),
         env_(&env),
         inference_context_(&inference_context),
@@ -238,6 +248,7 @@ class ResolveVisitor : public AstVisitorBase {
         root_scope_(),
         arena_(arena),
         use_polymorphic_bind_(use_polymorphic_bind),
+        max_type_complexity_(max_type_complexity),
         current_scope_(&root_scope_) {}
 
   void PreVisitExpr(const Expr& expr) override {
@@ -309,11 +320,15 @@ class ResolveVisitor : public AstVisitorBase {
 
   int error_count() const { return error_count_; }
 
+  // Whether a type exceeded `CheckerOptions::max_type_complexity`. The error
+  // is reported, and the caller must stop the walk: the visitor state is no
+  // longer consistent.
+  bool type_complexity_limit_exceeded() const {
+    return type_complexity_limit_exceeded_;
+  }
+
   void AssertExpectedType(const Expr& expr, const Type& expected_type) {
-    Type observed = GetDeducedType(&expr);
-    if (!inference_context_->IsAssignable(observed, expected_type)) {
-      ReportTypeMismatch(expr.id(), expected_type, observed);
-    }
+    CheckAssignable(expr.id(), GetDeducedType(&expr), expected_type);
   }
 
  private:
@@ -387,15 +402,84 @@ class ResolveVisitor : public AstVisitorBase {
                      struct_name, "'")));
   }
 
+  // Reports that the type for the given expression exceeds
+  // `CheckerOptions::max_type_complexity` and flags the check to stop.
+  //
+  // Only the first call reports an issue. The walk is abandoned after the
+  // current step, so callers just return: they don't have to record a type
+  // for the expression.
+  void ReportTypeComplexityLimitExceeded(int64_t expr_id) {
+    if (type_complexity_limit_exceeded_) {
+      return;
+    }
+    type_complexity_limit_exceeded_ = true;
+    ReportIssue(
+        MakeTypeComplexityLimitIssue(*ast_, expr_id, max_type_complexity_));
+  }
+
+  // Returns the name of `type` with its type parameters resolved, for use in
+  // an issue for the given expression.
+  //
+  // Returns nullopt if the resolved type exceeds the type complexity limit.
+  // That is reported for the expression instead of the issue the name was
+  // intended for.
+  std::optional<std::string> FormatFinalizedType(int64_t expr_id,
+                                                 const Type& type) {
+    std::optional<Type> finalized = inference_context_->FinalizeType(type);
+    if (!finalized.has_value()) {
+      ReportTypeComplexityLimitExceeded(expr_id);
+      return std::nullopt;
+    }
+    return FormatTypeName(*finalized);
+  }
+
   void ReportTypeMismatch(int64_t expr_id, const Type& expected,
                           const Type& actual) {
+    std::optional<std::string> expected_name =
+        FormatFinalizedType(expr_id, expected);
+    if (!expected_name.has_value()) {
+      return;
+    }
+    std::optional<std::string> actual_name =
+        FormatFinalizedType(expr_id, actual);
+    if (!actual_name.has_value()) {
+      return;
+    }
     ReportIssue(TypeCheckIssue::CreateError(
         ast_->ComputeSourceLocation(expr_id),
-        absl::StrCat("expected type '",
-                     FormatTypeName(inference_context_->FinalizeType(expected)),
-                     "' but found '",
-                     FormatTypeName(inference_context_->FinalizeType(actual)),
-                     "'")));
+        absl::StrCat("expected type '", *expected_name, "' but found '",
+                     *actual_name, "'")));
+  }
+
+  // Records `type`, with the current type parameter bindings applied, as the
+  // type of `expr`.
+  //
+  // If that exceeds the type complexity limit, reports it instead.
+  void SetSubstitutedType(const Expr& expr, const Type& type) {
+    std::optional<Type> substituted = inference_context_->FullySubstitute(type);
+    if (!substituted.has_value()) {
+      ReportTypeComplexityLimitExceeded(expr.id());
+      return;
+    }
+    types_[&expr] = *std::move(substituted);
+  }
+
+  // Checks that `from` is assignable to `to`, binding type parameters as
+  // needed. If it is not, reports a type mismatch for the given expression.
+  //
+  // Returns whether `from` is assignable.
+  bool CheckAssignable(int64_t expr_id, const Type& from, const Type& to) {
+    switch (inference_context_->IsAssignable(from, to)) {
+      case Assignability::kAssignable:
+        return true;
+      case Assignability::kNotAssignable:
+        ReportTypeMismatch(expr_id, to, from);
+        return false;
+      case Assignability::kLimitExceeded:
+        ReportTypeComplexityLimitExceeded(expr_id);
+        return false;
+    }
+    return false;
   }
 
   absl::Status CheckFieldAssignments(const Expr& expr,
@@ -418,16 +502,30 @@ class ResolveVisitor : public AstVisitorBase {
       if (field.optional()) {
         field_type = OptionalType(arena_, field_type);
       }
-      if (!inference_context_->IsAssignable(value_type, field_type)) {
-        ReportIssue(TypeCheckIssue::CreateError(
-            ast_->ComputeSourceLocation(field.id()),
-            absl::StrCat(
-                "expected type of field '", field_info->name(), "' is '",
-                FormatTypeName(inference_context_->FinalizeType(field_type)),
-                "' but provided type is '",
-                FormatTypeName(inference_context_->FinalizeType(value_type)),
-                "'")));
-        continue;
+      switch (inference_context_->IsAssignable(value_type, field_type)) {
+        case Assignability::kAssignable:
+          break;
+        case Assignability::kNotAssignable: {
+          std::optional<std::string> field_type_name =
+              FormatFinalizedType(field.id(), field_type);
+          if (!field_type_name.has_value()) {
+            return absl::OkStatus();
+          }
+          std::optional<std::string> value_type_name =
+              FormatFinalizedType(field.id(), value_type);
+          if (!value_type_name.has_value()) {
+            return absl::OkStatus();
+          }
+          ReportIssue(TypeCheckIssue::CreateError(
+              ast_->ComputeSourceLocation(field.id()),
+              absl::StrCat("expected type of field '", field_info->name(),
+                           "' is '", *field_type_name,
+                           "' but provided type is '", *value_type_name, "'")));
+          break;
+        }
+        case Assignability::kLimitExceeded:
+          ReportTypeComplexityLimitExceeded(field.id());
+          return absl::OkStatus();
       }
     }
 
@@ -440,9 +538,16 @@ class ResolveVisitor : public AstVisitorBase {
   // The type recorded for a reference to a variable may be a type parameter
   // that was bound after the variable was declared (e.g. a comprehension
   // variable over an empty list). The field is checked against the binding.
-  Type GetSelectOperandType(const Expr& operand) {
-    return inference_context_->FullySubstitute(GetDeducedType(&operand),
-                                               /*free_to_dyn=*/false);
+  //
+  // Returns nullopt if that type exceeds the type complexity limit. That is
+  // reported for the operand.
+  std::optional<Type> GetSelectOperandType(const Expr& operand) {
+    std::optional<Type> type = inference_context_->FullySubstitute(
+        GetDeducedType(&operand), /*free_to_dyn=*/false);
+    if (!type.has_value()) {
+      ReportTypeComplexityLimitExceeded(operand.id());
+    }
+    return type;
   }
 
   // Returns the type of the field selected from an operand of the given type,
@@ -469,6 +574,11 @@ class ResolveVisitor : public AstVisitorBase {
     auto iter = types_.find(expr);
     if (iter != types_.end()) {
       return iter->second;
+    }
+    if (type_complexity_limit_exceeded_) {
+      // The check is being abandoned. No type was recorded for the expression
+      // that exceeded the limit.
+      return ErrorType();
     }
     status_.Update(absl::InvalidArgumentError(
         absl::StrCat("Could not deduce type for expression id: ", expr->id())));
@@ -497,6 +607,8 @@ class ResolveVisitor : public AstVisitorBase {
   google::protobuf::Arena* absl_nonnull arena_;
   // See CheckerOptions::use_polymorphic_bind.
   bool use_polymorphic_bind_;
+  // See CheckerOptions::max_type_complexity.
+  int max_type_complexity_;
 
   // state tracking for the traversal.
   const VariableScope* current_scope_;
@@ -512,6 +624,7 @@ class ResolveVisitor : public AstVisitorBase {
   std::vector<ComprehensionScope> comprehension_scopes_;
   absl::Status status_;
   int error_count_ = 0;
+  bool type_complexity_limit_exceeded_ = false;
 
   // References that were resolved and may require AST rewrites.
   absl::flat_hash_map<const Expr*, FunctionResolution> functions_;
@@ -649,15 +762,25 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
       //
       // To match the Go implementation, we just warn here, but in the future
       // we should consider making this an error.
+      std::optional<std::string> key_type_name =
+          FormatFinalizedType(key->id(), key_type);
+      if (!key_type_name.has_value()) {
+        return;
+      }
       ReportIssue(TypeCheckIssue(
           Severity::kWarning, ast_->ComputeSourceLocation(key->id()),
-          absl::StrCat(
-              "unsupported map key type: ",
-              FormatTypeName(inference_context_->FinalizeType(key_type)))));
+          absl::StrCat("unsupported map key type: ", *key_type_name)));
     }
 
-    if (!assignability_context.IsAssignable(key_type, overall_key_type)) {
-      overall_key_type = DynType();
+    switch (assignability_context.IsAssignable(key_type, overall_key_type)) {
+      case Assignability::kAssignable:
+        break;
+      case Assignability::kNotAssignable:
+        overall_key_type = DynType();
+        break;
+      case Assignability::kLimitExceeded:
+        ReportTypeComplexityLimitExceeded(key->id());
+        return;
     }
   }
 
@@ -677,11 +800,22 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
       } else {
         ReportTypeMismatch(entry.value().id(), OptionalType(arena_, value_type),
                            value_type);
+        if (type_complexity_limit_exceeded_) {
+          return;
+        }
         continue;
       }
     }
-    if (!assignability_context.IsAssignable(value_type, overall_value_type)) {
-      overall_value_type = DynType();
+    switch (
+        assignability_context.IsAssignable(value_type, overall_value_type)) {
+      case Assignability::kAssignable:
+        break;
+      case Assignability::kNotAssignable:
+        overall_value_type = DynType();
+        break;
+      case Assignability::kLimitExceeded:
+        ReportTypeComplexityLimitExceeded(value->id());
+        return;
     }
   }
 
@@ -689,8 +823,8 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  types_[&expr] = inference_context_->FullySubstitute(
-      MapType(arena_, overall_key_type, overall_value_type));
+  SetSubstitutedType(expr,
+                     MapType(arena_, overall_key_type, overall_value_type));
 }
 
 void ResolveVisitor::PostVisitList(const Expr& expr, const ListExpr& list) {
@@ -717,12 +851,22 @@ void ResolveVisitor::PostVisitList(const Expr& expr, const ListExpr& list) {
       } else {
         ReportTypeMismatch(element.expr().id(),
                            OptionalType(arena_, value_type), value_type);
+        if (type_complexity_limit_exceeded_) {
+          return;
+        }
         continue;
       }
     }
 
-    if (!assignability_context.IsAssignable(value_type, overall_elem_type)) {
-      overall_elem_type = DynType();
+    switch (assignability_context.IsAssignable(value_type, overall_elem_type)) {
+      case Assignability::kAssignable:
+        break;
+      case Assignability::kNotAssignable:
+        overall_elem_type = DynType();
+        break;
+      case Assignability::kLimitExceeded:
+        ReportTypeComplexityLimitExceeded(value->id());
+        return;
     }
   }
 
@@ -730,8 +874,7 @@ void ResolveVisitor::PostVisitList(const Expr& expr, const ListExpr& list) {
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  types_[&expr] =
-      inference_context_->FullySubstitute(ListType(arena_, overall_elem_type));
+  SetSubstitutedType(expr, ListType(arena_, overall_elem_type));
 }
 
 void ResolveVisitor::PostVisitStruct(const Expr& expr,
@@ -803,6 +946,9 @@ void ResolveVisitor::PostVisitCall(const Expr& expr, const CallExpr& call) {
     // Else, resolve the target as an attribute (deferred earlier), then
     // resolve the function call normally.
     ResolveQualifiedIdentifier(call.target(), iter->second);
+    if (type_complexity_limit_exceeded_) {
+      return;
+    }
   }
 
   int arg_count = call.args().size();
@@ -868,7 +1014,7 @@ void ResolveVisitor::PostVisitComprehension(
   Type result_type = GetComprehensionPartType(comprehension_scopes_.back(),
                                               comprehension.result());
   comprehension_scopes_.pop_back();
-  types_[&expr] = inference_context_->FullySubstitute(result_type);
+  SetSubstitutedType(expr, result_type);
 }
 
 void ResolveVisitor::PreVisitComprehensionSubexpression(
@@ -928,10 +1074,8 @@ void ResolveVisitor::PostVisitComprehensionSubexpression(
     case ComprehensionArg::LOOP_CONDITION: {
       Type condition_type =
           GetComprehensionPartType(scope, comprehension.loop_condition());
-      if (!inference_context_->IsAssignable(condition_type, BoolType())) {
-        ReportTypeMismatch(comprehension.loop_condition().id(), BoolType(),
-                           condition_type);
-      }
+      CheckAssignable(comprehension.loop_condition().id(), condition_type,
+                      BoolType());
       break;
     }
     case ComprehensionArg::LOOP_STEP: {
@@ -947,9 +1091,8 @@ void ResolveVisitor::PostVisitComprehensionSubexpression(
       Type accu_type = accu_decl->type();
       Type step_type =
           GetComprehensionPartType(scope, comprehension.loop_step());
-      if (!inference_context_->IsAssignable(step_type, accu_type)) {
-        ReportTypeMismatch(comprehension.loop_step().id(), accu_type,
-                           step_type);
+      if (!CheckAssignable(comprehension.loop_step().id(), step_type,
+                           accu_type)) {
         break;
       }
       // With polymorphic bind, for bind-shaped comprehensions (the loop step
@@ -961,17 +1104,27 @@ void ResolveVisitor::PostVisitComprehensionSubexpression(
       // Type params shared with variables in the enclosing scope are not
       // generalized.
       if (use_polymorphic_bind_ && IsBindShapedComprehension(comprehension)) {
-        scope.accu_scope->UpdateLocalVariableType(
-            comprehension.accu_var(),
-            inference_context_->Generalize(
-                accu_type, VisibleLocalVariableTypes(*scope.parent)));
+        std::optional<Type> generalized = inference_context_->Generalize(
+            accu_type, VisibleLocalVariableTypes(*scope.parent));
+        if (!generalized.has_value()) {
+          ReportTypeComplexityLimitExceeded(comprehension.accu_init().id());
+          break;
+        }
+        scope.accu_scope->UpdateLocalVariableType(comprehension.accu_var(),
+                                                  *std::move(generalized));
       }
       break;
     }
     case ComprehensionArg::ITER_RANGE: {
-      Type range_type = inference_context_->FullySubstitute(
-          GetComprehensionPartType(scope, comprehension.iter_range()),
-          /*free_to_dyn=*/false);
+      std::optional<Type> substituted_range_type =
+          inference_context_->FullySubstitute(
+              GetComprehensionPartType(scope, comprehension.iter_range()),
+              /*free_to_dyn=*/false);
+      if (!substituted_range_type.has_value()) {
+        ReportTypeComplexityLimitExceeded(comprehension.iter_range().id());
+        break;
+      }
+      Type range_type = *std::move(substituted_range_type);
       Type iter_type = DynType();   // iter_var for non comprehensions v2.
       Type iter_type1 = DynType();  // iter_var for comprehensions v2.
       Type iter_type2 = DynType();  // iter_var2 for comprehensions v2.
@@ -993,15 +1146,19 @@ void ResolveVisitor::PostVisitComprehensionSubexpression(
         case TypeKind::kDyn:
         case TypeKind::kError:
           break;
-        default:
+        default: {
+          std::optional<std::string> range_type_name =
+              FormatFinalizedType(comprehension.iter_range().id(), range_type);
+          if (!range_type_name.has_value()) {
+            break;
+          }
           ReportIssue(TypeCheckIssue::CreateError(
               ast_->ComputeSourceLocation(comprehension.iter_range().id()),
-              absl::StrCat(
-                  "expression of type '",
-                  FormatTypeName(inference_context_->FinalizeType(range_type)),
-                  "' cannot be the range of a comprehension (must be "
-                  "list, map, or dynamic)")));
+              absl::StrCat("expression of type '", *range_type_name,
+                           "' cannot be the range of a comprehension (must be "
+                           "list, map, or dynamic)")));
           break;
+        }
       }
       if (comprehension.iter_var2().empty()) {
         scope.iter_scope->InsertVariableIfAbsent(
@@ -1065,9 +1222,16 @@ void ResolveVisitor::ResolveFunctionOverloads(const Expr& expr,
     arg_types.push_back(GetDeducedType(&expr.call_expr().args()[i]));
   }
 
-  std::optional<TypeInferenceContext::OverloadResolution> resolution =
+  TypeInferenceContext::OverloadResolutionResult result =
       inference_context_->ResolveOverload(decl, arg_types, is_receiver);
 
+  if (result.limit_exceeded) {
+    ReportTypeComplexityLimitExceeded(expr.id());
+    return;
+  }
+
+  const std::optional<TypeInferenceContext::OverloadResolution>& resolution =
+      result.resolution;
   if (!resolution.has_value()) {
     ReportIssue(TypeCheckIssue::CreateError(
         ast_->ComputeSourceLocation(expr.id()),
@@ -1239,6 +1403,10 @@ resolve_select_trail:
   for (auto iter = select_opts.rbegin(); iter != select_opts.rend(); ++iter) {
     ResolveSelectOperation(**iter, (*iter)->select_expr().field(),
                            (*iter)->select_expr().operand());
+    if (type_complexity_limit_exceeded_) {
+      // The rest of the chain has no operand type to check against.
+      return;
+    }
   }
 }
 
@@ -1280,7 +1448,8 @@ std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
     case TypeKind::kTypeParam: {
       // The operand is a free type variable. Bind it to dyn to prevent an
       // alternative type from being inferred.
-      if (inference_context_->IsAssignable(DynType(), operand_type)) {
+      if (inference_context_->IsAssignable(DynType(), operand_type) ==
+          Assignability::kAssignable) {
         return DynType();
       }
       break;
@@ -1289,19 +1458,26 @@ std::optional<Type> ResolveVisitor::CheckFieldType(int64_t id,
       break;
   }
 
+  std::optional<std::string> operand_type_name =
+      FormatFinalizedType(id, operand_type);
+  if (!operand_type_name.has_value()) {
+    return std::nullopt;
+  }
   ReportIssue(TypeCheckIssue::CreateError(
       ast_->ComputeSourceLocation(id),
-      absl::StrCat(
-          "expression of type '",
-          FormatTypeName(inference_context_->FinalizeType(operand_type)),
-          "' cannot be the operand of a select operation")));
+      absl::StrCat("expression of type '", *operand_type_name,
+                   "' cannot be the operand of a select operation")));
   return std::nullopt;
 }
 
 void ResolveVisitor::ResolveSelectOperation(const Expr& expr,
                                             absl::string_view field,
                                             const Expr& operand) {
-  Type operand_type = GetSelectOperandType(operand);
+  std::optional<Type> substituted_operand_type = GetSelectOperandType(operand);
+  if (!substituted_operand_type.has_value()) {
+    return;
+  }
+  const Type& operand_type = *substituted_operand_type;
 
   std::optional<Type> result_type;
   int64_t id = expr.id();
@@ -1345,7 +1521,11 @@ void ResolveVisitor::HandleOptSelect(const Expr& expr) {
     return;
   }
 
-  Type operand_type = GetSelectOperandType(*operand);
+  std::optional<Type> substituted_operand_type = GetSelectOperandType(*operand);
+  if (!substituted_operand_type.has_value()) {
+    return;
+  }
+  Type operand_type = *substituted_operand_type;
   OptionalType opt_operand_type;
   if (operand_type.IsOptional()) {
     opt_operand_type = operand_type.GetOptional();
@@ -1392,13 +1572,18 @@ void ResolveVisitor::HandleBlockIndex(const Expr* expr) {
   // params as for normal subexpressions. With polymorphic bind, generalize any
   // remaining free type params instead: each reference to the index is
   // inferred independently instead of constraining (or widening) the others.
-  Type type = use_polymorphic_bind_
-                  ? inference_context_->Generalize(
-                        GetDeducedType(expr),
-                        VisibleLocalVariableTypes(*current_scope_))
-                  : inference_context_->FinalizeType(GetDeducedType(expr));
+  std::optional<Type> type =
+      use_polymorphic_bind_
+          ? inference_context_->Generalize(
+                GetDeducedType(expr),
+                VisibleLocalVariableTypes(*current_scope_))
+          : inference_context_->FinalizeType(GetDeducedType(expr));
+  if (!type.has_value()) {
+    ReportTypeComplexityLimitExceeded(expr->id());
+    return;
+  }
 
-  VariableDecl decl = MakeVariableDecl(var_name, std::move(type));
+  VariableDecl decl = MakeVariableDecl(var_name, *std::move(type));
 
   // The C++ runtime requires that the indexes are topologically ordered.
   // They just come into scope in order as we walk the AST so we don't need
@@ -1427,6 +1612,10 @@ class ResolveRewriter : public AstRewriterBase {
         resolved_types_(resolved_types),
         options_(options) {}
   bool PostVisitRewrite(Expr& expr) override {
+    if (type_complexity_limit_expr_id_.has_value()) {
+      // The result is discarded.
+      return false;
+    }
     bool rewritten = false;
     if (auto iter = visitor_.attributes().find(&expr);
         iter != visitor_.attributes().end()) {
@@ -1471,15 +1660,20 @@ class ResolveRewriter : public AstRewriterBase {
 
     if (auto iter = visitor_.types().find(&expr);
         iter != visitor_.types().end()) {
-      cel::Type finalized_type = inference_context_.FinalizeType(iter->second);
-      auto flattened_type = FlattenType(finalized_type);
+      std::optional<Type> finalized_type =
+          inference_context_.FinalizeType(iter->second);
+      if (!finalized_type.has_value()) {
+        type_complexity_limit_expr_id_ = expr.id();
+        return rewritten;
+      }
+      auto flattened_type = FlattenType(*finalized_type);
 
       if (!flattened_type.ok()) {
         status_.Update(flattened_type.status());
         return rewritten;
       }
       type_map_[expr.id()] = *std::move(flattened_type);
-      resolved_types_[expr.id()] = finalized_type;
+      resolved_types_[expr.id()] = *finalized_type;
       rewritten = true;
     }
 
@@ -1488,8 +1682,16 @@ class ResolveRewriter : public AstRewriterBase {
 
   const absl::Status& status() const { return status_; }
 
+  // The id of the first expression visited whose type, with the type
+  // parameters bound over the whole expression applied, exceeds the type
+  // complexity limit. If set, the rewrite is incomplete.
+  std::optional<int64_t> type_complexity_limit_expr_id() const {
+    return type_complexity_limit_expr_id_;
+  }
+
  private:
   absl::Status status_;
+  std::optional<int64_t> type_complexity_limit_expr_id_;
   const ResolveVisitor& visitor_;
   const TypeInferenceContext& inference_context_;
   Ast::ReferenceMap& reference_map_;
@@ -1516,10 +1718,11 @@ absl::StatusOr<ValidationResult> TypeCheckerImpl::CheckImpl(
                        NamespaceGenerator::Create(env_.container()));
 
   TypeInferenceContext type_inference_context(
-      arena, options_.enable_legacy_null_assignment);
-  ResolveVisitor visitor(std::move(generator), env_, *ast,
-                         type_inference_context, issues, arena,
-                         options_.use_polymorphic_bind);
+      arena, options_.enable_legacy_null_assignment,
+      options_.max_type_complexity);
+  ResolveVisitor visitor(
+      std::move(generator), env_, *ast, type_inference_context, issues, arena,
+      options_.use_polymorphic_bind, options_.max_type_complexity);
 
   TraversalOptions opts;
   opts.use_comprehension_callbacks = true;
@@ -1530,6 +1733,10 @@ absl::StatusOr<ValidationResult> TypeCheckerImpl::CheckImpl(
     bool has_next = traversal.Step(visitor);
     if (!visitor.status().ok()) {
       return visitor.status();
+    }
+    if (visitor.type_complexity_limit_exceeded()) {
+      // Reported by the visitor. The rest of the expression is not checked.
+      return ValidationResult(std::move(issues));
     }
     if (visitor.error_count() > options_.max_error_issues) {
       error_limit_reached = true;
@@ -1579,6 +1786,15 @@ absl::StatusOr<ValidationResult> TypeCheckerImpl::CheckImpl(
   AstRewrite(ast->mutable_root_expr(), rewriter);
 
   CEL_RETURN_IF_ERROR(rewriter.status());
+
+  if (std::optional<int64_t> expr_id = rewriter.type_complexity_limit_expr_id();
+      expr_id.has_value()) {
+    // A type recorded for a subexpression can grow after the subexpression is
+    // checked, when type parameters in it are bound.
+    issues.push_back(MakeTypeComplexityLimitIssue(
+        *ast, *expr_id, options_.max_type_complexity));
+    return ValidationResult(std::move(issues));
+  }
 
   ast->set_is_checked(true);
   if (options_.use_json_field_names) {

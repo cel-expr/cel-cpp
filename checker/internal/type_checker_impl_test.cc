@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_replace.h"
 #include "cel/expr/conformance/proto2/test_all_types.pb.h"
 #include "cel/expr/conformance/proto3/test_all_types.pb.h"
 #include "checker/checker_options.h"
@@ -3606,6 +3608,360 @@ TEST(TypeCheckerImplTest, RecheckClearsStaleMetadata) {
   EXPECT_EQ(checked_ast->type_map().find(kStaleId),
             checked_ast->type_map().end());
 }
+
+// Returns an expression in which the type deduced for `x0` is a map nested
+// `depth` levels deep in both its key and its value: 2^(depth + 1) - 1 nodes.
+//
+// `body` is a bool expression with `x0` to `x<depth>` in scope.
+std::string NestedMapTypeExpr(int depth, absl::string_view body) {
+  std::string expr;
+  for (int i = 0; i < depth; ++i) {
+    absl::StrAppend(&expr, "x", i, " == {x", i + 1, ": x", i + 1, "} && ");
+  }
+  absl::StrAppend(&expr, body);
+  for (int i = depth; i >= 0; --i) {
+    expr = absl::StrCat("[].all(x", i, ", ", expr, ")");
+  }
+  return expr;
+}
+
+// Returns a list type nested `depth` levels deep: depth + 1 nodes.
+Type NestedListType(google::protobuf::Arena* arena, int depth, const Type& leaf) {
+  Type result = leaf;
+  for (int i = 0; i < depth; ++i) {
+    result = ListType(arena, result);
+  }
+  return result;
+}
+
+// Returns a map type nested `depth` levels deep in both its key and its value,
+// with `leaf` at the leaves: 2^(depth + 1) - 1 nodes.
+Type NestedMapType(google::protobuf::Arena* arena, int depth, const Type& leaf) {
+  if (depth == 0) {
+    return leaf;
+  }
+  Type param = NestedMapType(arena, depth - 1, leaf);
+  return MapType(arena, param, param);
+}
+
+std::vector<TypeCheckIssue> ErrorIssues(const ValidationResult& result) {
+  std::vector<TypeCheckIssue> errors;
+  for (const TypeCheckIssue& issue : result.GetIssues()) {
+    if (issue.severity() == Severity::kError) {
+      errors.push_back(issue);
+    }
+  }
+  return errors;
+}
+
+struct TypeComplexityLimitOptionTestCase {
+  std::string expr;
+  int max_type_complexity;
+  // The column of the expected error. Unset if the expression is valid.
+  std::optional<int> error_column;
+};
+
+class TypeComplexityLimitOptionTest
+    : public testing::TestWithParam<TypeComplexityLimitOptionTestCase> {};
+
+TEST_P(TypeComplexityLimitOptionTest, Check) {
+  const TypeComplexityLimitOptionTestCase& test_case = GetParam();
+  google::protobuf::Arena arena;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  // 5 nodes.
+  env.InsertVariableIfAbsent(
+      MakeVariableDecl("list_of_int", NestedListType(&arena, 4, IntType())));
+  // 41 nodes each, nested 40 deep.
+  env.InsertVariableIfAbsent(MakeVariableDecl(
+      "deep_list_of_int", NestedListType(&arena, 40, IntType())));
+  env.InsertVariableIfAbsent(MakeVariableDecl(
+      "deep_list_of_string", NestedListType(&arena, 40, StringType())));
+  // 31 nodes each.
+  env.InsertVariableIfAbsent(
+      MakeVariableDecl("map_of_int", NestedMapType(&arena, 4, IntType())));
+  env.InsertVariableIfAbsent(
+      MakeVariableDecl("map_of_dyn", NestedMapType(&arena, 4, DynType())));
+  CheckerOptions options;
+  options.max_type_complexity = test_case.max_type_complexity;
+  MacroRegistry registry;
+  ASSERT_THAT(cel::test::RegisterTestMacros(registry), IsOk());
+  TypeCheckerImpl impl(std::move(env), options);
+  ASSERT_OK_AND_ASSIGN(auto ast,
+                       MakeTestParsedAstWithMacros(test_case.expr, registry));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  if (!test_case.error_column.has_value()) {
+    EXPECT_TRUE(result.IsValid()) << result.FormatError();
+    return;
+  }
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(result.GetIssues(),
+              ElementsAre(IsIssueWithLocation(
+                  1, *test_case.error_column,
+                  absl::StrCat("maximum type complexity exceeded: ",
+                               test_case.max_type_complexity))));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TypeComplexityLimitOptionTest, TypeComplexityLimitOptionTest,
+    testing::Values(
+        // The limit is inclusive.
+        TypeComplexityLimitOptionTestCase{"[[[1]]]", 4, std::nullopt},
+        // Reported once, for the innermost list over the limit.
+        TypeComplexityLimitOptionTestCase{"[[[[[[1]]]]]]", 4, 2},
+        // The limit also applies to declared types.
+        TypeComplexityLimitOptionTestCase{"list_of_int", 4, 0},
+        // The first element of a list. The list is not deduced as list(dyn).
+        TypeComplexityLimitOptionTestCase{"[deep_list_of_int] == []", 4, 1},
+        // Binding the element type to the type of the first element is within
+        // the limit. Widening it for the second one is not. The list is not
+        // deduced as list(dyn).
+        TypeComplexityLimitOptionTestCase{"[map_of_int, map_of_dyn] == []", 5,
+                                          13},
+        // As above, for map values. The map is not deduced as map(int, dyn).
+        TypeComplexityLimitOptionTestCase{
+            "{1: map_of_int, 2: map_of_dyn} == {}", 5, 19},
+        // Reporting an optional element that isn't an optional. The rest of
+        // the elements are not checked.
+        TypeComplexityLimitOptionTestCase{"[?[[[1]]], ?1]", 4, 2},
+        // As above, for an optional map entry.
+        TypeComplexityLimitOptionTestCase{"{?1: [[[1]]], ?2: 1}", 4, 5},
+        // Joining the arguments of a call. Not reported as a missing overload.
+        TypeComplexityLimitOptionTestCase{
+            "deep_list_of_int == deep_list_of_string", 4, 17},
+        // A cel.@block initializer exceeding the limit stops before later ones.
+        TypeComplexityLimitOptionTestCase{
+            "cel.block([list_of_int, undefined_var], cel.index(0))", 4, 11}));
+
+TEST(TypeCheckerImplTest, TypeComplexityLimitStopsChecking) {
+  google::protobuf::Arena arena;
+  CheckerOptions options;
+  options.max_type_complexity = 4;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  TypeCheckerImpl impl(std::move(env), options);
+  ASSERT_OK_AND_ASSIGN(
+      auto ast, MakeTestParsedAst("[undefined1, [[[[[1]]]]], undefined2]"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  // Issues found before the limit was exceeded are kept. The rest of the
+  // expression is not checked.
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(
+      result.GetIssues(),
+      ElementsAre(
+          IsIssueWithSubstring(Severity::kError,
+                               "undeclared reference to 'undefined1'"),
+          IsIssueWithLocation(1, 14, "maximum type complexity exceeded: 4")));
+}
+
+TEST(TypeCheckerImplTest, TypeComplexityLimitDefault) {
+  google::protobuf::Arena arena;
+  {
+    TypeCheckEnv env(GetSharedTestingDescriptorPool());
+    ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+    TypeCheckerImpl impl(std::move(env));
+    // 63 nodes.
+    ASSERT_OK_AND_ASSIGN(auto ast,
+                         MakeTestParsedAst(NestedMapTypeExpr(
+                             5, "(true ? x0 : x0) == x0 && [x0] == [x0]")));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+    EXPECT_TRUE(result.IsValid()) << result.FormatError();
+  }
+  {
+    TypeCheckEnv env(GetSharedTestingDescriptorPool());
+    ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+    TypeCheckerImpl impl(std::move(env));
+    // 127 nodes.
+    ASSERT_OK_AND_ASSIGN(auto ast,
+                         MakeTestParsedAst(NestedMapTypeExpr(6, "true")));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+    EXPECT_FALSE(result.IsValid());
+    EXPECT_THAT(ErrorIssues(result),
+                ElementsAre(IsIssueWithSubstring(
+                    Severity::kError, "maximum type complexity exceeded: 64")));
+  }
+}
+
+struct TypeComplexityLimitTestCase {
+  // A bool expression with `x0` in scope, whose type has 127 nodes.
+  std::string body;
+  // The expected location of the error, as a column in `body`.
+  int column;
+};
+
+class TypeComplexityLimitTest
+    : public testing::TestWithParam<TypeComplexityLimitTestCase> {};
+
+TEST_P(TypeComplexityLimitTest, ReportsErrorOnce) {
+  const TypeComplexityLimitTestCase& test_case = GetParam();
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  google::protobuf::Arena arena;
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  TypeCheckerImpl impl(std::move(env));
+  std::string expr = NestedMapTypeExpr(6, test_case.body);
+  int body_offset = static_cast<int>(expr.find(test_case.body));
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(expr));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(ErrorIssues(result), ElementsAre(IsIssueWithLocation(
+                                       1, body_offset + test_case.column,
+                                       "maximum type complexity exceeded: 64")))
+      << result.FormatError();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TypeComplexityLimitTest, TypeComplexityLimitTest,
+    testing::Values(
+        // The result of a call.
+        TypeComplexityLimitTestCase{"(true ? x0 : x0) == x0", 6},
+        // The argument of a call is the error; the call is not reported.
+        TypeComplexityLimitTestCase{"[true ? x0 : x0] == []", 6},
+        // A list literal.
+        TypeComplexityLimitTestCase{"[x0] == []", 0},
+        // A map literal.
+        TypeComplexityLimitTestCase{"{1: x0} == {}", 0},
+        // The result of a comprehension.
+        TypeComplexityLimitTestCase{"[1].map(y, x0) == []", 7},
+        // The range of a comprehension.
+        TypeComplexityLimitTestCase{"x0.all(y, true)", 0},
+        // The operand of a field selection.
+        TypeComplexityLimitTestCase{"x0.foo == 1", 0},
+        // The rest of a chain of field selections is not checked.
+        TypeComplexityLimitTestCase{"x0.f.g.h == 1", 0},
+        // As above, where the chain is the target of a call.
+        TypeComplexityLimitTestCase{"x0.f.g.undefined()", 0}));
+
+TEST(TypeCheckerImplTest, TypeComplexityLimitReplacesTypeMismatch) {
+  google::protobuf::Arena arena;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  env.InsertVariableIfAbsent(
+      MakeVariableDecl("a", NestedListType(&arena, 4, IntType())));
+  env.set_expected_type(StringType());
+  CheckerOptions options;
+  options.max_type_complexity = 4;
+  TypeCheckerImpl impl(std::move(env), options);
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("a"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  // The mismatch can't be described without writing out the type.
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(result.GetIssues(),
+              ElementsAre(IsIssueWithLocation(
+                  1, 0, "maximum type complexity exceeded: 4")));
+}
+
+TEST(TypeCheckerImplTest, TypeComplexityLimitOnExpectedTypeAssignability) {
+  google::protobuf::Arena arena;
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  // Inverted from a realistic case (where the expression's inferred type would
+  // be large rather than the expected type): checking a small expression (`[]`)
+  // against a deeply nested expected type ensures the expression itself passes
+  // checking and `AssertExpectedType` hits `Assignability::kLimitExceeded`
+  // directly in `CheckAssignable`.
+  env.set_expected_type(NestedListType(&arena, 17, IntType()));
+  CheckerOptions options;
+  options.max_type_complexity = 4;
+  TypeCheckerImpl impl(std::move(env), options);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast, MakeTestParsedAst("[]"));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(result.GetIssues(),
+              ElementsAre(IsIssueWithLocation(
+                  1, 0, "maximum type complexity exceeded: 4")));
+}
+
+// Returns `count` conditions on a single variable `x0`. With n conditions, the
+// type deduced for `x0` is a map nested n + 1 levels deep in both its key and
+// its value: 2^(n + 2) - 1 nodes.
+std::string NestedMapConditions(int count) {
+  std::vector<std::string> conditions;
+  std::string operand = "x0";
+  for (int i = 0; i < count; ++i) {
+    conditions.push_back(absl::StrCat(operand, "[", operand, "[{}]] == {}"));
+    absl::StrAppend(&operand, "[{}]");
+  }
+  return absl::StrJoin(conditions, " && ");
+}
+
+absl::Status RegisterMapIndex(google::protobuf::Arena* arena, TypeCheckEnv& env) {
+  FunctionDecl index_op;
+  index_op.set_name("_[_]");
+  CEL_RETURN_IF_ERROR(index_op.AddOverload(
+      MakeOverloadDecl("index_list",
+                       /*return_type=*/TypeParamType("A"),
+                       ListType(arena, TypeParamType("A")), IntType())));
+  CEL_RETURN_IF_ERROR(index_op.AddOverload(
+      MakeOverloadDecl("index_map",
+                       /*return_type=*/TypeParamType("B"),
+                       MapType(arena, TypeParamType("A"), TypeParamType("B")),
+                       TypeParamType("A"))));
+  env.InsertOrReplaceFunction(std::move(index_op));
+  return absl::OkStatus();
+}
+
+struct NestedMapConditionsTestCase {
+  // `%s` is replaced by the conditions.
+  std::string format;
+  // The number of conditions that puts the largest deduced type exactly at
+  // the default limit.
+  int conditions_at_limit;
+};
+
+class NestedMapConditionsTest
+    : public testing::TestWithParam<NestedMapConditionsTestCase> {};
+
+TEST_P(NestedMapConditionsTest, DefaultLimit) {
+  const NestedMapConditionsTestCase& test_case = GetParam();
+  google::protobuf::Arena arena;
+  {
+    TypeCheckEnv env(GetSharedTestingDescriptorPool());
+    ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+    ASSERT_THAT(RegisterMapIndex(&arena, env), IsOk());
+    TypeCheckerImpl impl(std::move(env));
+    ASSERT_OK_AND_ASSIGN(
+        auto ast,
+        MakeTestParsedAst(absl::StrReplaceAll(
+            test_case.format,
+            {{"%s", NestedMapConditions(test_case.conditions_at_limit)}})));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+    EXPECT_TRUE(result.IsValid()) << result.FormatError();
+  }
+  {
+    TypeCheckEnv env(GetSharedTestingDescriptorPool());
+    ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+    ASSERT_THAT(RegisterMapIndex(&arena, env), IsOk());
+    TypeCheckerImpl impl(std::move(env));
+    ASSERT_OK_AND_ASSIGN(
+        auto ast,
+        MakeTestParsedAst(absl::StrReplaceAll(
+            test_case.format,
+            {{"%s", NestedMapConditions(test_case.conditions_at_limit + 1)}})));
+    ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+    EXPECT_FALSE(result.IsValid());
+    EXPECT_THAT(result.GetIssues(),
+                ElementsAre(IsIssueWithSubstring(
+                    Severity::kError, "maximum type complexity exceeded: 64")));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NestedMapConditionsTest, NestedMapConditionsTest,
+    testing::Values(
+        // The type of `x0` is only written out after the whole expression is
+        // checked. 63 nodes with 4 conditions.
+        NestedMapConditionsTestCase{"[{}].all(x0, %s)", 4},
+        // The result is a list of `x0`: 64 nodes with 4 conditions.
+        NestedMapConditionsTestCase{"[{}].map(x0, (%s) ? x0 : x0)", 4}));
 
 }  // namespace
 }  // namespace checker_internal

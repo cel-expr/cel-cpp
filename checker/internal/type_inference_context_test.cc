@@ -219,7 +219,7 @@ TEST(TypeInferenceContextTest, GeneralizeFreeTypeVars) {
       MapType(&arena, TypeParamType("K"), TypeParamType("K")));
   ASSERT_THAT(map_type, IsMapType(IsTypeParam("T%1"), IsTypeParam("T%1")));
 
-  Type generic = context.Generalize(map_type);
+  Type generic = context.Generalize(map_type).value();
   EXPECT_THAT(generic, IsMapType(IsTypeParam("%G1"), IsTypeParam("%G1")));
 
   // Each instantiation mints fresh type vars, preserving links between
@@ -236,9 +236,10 @@ TEST(TypeInferenceContextTest, GeneralizeSubstitutesBoundTypeVars) {
   Type map_type = context.InstantiateTypeParams(
       MapType(&arena, TypeParamType("K"), TypeParamType("V")));
   ASSERT_THAT(map_type, IsMapType(IsTypeParam("T%1"), IsTypeParam("T%2")));
-  ASSERT_TRUE(context.IsAssignable(StringType(), TypeParamType("T%1")));
+  ASSERT_EQ(context.IsAssignable(StringType(), TypeParamType("T%1")),
+            Assignability::kAssignable);
 
-  EXPECT_THAT(context.Generalize(map_type),
+  EXPECT_THAT(context.Generalize(map_type).value(),
               IsMapType(IsTypeKind(TypeKind::kString), IsTypeParam("%G2")));
 }
 
@@ -252,10 +253,11 @@ TEST(TypeInferenceContextTest, GeneralizeKeepsEnvironmentTypeVars) {
   Type env_type =
       context.InstantiateTypeParams(ListType(&arena, TypeParamType("E")));
   ASSERT_THAT(env_type, IsListType(IsTypeParam("T%3")));
-  ASSERT_TRUE(context.IsAssignable(TypeParamType("T%1"), TypeParamType("T%3")));
+  ASSERT_EQ(context.IsAssignable(TypeParamType("T%1"), TypeParamType("T%3")),
+            Assignability::kAssignable);
 
   Type env_types[] = {env_type};
-  Type generic = context.Generalize(map_type, env_types);
+  Type generic = context.Generalize(map_type, env_types).value();
   // T%1 is shared with the environment, so it stays monomorphic. Whether it is
   // reported as T%1 or T%3 depends on the binding direction.
   ASSERT_THAT(generic, IsTypeKind(TypeKind::kMap));
@@ -278,26 +280,31 @@ TEST(TypeInferenceContextTest, GeneralizeConcreteTypeIsUnchanged) {
   TypeInferenceContext context(&arena);
   Type list_type = ListType(&arena, IntType());
 
-  EXPECT_THAT(context.Generalize(list_type),
+  EXPECT_THAT(context.Generalize(list_type).value(),
               IsListType(IsTypeKind(TypeKind::kInt)));
 }
 
 TEST(TypeInferenceContextTest, GeneralizedTypeIsIndependentOfInstances) {
   google::protobuf::Arena arena;
   TypeInferenceContext context(&arena);
-  Type generic = context.Generalize(
-      context.InstantiateTypeParams(ListType(&arena, TypeParamType("E"))));
+  Type generic = context
+                     .Generalize(context.InstantiateTypeParams(
+                         ListType(&arena, TypeParamType("E"))))
+                     .value();
 
   // Binding one instance does not affect the generic type or other instances.
   Type instance1 = context.InstantiateTypeParams(generic);
   Type instance2 = context.InstantiateTypeParams(generic);
-  ASSERT_TRUE(context.IsAssignable(ListType(&arena, IntType()), instance1));
-  ASSERT_TRUE(context.IsAssignable(ListType(&arena, StringType()), instance2));
-  EXPECT_THAT(context.FinalizeType(instance1),
+  ASSERT_EQ(context.IsAssignable(ListType(&arena, IntType()), instance1),
+            Assignability::kAssignable);
+  ASSERT_EQ(context.IsAssignable(ListType(&arena, StringType()), instance2),
+            Assignability::kAssignable);
+  EXPECT_THAT(context.FinalizeType(instance1).value(),
               IsListType(IsTypeKind(TypeKind::kInt)));
-  EXPECT_THAT(context.FinalizeType(instance2),
+  EXPECT_THAT(context.FinalizeType(instance2).value(),
               IsListType(IsTypeKind(TypeKind::kString)));
-  EXPECT_THAT(context.Generalize(generic), IsListType(IsTypeParam("%G1")));
+  EXPECT_THAT(context.Generalize(generic).value(),
+              IsListType(IsTypeParam("%G1")));
 }
 
 // TODO(uncreated-issue/72): Does not consider any substitutions based on type
@@ -311,22 +318,25 @@ TEST(TypeInferenceContextTest, OpaqueTypeAssignable) {
 
   Type type = context.InstantiateTypeParams(type_type);
   ASSERT_THAT(type, IsTypeKind(TypeKind::kOpaque));
-  EXPECT_TRUE(context.IsAssignable(type, type));
+  EXPECT_EQ(context.IsAssignable(type, type), Assignability::kAssignable);
 }
 
 TEST(TypeInferenceContextTest, WrapperTypeAssignable) {
   google::protobuf::Arena arena;
   TypeInferenceContext context(&arena);
 
-  EXPECT_TRUE(context.IsAssignable(StringType(), StringWrapperType()));
-  EXPECT_TRUE(context.IsAssignable(NullType(), StringWrapperType()));
+  EXPECT_EQ(context.IsAssignable(StringType(), StringWrapperType()),
+            Assignability::kAssignable);
+  EXPECT_EQ(context.IsAssignable(NullType(), StringWrapperType()),
+            Assignability::kAssignable);
 }
 
 TEST(TypeInferenceContextTest, MismatchedTypeNotAssignable) {
   google::protobuf::Arena arena;
   TypeInferenceContext context(&arena);
 
-  EXPECT_FALSE(context.IsAssignable(IntType(), StringWrapperType()));
+  EXPECT_EQ(context.IsAssignable(IntType(), StringWrapperType()),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest, OverloadResolution) {
@@ -341,8 +351,10 @@ TEST(TypeInferenceContextTest, OverloadResolution) {
           MakeOverloadDecl("foo_double_double", DoubleType(), DoubleType(),
                            DoubleType())));
 
-  auto resolution = context.ResolveOverload(decl, {IntType(), IntType()},
-                                            /*is_receiver=*/false);
+  auto resolution = context
+                        .ResolveOverload(decl, {IntType(), IntType()},
+                                         /*is_receiver=*/false)
+                        .resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_THAT(resolution->result_type, IsTypeKind(TypeKind::kInt));
   EXPECT_THAT(resolution->overloads, SizeIs(1));
@@ -360,8 +372,10 @@ TEST(TypeInferenceContextTest, MultipleOverloadsResultTypeDyn) {
           MakeOverloadDecl("foo_double_double", DoubleType(), DoubleType(),
                            DoubleType())));
 
-  auto resolution = context.ResolveOverload(decl, {DynType(), DynType()},
-                                            /*is_receiver=*/false);
+  auto resolution = context
+                        .ResolveOverload(decl, {DynType(), DynType()},
+                                         /*is_receiver=*/false)
+                        .resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_THAT(resolution->result_type, IsTypeKind(TypeKind::kDyn));
   EXPECT_THAT(resolution->overloads, SizeIs(2));
@@ -384,7 +398,7 @@ TEST(TypeInferenceContextTest, ResolveOverloadBasic) {
                            DoubleType())));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {IntType(), IntType()}, false);
+      context.ResolveOverload(decl, {IntType(), IntType()}, false).resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_THAT(resolution->result_type, IsTypeKind(TypeKind::kInt));
   EXPECT_THAT(resolution->overloads, ElementsAre(IsOverloadDecl("add_int")));
@@ -402,7 +416,8 @@ TEST(TypeInferenceContextTest, ResolveOverloadFails) {
                            DoubleType())));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {IntType(), DoubleType()}, false);
+      context.ResolveOverload(decl, {IntType(), DoubleType()}, false)
+          .resolution;
   ASSERT_FALSE(resolution.has_value());
 }
 
@@ -417,7 +432,8 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithParamsNoMatch) {
                                    TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {IntType(), DoubleType()}, false);
+      context.ResolveOverload(decl, {IntType(), DoubleType()}, false)
+          .resolution;
   ASSERT_FALSE(resolution.has_value());
 }
 
@@ -434,7 +450,7 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithMixedParamsMatch) {
                                    TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {list_of_a, list_of_a}, false);
+      context.ResolveOverload(decl, {list_of_a, list_of_a}, false).resolution;
   ASSERT_TRUE(resolution.has_value()) << context.DebugString();
 }
 
@@ -452,7 +468,7 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithMixedParamsMatch2) {
                                    TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {list_of_a, list_of_int}, false);
+      context.ResolveOverload(decl, {list_of_a, list_of_int}, false).resolution;
   ASSERT_TRUE(resolution.has_value()) << context.DebugString();
   EXPECT_THAT(resolution->overloads, ElementsAre(IsOverloadDecl("equals")));
 }
@@ -468,7 +484,7 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithParamsMatches) {
                                    TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {IntType(), IntType()}, false);
+      context.ResolveOverload(decl, {IntType(), IntType()}, false).resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_TRUE(resolution->result_type.IsBool());
   EXPECT_THAT(resolution->overloads, ElementsAre(IsOverloadDecl("equals")));
@@ -487,27 +503,35 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithNestedParamsMatch) {
   Type list_of_a_instance = context.InstantiateTypeParams(list_of_a);
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(
-          decl, {list_of_a_instance, ListType(&arena, IntType())}, false);
+      context
+          .ResolveOverload(
+              decl, {list_of_a_instance, ListType(&arena, IntType())}, false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_TRUE(resolution->result_type.IsList());
 
-  EXPECT_THAT(
-      context.FinalizeType(resolution->result_type).AsList()->GetElement(),
-      IsTypeKind(TypeKind::kInt))
+  EXPECT_THAT(context.FinalizeType(resolution->result_type)
+                  .value()
+                  .AsList()
+                  ->GetElement(),
+              IsTypeKind(TypeKind::kInt))
       << context.DebugString();
 
   EXPECT_THAT(resolution->overloads, ElementsAre(IsOverloadDecl("add_list")));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution2 =
-      context.ResolveOverload(
-          decl, {ListType(&arena, IntType()), list_of_a_instance}, false);
+      context
+          .ResolveOverload(
+              decl, {ListType(&arena, IntType()), list_of_a_instance}, false)
+          .resolution;
   ASSERT_TRUE(resolution2.has_value());
   EXPECT_TRUE(resolution2->result_type.IsList());
 
-  EXPECT_THAT(
-      context.FinalizeType(resolution2->result_type).AsList()->GetElement(),
-      IsTypeKind(TypeKind::kInt))
+  EXPECT_THAT(context.FinalizeType(resolution2->result_type)
+                  .value()
+                  .AsList()
+                  ->GetElement(),
+              IsTypeKind(TypeKind::kInt))
       << context.DebugString();
 
   EXPECT_THAT(resolution2->overloads, ElementsAre(IsOverloadDecl("add_list")));
@@ -526,7 +550,8 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithNestedParamsNoMatch) {
   Type list_of_a_instance = context.InstantiateTypeParams(list_of_a);
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {list_of_a_instance, IntType()}, false);
+      context.ResolveOverload(decl, {list_of_a_instance, IntType()}, false)
+          .resolution;
   EXPECT_FALSE(resolution.has_value());
 }
 
@@ -543,20 +568,27 @@ TEST(TypeInferenceContextTest, InferencesAccumulate) {
   Type list_of_a_instance = context.InstantiateTypeParams(list_of_a);
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution1 =
-      context.ResolveOverload(decl, {list_of_a_instance, list_of_a_instance},
-                              false);
+      context
+          .ResolveOverload(decl, {list_of_a_instance, list_of_a_instance},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution1.has_value());
   EXPECT_TRUE(resolution1->result_type.IsList());
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution2 =
-      context.ResolveOverload(
-          decl, {resolution1->result_type, ListType(&arena, IntType())}, false);
+      context
+          .ResolveOverload(
+              decl, {resolution1->result_type, ListType(&arena, IntType())},
+              false)
+          .resolution;
   ASSERT_TRUE(resolution2.has_value());
   EXPECT_TRUE(resolution2->result_type.IsList());
 
-  EXPECT_THAT(
-      context.FinalizeType(resolution2->result_type).AsList()->GetElement(),
-      IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(resolution2->result_type)
+                  .value()
+                  .AsList()
+                  ->GetElement(),
+              IsTypeKind(TypeKind::kInt));
 
   EXPECT_THAT(resolution2->overloads, ElementsAre(IsOverloadDecl("add_list")));
 }
@@ -573,7 +605,8 @@ TEST(TypeInferenceContextTest, DebugString) {
                                                list_of_a)));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {list_of_int, list_of_int}, false);
+      context.ResolveOverload(decl, {list_of_int, list_of_int}, false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_TRUE(resolution->result_type.IsList());
 
@@ -610,13 +643,15 @@ TEST_P(TypeInferenceContextWrapperTypesTest, ResolvePrimitiveArg) {
   const TypeInferenceContextWrapperTypesTestCase& test_case = GetParam();
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context_.ResolveOverload(ternary_decl_,
-                               {BoolType(), test_case.wrapper_type,
-                                test_case.wrapped_primitive_type},
-                               false);
+      context_
+          .ResolveOverload(ternary_decl_,
+                           {BoolType(), test_case.wrapper_type,
+                            test_case.wrapped_primitive_type},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  EXPECT_THAT(context_.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context_.FinalizeType(resolution->result_type).value(),
               IsTypeKind(test_case.wrapper_type.kind()))
       << context_.DebugString();
 
@@ -627,12 +662,15 @@ TEST_P(TypeInferenceContextWrapperTypesTest, ResolveWrapperArg) {
   const TypeInferenceContextWrapperTypesTestCase& test_case = GetParam();
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context_.ResolveOverload(
-          ternary_decl_,
-          {BoolType(), test_case.wrapper_type, test_case.wrapper_type}, false);
+      context_
+          .ResolveOverload(
+              ternary_decl_,
+              {BoolType(), test_case.wrapper_type, test_case.wrapper_type},
+              false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  EXPECT_THAT(context_.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context_.FinalizeType(resolution->result_type).value(),
               IsTypeKind(test_case.wrapper_type.kind()))
       << context_.DebugString();
 
@@ -643,12 +681,14 @@ TEST_P(TypeInferenceContextWrapperTypesTest, ResolveNullArg) {
   const TypeInferenceContextWrapperTypesTestCase& test_case = GetParam();
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context_.ResolveOverload(ternary_decl_,
-                               {BoolType(), test_case.wrapper_type, NullType()},
-                               false);
+      context_
+          .ResolveOverload(ternary_decl_,
+                           {BoolType(), test_case.wrapper_type, NullType()},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  EXPECT_THAT(context_.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context_.FinalizeType(resolution->result_type).value(),
               IsTypeKind(test_case.wrapper_type.kind()))
       << context_.DebugString();
 
@@ -659,12 +699,14 @@ TEST_P(TypeInferenceContextWrapperTypesTest, NullWidens) {
   const TypeInferenceContextWrapperTypesTestCase& test_case = GetParam();
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context_.ResolveOverload(ternary_decl_,
-                               {BoolType(), NullType(), test_case.wrapper_type},
-                               false);
+      context_
+          .ResolveOverload(ternary_decl_,
+                           {BoolType(), NullType(), test_case.wrapper_type},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  EXPECT_THAT(context_.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context_.FinalizeType(resolution->result_type).value(),
               IsTypeKind(test_case.wrapper_type.kind()))
       << context_.DebugString();
 
@@ -675,13 +717,15 @@ TEST_P(TypeInferenceContextWrapperTypesTest, PrimitiveWidens) {
   const TypeInferenceContextWrapperTypesTestCase& test_case = GetParam();
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context_.ResolveOverload(ternary_decl_,
-                               {BoolType(), test_case.wrapped_primitive_type,
-                                test_case.wrapper_type},
-                               false);
+      context_
+          .ResolveOverload(ternary_decl_,
+                           {BoolType(), test_case.wrapped_primitive_type,
+                            test_case.wrapper_type},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  EXPECT_THAT(context_.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context_.FinalizeType(resolution->result_type).value(),
               IsTypeKind(test_case.wrapper_type.kind()))
       << context_.DebugString();
 
@@ -715,11 +759,13 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithUnionTypePromotion) {
                            TypeParamType("A"), TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {BoolType(), NullType(), IntWrapperType()},
-                              false);
+      context
+          .ResolveOverload(decl, {BoolType(), NullType(), IntWrapperType()},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context.FinalizeType(resolution->result_type).value(),
               IsTypeKind(TypeKind::kIntWrapper))
       << context.DebugString();
 
@@ -741,10 +787,10 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithTypeType) {
                                         TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {StringType()}, false);
+      context.ResolveOverload(decl, {StringType()}, false).resolution;
   ASSERT_TRUE(resolution.has_value());
 
-  auto result_type = context.FinalizeType(resolution->result_type);
+  auto result_type = context.FinalizeType(resolution->result_type).value();
   ASSERT_THAT(result_type, IsTypeKind(TypeKind::kType));
 
   EXPECT_THAT(result_type.AsType()->GetParameters(),
@@ -773,26 +819,29 @@ TEST(TypeInferenceContextTest, ResolveOverloadWithInferredTypeType) {
                                                 TypeParamType("A"))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(to_type_decl, {StringType()}, false);
+      context.ResolveOverload(to_type_decl, {StringType()}, false).resolution;
   ASSERT_TRUE(resolution.has_value());
 
   auto lhs_result_type = resolution->result_type;
   ASSERT_THAT(lhs_result_type, IsTypeKind(TypeKind::kType));
 
-  resolution = context.ResolveOverload(to_type_decl, {IntType()}, false);
+  resolution =
+      context.ResolveOverload(to_type_decl, {IntType()}, false).resolution;
   ASSERT_TRUE(resolution.has_value());
 
   auto rhs_result_type = resolution->result_type;
   ASSERT_THAT(rhs_result_type, IsTypeKind(TypeKind::kType));
 
-  resolution = context.ResolveOverload(
-      equals_decl, {rhs_result_type, lhs_result_type}, false);
+  resolution = context
+                   .ResolveOverload(equals_decl,
+                                    {rhs_result_type, lhs_result_type}, false)
+                   .resolution;
   ASSERT_TRUE(resolution.has_value());
-  auto result_type = context.FinalizeType(resolution->result_type);
+  auto result_type = context.FinalizeType(resolution->result_type).value();
   ASSERT_THAT(result_type, IsTypeKind(TypeKind::kBool));
 
-  auto inferred_lhs = context.FinalizeType(lhs_result_type);
-  auto inferred_rhs = context.FinalizeType(rhs_result_type);
+  auto inferred_lhs = context.FinalizeType(lhs_result_type).value();
+  auto inferred_rhs = context.FinalizeType(rhs_result_type).value();
 
   ASSERT_THAT(inferred_rhs, IsTypeKind(TypeKind::kType));
   ASSERT_THAT(inferred_lhs, IsTypeKind(TypeKind::kType));
@@ -813,16 +862,19 @@ TEST(TypeInferenceContextTest, AssignabilityContext) {
 
   {
     auto assignability_context = context.CreateAssignabilityContext();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntType(), list_of_a_instance.AsList()->GetElement()));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntType(), list_of_a_instance.AsList()->GetElement()));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntWrapperType(), list_of_a_instance.AsList()->GetElement()));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntWrapperType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
 
     assignability_context.UpdateInferredTypeAssignments();
   }
-  Type resolved_type = context.FinalizeType(list_of_a_instance);
+  Type resolved_type = context.FinalizeType(list_of_a_instance).value();
 
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kList));
   EXPECT_THAT(resolved_type.AsList()->GetElement(),
@@ -839,16 +891,18 @@ TEST(TypeInferenceContextTest, AssignabilityContextAbstractType) {
 
   {
     auto assignability_context = context.CreateAssignabilityContext();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        OptionalType(&arena, IntType()),
-        list_of_a_instance.AsList()->GetElement()));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        OptionalType(&arena, DynType()),
-        list_of_a_instance.AsList()->GetElement()));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  OptionalType(&arena, IntType()),
+                  list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  OptionalType(&arena, DynType()),
+                  list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
 
     assignability_context.UpdateInferredTypeAssignments();
   }
-  Type resolved_type = context.FinalizeType(list_of_a_instance);
+  Type resolved_type = context.FinalizeType(list_of_a_instance).value();
 
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kList));
   ASSERT_THAT(resolved_type.AsList()->GetElement(),
@@ -869,16 +923,18 @@ TEST(TypeInferenceContextTest, AssignabilityContextAbstractTypeWrapper) {
 
   {
     auto assignability_context = context.CreateAssignabilityContext();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        OptionalType(&arena, IntType()),
-        list_of_a_instance.AsList()->GetElement()));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        OptionalType(&arena, IntWrapperType()),
-        list_of_a_instance.AsList()->GetElement()));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  OptionalType(&arena, IntType()),
+                  list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  OptionalType(&arena, IntWrapperType()),
+                  list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
 
     assignability_context.UpdateInferredTypeAssignments();
   }
-  Type resolved_type = context.FinalizeType(list_of_a_instance);
+  Type resolved_type = context.FinalizeType(list_of_a_instance).value();
 
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kList));
   ASSERT_THAT(resolved_type.AsList()->GetElement(),
@@ -899,15 +955,18 @@ TEST(TypeInferenceContextTest, AssignabilityContextNotApplied) {
 
   {
     auto assignability_context = context.CreateAssignabilityContext();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntType(), list_of_a_instance.AsList()->GetElement()));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntType(), list_of_a_instance.AsList()->GetElement()));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntWrapperType(), list_of_a_instance.AsList()->GetElement()));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntWrapperType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
   }
 
-  Type resolved_type = context.FinalizeType(list_of_a_instance);
+  Type resolved_type = context.FinalizeType(list_of_a_instance).value();
 
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kList));
   EXPECT_THAT(resolved_type.AsList()->GetElement(), IsTypeKind(TypeKind::kDyn));
@@ -923,15 +982,17 @@ TEST(TypeInferenceContextTest, AssignabilityContextReset) {
 
   {
     auto assignability_context = context.CreateAssignabilityContext();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        IntType(), list_of_a_instance.AsList()->GetElement()));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  IntType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
     assignability_context.Reset();
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        DoubleType(), list_of_a_instance.AsList()->GetElement()));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  DoubleType(), list_of_a_instance.AsList()->GetElement()),
+              Assignability::kAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  Type resolved_type = context.FinalizeType(list_of_a_instance);
+  Type resolved_type = context.FinalizeType(list_of_a_instance).value();
 
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kList));
   EXPECT_THAT(resolved_type.AsList()->GetElement(),
@@ -946,8 +1007,10 @@ TEST(TypeInferenceContextTest,
   Type int_type = TypeType(&arena, IntType());
   Type string_type = TypeType(&arena, StringType());
 
-  EXPECT_TRUE(context.IsAssignable(int_type, string_type));
-  EXPECT_TRUE(context.IsAssignable(string_type, int_type));
+  EXPECT_EQ(context.IsAssignable(int_type, string_type),
+            Assignability::kAssignable);
+  EXPECT_EQ(context.IsAssignable(string_type, int_type),
+            Assignability::kAssignable);
 }
 
 TEST(TypeInferenceContextTest, TypeTypeAssignability_MapContainerErasure) {
@@ -957,7 +1020,8 @@ TEST(TypeInferenceContextTest, TypeTypeAssignability_MapContainerErasure) {
   Type map_int_uint = TypeType(&arena, MapType(&arena, IntType(), UintType()));
   Type map_dyn_dyn = TypeType(&arena, MapType(&arena, DynType(), DynType()));
 
-  EXPECT_TRUE(context.IsAssignable(map_int_uint, map_dyn_dyn));
+  EXPECT_EQ(context.IsAssignable(map_int_uint, map_dyn_dyn),
+            Assignability::kAssignable);
 }
 
 TEST(TypeInferenceContextTest, TypeTypeAssignability_ListContainerErasure) {
@@ -967,7 +1031,8 @@ TEST(TypeInferenceContextTest, TypeTypeAssignability_ListContainerErasure) {
   Type list_int = TypeType(&arena, ListType(&arena, IntType()));
   Type list_dyn = TypeType(&arena, ListType(&arena, DynType()));
 
-  EXPECT_TRUE(context.IsAssignable(list_int, list_dyn));
+  EXPECT_EQ(context.IsAssignable(list_int, list_dyn),
+            Assignability::kAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -979,9 +1044,10 @@ TEST(TypeInferenceContextTest,
       context.InstantiateTypeParams(TypeType(&arena, TypeParamType("T")));
   Type from_type = TypeType(&arena, IntType());
 
-  EXPECT_TRUE(context.IsAssignable(from_type, type_param_t));
+  EXPECT_EQ(context.IsAssignable(from_type, type_param_t),
+            Assignability::kAssignable);
 
-  Type resolved_type = context.FinalizeType(type_param_t);
+  Type resolved_type = context.FinalizeType(type_param_t).value();
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kType));
   EXPECT_THAT(resolved_type.AsType()->GetParameters(),
               ElementsAre(IsTypeKind(TypeKind::kInt)));
@@ -996,9 +1062,10 @@ TEST(TypeInferenceContextTest,
       context.InstantiateTypeParams(TypeType(&arena, TypeParamType("T")));
   Type to_type = TypeType(&arena, IntType());
 
-  EXPECT_TRUE(context.IsAssignable(type_param_t, to_type));
+  EXPECT_EQ(context.IsAssignable(type_param_t, to_type),
+            Assignability::kAssignable);
 
-  Type resolved_type = context.FinalizeType(type_param_t);
+  Type resolved_type = context.FinalizeType(type_param_t).value();
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kType));
   EXPECT_THAT(resolved_type.AsType()->GetParameters(),
               ElementsAre(IsTypeKind(TypeKind::kInt)));
@@ -1013,7 +1080,8 @@ TEST(TypeInferenceContextTest, TypeTypeAssignability_NestedTypeParam_Unifies) {
   Type type_param_r = context.InstantiateTypeParams(
       TypeType(&arena, TypeType(&arena, TypeParamType("R"))));
 
-  EXPECT_TRUE(context.IsAssignable(type_param_t, type_param_r));
+  EXPECT_EQ(context.IsAssignable(type_param_t, type_param_r),
+            Assignability::kAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1025,9 +1093,10 @@ TEST(TypeInferenceContextTest,
   Type to_type = context.InstantiateTypeParams(
       TypeType(&arena, TypeType(&arena, TypeParamType("T"))));
 
-  EXPECT_TRUE(context.IsAssignable(from_type, to_type));
+  EXPECT_EQ(context.IsAssignable(from_type, to_type),
+            Assignability::kAssignable);
 
-  Type resolved_type = context.FinalizeType(to_type);
+  Type resolved_type = context.FinalizeType(to_type).value();
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kType));
   Type inner_type = resolved_type.AsType()->GetType();
   ASSERT_THAT(inner_type, IsTypeKind(TypeKind::kType));
@@ -1044,9 +1113,10 @@ TEST(TypeInferenceContextTest,
   Type to_type = context.InstantiateTypeParams(
       TypeType(&arena, ListType(&arena, TypeParamType("T"))));
 
-  EXPECT_TRUE(context.IsAssignable(from_type, to_type));
+  EXPECT_EQ(context.IsAssignable(from_type, to_type),
+            Assignability::kAssignable);
 
-  Type resolved_type = context.FinalizeType(to_type);
+  Type resolved_type = context.FinalizeType(to_type).value();
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kType));
   Type inner_type = resolved_type.AsType()->GetType();
   ASSERT_THAT(inner_type, IsTypeKind(TypeKind::kList));
@@ -1062,9 +1132,10 @@ TEST(TypeInferenceContextTest,
   Type to_type = context.InstantiateTypeParams(TypeType(
       &arena, MapType(&arena, TypeParamType("K"), TypeParamType("V"))));
 
-  EXPECT_TRUE(context.IsAssignable(from_type, to_type));
+  EXPECT_EQ(context.IsAssignable(from_type, to_type),
+            Assignability::kAssignable);
 
-  Type resolved_type = context.FinalizeType(to_type);
+  Type resolved_type = context.FinalizeType(to_type).value();
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kType));
   Type inner_type = resolved_type.AsType()->GetType();
   ASSERT_THAT(inner_type, IsTypeKind(TypeKind::kMap));
@@ -1081,9 +1152,10 @@ TEST(TypeInferenceContextTest,
   Type to_type = context.InstantiateTypeParams(
       TypeType(&arena, OptionalType(&arena, TypeParamType("T"))));
 
-  EXPECT_TRUE(context.IsAssignable(from_type, to_type));
+  EXPECT_EQ(context.IsAssignable(from_type, to_type),
+            Assignability::kAssignable);
 
-  Type resolved_type = context.FinalizeType(to_type);
+  Type resolved_type = context.FinalizeType(to_type).value();
   ASSERT_THAT(resolved_type, IsTypeKind(TypeKind::kType));
   Type inner_type = resolved_type.AsType()->GetType();
   ASSERT_THAT(inner_type, IsTypeKind(TypeKind::kOpaque));
@@ -1100,7 +1172,8 @@ TEST(TypeInferenceContextTest,
       TypeType(&arena, ListType(&arena, TypeParamType("T"))));
   Type to_type = TypeType(&arena, IntType());
 
-  EXPECT_FALSE(context.IsAssignable(from_type, to_type));
+  EXPECT_EQ(context.IsAssignable(from_type, to_type),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1110,8 +1183,10 @@ TEST(TypeInferenceContextTest,
 
   Type param_t =
       context.InstantiateTypeParams(TypeType(&arena, TypeParamType("T")));
-  EXPECT_TRUE(context.IsAssignable(TypeType(&arena, StringType()), param_t));
-  EXPECT_FALSE(context.IsAssignable(param_t, TypeType(&arena, IntType())));
+  EXPECT_EQ(context.IsAssignable(TypeType(&arena, StringType()), param_t),
+            Assignability::kAssignable);
+  EXPECT_EQ(context.IsAssignable(param_t, TypeType(&arena, IntType())),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1123,7 +1198,8 @@ TEST(TypeInferenceContextTest,
       context.InstantiateTypeParams(TypeType(&arena, TypeParamType("T")));
   Type to_type = TypeType(&arena, param_t);
 
-  EXPECT_FALSE(context.IsAssignable(param_t, to_type));
+  EXPECT_EQ(context.IsAssignable(param_t, to_type),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1136,8 +1212,10 @@ TEST(TypeInferenceContextTest,
   Type param_r =
       context.InstantiateTypeParams(TypeType(&arena, TypeParamType("R")));
 
-  EXPECT_TRUE(context.IsAssignable(param_t, TypeType(&arena, param_r)));
-  EXPECT_FALSE(context.IsAssignable(param_r, TypeType(&arena, param_t)));
+  EXPECT_EQ(context.IsAssignable(param_t, TypeType(&arena, param_r)),
+            Assignability::kAssignable);
+  EXPECT_EQ(context.IsAssignable(param_r, TypeType(&arena, param_t)),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1150,7 +1228,8 @@ TEST(TypeInferenceContextTest,
   Type t_var = param_t.AsType()->GetType();
   Type map_type = TypeType(&arena, MapType(&arena, StringType(), t_var));
 
-  EXPECT_FALSE(context.IsAssignable(map_type, param_t));
+  EXPECT_EQ(context.IsAssignable(map_type, param_t),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1163,7 +1242,8 @@ TEST(TypeInferenceContextTest,
   Type t_var = param_t.AsType()->GetType();
   Type map_type = TypeType(&arena, MapType(&arena, StringType(), t_var));
 
-  EXPECT_FALSE(context.IsAssignable(param_t, map_type));
+  EXPECT_EQ(context.IsAssignable(param_t, map_type),
+            Assignability::kNotAssignable);
 }
 
 TEST(TypeInferenceContextTest,
@@ -1178,10 +1258,12 @@ TEST(TypeInferenceContextTest,
                                         TypeType(&arena, TypeParamType("T")))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {StringType(), TypeType(&arena, IntType())},
-                              false);
+      context
+          .ResolveOverload(decl, {StringType(), TypeType(&arena, IntType())},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context.FinalizeType(resolution->result_type).value(),
               IsTypeKind(TypeKind::kInt));
 }
 
@@ -1197,10 +1279,12 @@ TEST(TypeInferenceContextTest,
                                         TypeType(&arena, TypeParamType("T")))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {IntType(), TypeType(&arena, StringType())},
-                              false);
+      context
+          .ResolveOverload(decl, {IntType(), TypeType(&arena, StringType())},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context.FinalizeType(resolution->result_type).value(),
               IsTypeKind(TypeKind::kString));
 }
 
@@ -1218,11 +1302,14 @@ TEST(TypeInferenceContextTest,
               TypeType(&arena, ListType(&arena, TypeParamType("T"))))));
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(
-          decl, {StringType(), TypeType(&arena, ListType(&arena, IntType()))},
-          false);
+      context
+          .ResolveOverload(
+              decl,
+              {StringType(), TypeType(&arena, ListType(&arena, IntType()))},
+              false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_THAT(context.FinalizeType(resolution->result_type),
+  EXPECT_THAT(context.FinalizeType(resolution->result_type).value(),
               IsTypeKind(TypeKind::kInt));
 }
 
@@ -1238,12 +1325,15 @@ TEST(TypeInferenceContextTest, TypeTypeJoinToTypeDyn) {
   ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(
-          decl, {TypeType(&arena, IntType()), TypeType(&arena, UintType())},
-          false);
+      context
+          .ResolveOverload(
+              decl, {TypeType(&arena, IntType()), TypeType(&arena, UintType())},
+              false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-            "type(dyn)");
+  EXPECT_EQ(
+      FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+      "type(dyn)");
 }
 
 TEST(TypeInferenceContextTest, TypeTypeJoinNested) {
@@ -1252,13 +1342,16 @@ TEST(TypeInferenceContextTest, TypeTypeJoinNested) {
   ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl,
-                              {ListType(&arena, TypeType(&arena, IntType())),
-                               ListType(&arena, TypeType(&arena, UintType()))},
-                              false);
+      context
+          .ResolveOverload(decl,
+                           {ListType(&arena, TypeType(&arena, IntType())),
+                            ListType(&arena, TypeType(&arena, UintType()))},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-            "list(type(dyn))");
+  EXPECT_EQ(
+      FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+      "list(type(dyn))");
 }
 
 TEST(TypeInferenceContextTest, TypeTypeJoinSameType) {
@@ -1267,12 +1360,15 @@ TEST(TypeInferenceContextTest, TypeTypeJoinSameType) {
   ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
 
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(
-          decl, {TypeType(&arena, IntType()), TypeType(&arena, IntType())},
-          false);
+      context
+          .ResolveOverload(
+              decl, {TypeType(&arena, IntType()), TypeType(&arena, IntType())},
+              false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-            "type(int)");
+  EXPECT_EQ(
+      FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+      "type(int)");
 }
 
 TEST(TypeInferenceContextTest, TypeTypeJoinCoAssignableBindsTypeParam) {
@@ -1283,13 +1379,17 @@ TEST(TypeInferenceContextTest, TypeTypeJoinCoAssignableBindsTypeParam) {
   Type type_of_list_t = context.InstantiateTypeParams(
       TypeType(&arena, ListType(&arena, TypeParamType("T"))));
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(
-          decl, {type_of_list_t, TypeType(&arena, ListType(&arena, IntType()))},
-          false);
+      context
+          .ResolveOverload(
+              decl,
+              {type_of_list_t, TypeType(&arena, ListType(&arena, IntType()))},
+              false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-            "type(list(int))");
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_of_list_t)),
+  EXPECT_EQ(
+      FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+      "type(list(int))");
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_of_list_t).value()),
             "type(list(int))");
 }
 
@@ -1301,10 +1401,10 @@ TEST(TypeInferenceContextTest, TypeTypeJoinMismatchedSiblingFails) {
   Type int_map = MapType(&arena, IntType(), TypeType(&arena, IntType()));
   Type string_map = MapType(&arena, StringType(), TypeType(&arena, UintType()));
   // The type(...) values would decay to type(dyn), but the keys don't unify.
-  EXPECT_FALSE(
-      context.ResolveOverload(decl, {int_map, string_map}, false).has_value());
-  EXPECT_FALSE(
-      context.ResolveOverload(decl, {string_map, int_map}, false).has_value());
+  EXPECT_FALSE(context.ResolveOverload(decl, {int_map, string_map}, false)
+                   .resolution.has_value());
+  EXPECT_FALSE(context.ResolveOverload(decl, {string_map, int_map}, false)
+                   .resolution.has_value());
 }
 
 TEST(TypeInferenceContextTest, TypeTypeJoinNestedMismatchedSiblingFails) {
@@ -1316,8 +1416,8 @@ TEST(TypeInferenceContextTest, TypeTypeJoinNestedMismatchedSiblingFails) {
       ListType(&arena, MapType(&arena, IntType(), TypeType(&arena, IntType())));
   Type string_map = ListType(
       &arena, MapType(&arena, StringType(), TypeType(&arena, UintType())));
-  EXPECT_FALSE(
-      context.ResolveOverload(decl, {int_map, string_map}, false).has_value());
+  EXPECT_FALSE(context.ResolveOverload(decl, {int_map, string_map}, false)
+                   .resolution.has_value());
 }
 
 TEST(TypeInferenceContextTest, TypeTypeJoinSiblingBindsTypeParam) {
@@ -1328,14 +1428,17 @@ TEST(TypeInferenceContextTest, TypeTypeJoinSiblingBindsTypeParam) {
   Type map_of_k = context.InstantiateTypeParams(
       MapType(&arena, TypeParamType("K"), TypeType(&arena, IntType())));
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl,
-                              {map_of_k, MapType(&arena, StringType(),
-                                                 TypeType(&arena, UintType()))},
-                              false);
+      context
+          .ResolveOverload(decl,
+                           {map_of_k, MapType(&arena, StringType(),
+                                              TypeType(&arena, UintType()))},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-            "map(string, type(dyn))");
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(map_of_k)),
+  EXPECT_EQ(
+      FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+      "map(string, type(dyn))");
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(map_of_k).value()),
             "map(string, type(int))");
 }
 
@@ -1346,10 +1449,12 @@ TEST(TypeInferenceContextTest, TypeTypeJoinParameterlessType) {
 
   // A parameterless `type` is equivalent to type(dyn).
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {TypeType(), TypeType(&arena, IntType())},
-                              false);
+      context
+          .ResolveOverload(decl, {TypeType(), TypeType(&arena, IntType())},
+                           false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
-  EXPECT_TRUE(context.FinalizeType(resolution->result_type).IsType());
+  EXPECT_TRUE(context.FinalizeType(resolution->result_type).value().IsType());
 }
 
 TEST(TypeInferenceContextTest, ConcreteTypeTypeParamsAreInterchangeable) {
@@ -1357,8 +1462,9 @@ TEST(TypeInferenceContextTest, ConcreteTypeTypeParamsAreInterchangeable) {
   TypeInferenceContext context(&arena);
 
   // Declared (non type param) type(...) parameters accept any concrete type.
-  EXPECT_TRUE(context.IsAssignable(TypeType(&arena, IntType()),
-                                   TypeType(&arena, StringType())));
+  EXPECT_EQ(context.IsAssignable(TypeType(&arena, IntType()),
+                                 TypeType(&arena, StringType())),
+            Assignability::kAssignable);
 }
 
 // Returns the finalized result type of `same(lhs, rhs)`, where `same` is
@@ -1369,11 +1475,11 @@ std::string JoinedTypeName(const Type& lhs, const Type& rhs) {
   absl::StatusOr<FunctionDecl> decl = MakeSameTypeDecl();
   ABSL_CHECK_OK(decl.status());
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(*decl, {lhs, rhs}, false);
+      context.ResolveOverload(*decl, {lhs, rhs}, false).resolution;
   if (!resolution.has_value()) {
     return "<no matching overload>";
   }
-  return FormatTypeName(context.FinalizeType(resolution->result_type));
+  return FormatTypeName(context.FinalizeType(resolution->result_type).value());
 }
 
 TEST(TypeInferenceContextTest, JoinAsymmetricDynOpaqueTypes) {
@@ -1416,13 +1522,15 @@ TEST(TypeInferenceContextTest, FailedJoinLeavesBindingUnchanged) {
   google::protobuf::Arena arena;
   TypeInferenceContext context(&arena);
   Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
-  ASSERT_TRUE(context.IsAssignable(MapType(&arena, StringType(), UintType()),
-                                   type_var));
+  ASSERT_EQ(
+      context.IsAssignable(MapType(&arena, StringType(), UintType()), type_var),
+      Assignability::kAssignable);
 
-  EXPECT_FALSE(
-      context.IsAssignable(MapType(&arena, DynType(), IntType()), type_var));
+  EXPECT_EQ(
+      context.IsAssignable(MapType(&arena, DynType(), IntType()), type_var),
+      Assignability::kNotAssignable);
 
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_var)),
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_var).value()),
             "map(string, uint)");
 }
 
@@ -1434,16 +1542,18 @@ TEST(TypeInferenceContextTest, JoinFailureInLaterParameterIsNotAssignable) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    ASSERT_TRUE(assignability_context.IsAssignable(
-        MapType(&arena, StringType(), UintType()), type_var));
+    ASSERT_EQ(assignability_context.IsAssignable(
+                  MapType(&arena, StringType(), UintType()), type_var),
+              Assignability::kAssignable);
     // The keys could be widened to dyn, but the values don't unify.
-    EXPECT_FALSE(assignability_context.IsAssignable(
-        MapType(&arena, DynType(), IntType()), type_var));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  MapType(&arena, DynType(), IntType()), type_var),
+              Assignability::kNotAssignable);
     // The failed check leaves the earlier binding as it was.
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_var)),
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(type_var).value()),
             "map(string, uint)");
 }
 
@@ -1455,15 +1565,18 @@ TEST(TypeInferenceContextTest, JoinDoesNotWidenToRecursiveType) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    ASSERT_TRUE(assignability_context.IsAssignable(NullType(), type_var));
+    ASSERT_EQ(assignability_context.IsAssignable(NullType(), type_var),
+              Assignability::kAssignable);
     // Widening null to optional(T) would make T refer to itself, so the
     // binding is left as is.
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        OptionalType(&arena, type_var), type_var));
+    EXPECT_EQ(assignability_context.IsAssignable(OptionalType(&arena, type_var),
+                                                 type_var),
+              Assignability::kAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(type_var), IsTypeKind(TypeKind::kNull));
+  EXPECT_THAT(context.FinalizeType(type_var).value(),
+              IsTypeKind(TypeKind::kNull));
 }
 
 TEST(TypeInferenceContextTest, JoinDoesNotWidenToRecursiveTypeInParameter) {
@@ -1474,14 +1587,16 @@ TEST(TypeInferenceContextTest, JoinDoesNotWidenToRecursiveTypeInParameter) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    ASSERT_TRUE(assignability_context.IsAssignable(ListType(&arena, NullType()),
-                                                   type_var));
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        ListType(&arena, OptionalType(&arena, type_var)), type_var));
+    ASSERT_EQ(assignability_context.IsAssignable(ListType(&arena, NullType()),
+                                                 type_var),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  ListType(&arena, OptionalType(&arena, type_var)), type_var),
+              Assignability::kAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(type_var),
+  EXPECT_THAT(context.FinalizeType(type_var).value(),
               IsListType(IsTypeKind(TypeKind::kNull)));
 }
 
@@ -1507,18 +1622,23 @@ TEST(TypeInferenceContextTest, FailedCheckKeepsBindingsOfEarlierChecks) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), type_var_t));
+    ASSERT_EQ(assignability_context.IsAssignable(IntType(), type_var_t),
+              Assignability::kAssignable);
     // The keys are checked (binding U) before the values fail to match.
-    EXPECT_FALSE(assignability_context.IsAssignable(
-        MapType(&arena, StringType(), StringType()),
-        MapType(&arena, type_var_u, type_var_t)));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  MapType(&arena, StringType(), StringType()),
+                  MapType(&arena, type_var_u, type_var_t)),
+              Assignability::kNotAssignable);
     // U is free again, and T is still bound.
-    EXPECT_TRUE(assignability_context.IsAssignable(UintType(), type_var_u));
+    EXPECT_EQ(assignability_context.IsAssignable(UintType(), type_var_u),
+              Assignability::kAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(type_var_t), IsTypeKind(TypeKind::kInt));
-  EXPECT_THAT(context.FinalizeType(type_var_u), IsTypeKind(TypeKind::kUint));
+  EXPECT_THAT(context.FinalizeType(type_var_t).value(),
+              IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(type_var_u).value(),
+              IsTypeKind(TypeKind::kUint));
 }
 
 TEST(TypeInferenceContextTest, FailedCheckRestoresReplacedBinding) {
@@ -1529,15 +1649,18 @@ TEST(TypeInferenceContextTest, FailedCheckRestoresReplacedBinding) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), type_var));
+    ASSERT_EQ(assignability_context.IsAssignable(IntType(), type_var),
+              Assignability::kAssignable);
     // The dyn key rebinds T to dyn before the values fail to match.
-    EXPECT_FALSE(assignability_context.IsAssignable(
-        MapType(&arena, DynType(), StringType()),
-        MapType(&arena, ListType(&arena, type_var), IntType())));
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  MapType(&arena, DynType(), StringType()),
+                  MapType(&arena, ListType(&arena, type_var), IntType())),
+              Assignability::kNotAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(type_var), IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(type_var).value(),
+              IsTypeKind(TypeKind::kInt));
 }
 
 TEST(TypeInferenceContextTest, FailedCheckUnwindsMultipleChangesInOrder) {
@@ -1551,24 +1674,30 @@ TEST(TypeInferenceContextTest, FailedCheckUnwindsMultipleChangesInOrder) {
         context.CreateAssignabilityContext();
     // Param 0 binds T to int, param 1 widens T to dyn, and param 2 fails.
     // Rolling back newest first leaves T unbound rather than bound to int.
-    EXPECT_FALSE(assignability_context.IsAssignable(
-        OpaqueType(&arena, "opaque", {IntType(), DynType(), StringType()}),
-        OpaqueType(&arena, "opaque", {unbound, unbound, IntType()})));
-    EXPECT_TRUE(assignability_context.IsAssignable(StringType(), unbound));
+    EXPECT_EQ(
+        assignability_context.IsAssignable(
+            OpaqueType(&arena, "opaque", {IntType(), DynType(), StringType()}),
+            OpaqueType(&arena, "opaque", {unbound, unbound, IntType()})),
+        Assignability::kNotAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(StringType(), unbound),
+              Assignability::kAssignable);
 
     // Start with U bound to int. Param 0 widens U to int_wrapper, param 1
     // widens U to dyn, and param 2 fails. Rolling back newest first restores
     // U to int rather than int_wrapper.
-    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), bound));
-    EXPECT_FALSE(assignability_context.IsAssignable(
-        OpaqueType(&arena, "opaque",
-                   {IntWrapperType(), DynType(), StringType()}),
-        OpaqueType(&arena, "opaque", {bound, bound, IntType()})));
+    ASSERT_EQ(assignability_context.IsAssignable(IntType(), bound),
+              Assignability::kAssignable);
+    EXPECT_EQ(assignability_context.IsAssignable(
+                  OpaqueType(&arena, "opaque",
+                             {IntWrapperType(), DynType(), StringType()}),
+                  OpaqueType(&arena, "opaque", {bound, bound, IntType()})),
+              Assignability::kNotAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(unbound), IsTypeKind(TypeKind::kString));
-  EXPECT_THAT(context.FinalizeType(bound), IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(unbound).value(),
+              IsTypeKind(TypeKind::kString));
+  EXPECT_THAT(context.FinalizeType(bound).value(), IsTypeKind(TypeKind::kInt));
 }
 
 TEST(TypeInferenceContextTest, NestedJoinDiscardsBindingsOfFailedUnification) {
@@ -1583,20 +1712,26 @@ TEST(TypeInferenceContextTest, NestedJoinDiscardsBindingsOfFailedUnification) {
   {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
-    ASSERT_TRUE(assignability_context.IsAssignable(
-        nested_list_of_type(MapType(&arena, key_var, IntType())), elem_var));
+    ASSERT_EQ(
+        assignability_context.IsAssignable(
+            nested_list_of_type(MapType(&arena, key_var, IntType())), elem_var),
+        Assignability::kAssignable);
     // The failed unification is two levels below the join of the lists.
-    EXPECT_TRUE(assignability_context.IsAssignable(
-        nested_list_of_type(MapType(&arena, StringType(), StringType())),
-        elem_var));
+    EXPECT_EQ(
+        assignability_context.IsAssignable(
+            nested_list_of_type(MapType(&arena, StringType(), StringType())),
+            elem_var),
+        Assignability::kAssignable);
     // K is still free.
-    EXPECT_TRUE(assignability_context.IsAssignable(UintType(), key_var));
+    EXPECT_EQ(assignability_context.IsAssignable(UintType(), key_var),
+              Assignability::kAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(elem_var)),
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(elem_var).value()),
             "list(list(type(dyn)))");
-  EXPECT_THAT(context.FinalizeType(key_var), IsTypeKind(TypeKind::kUint));
+  EXPECT_THAT(context.FinalizeType(key_var).value(),
+              IsTypeKind(TypeKind::kUint));
 }
 
 TEST(TypeInferenceContextTest, DynArgWithMultipleOverloadsKeepsCommonResult) {
@@ -1617,11 +1752,12 @@ TEST(TypeInferenceContextTest, DynArgWithMultipleOverloadsKeepsCommonResult) {
   // Both overloads match and resolve to optional(dyn), so the result isn't
   // widened to dyn.
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {DynType(), IntType()}, false);
+      context.ResolveOverload(decl, {DynType(), IntType()}, false).resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_THAT(resolution->overloads, SizeIs(2));
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-            "optional_type(dyn)");
+  EXPECT_EQ(
+      FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+      "optional_type(dyn)");
 }
 
 TEST(TypeInferenceContextTest, ResolveOverloadResultIndependentOfOrder) {
@@ -1644,11 +1780,12 @@ TEST(TypeInferenceContextTest, ResolveOverloadResultIndependentOfOrder) {
     // Both overloads match and agree on list(string) once the argument is
     // bound.
     std::optional<TypeInferenceContext::OverloadResolution> resolution =
-        context.ResolveOverload(decl, {arg, DynType()}, false);
+        context.ResolveOverload(decl, {arg, DynType()}, false).resolution;
     ASSERT_TRUE(resolution.has_value());
     EXPECT_THAT(resolution->overloads, SizeIs(2));
-    EXPECT_EQ(FormatTypeName(context.FinalizeType(resolution->result_type)),
-              "list(string)")
+    EXPECT_EQ(
+        FormatTypeName(context.FinalizeType(resolution->result_type).value()),
+        "list(string)")
         << "generic_first: " << generic_first;
   }
 }
@@ -1670,7 +1807,8 @@ TEST(TypeInferenceContextTest, ResolveOverloadKeepsCommonResultWithFreeParam) {
   // Both overloads return the list they are given, whose element type is
   // still free.
   std::optional<TypeInferenceContext::OverloadResolution> resolution =
-      context.ResolveOverload(decl, {arg, ListType(&arena, DynType())}, false);
+      context.ResolveOverload(decl, {arg, ListType(&arena, DynType())}, false)
+          .resolution;
   ASSERT_TRUE(resolution.has_value());
   EXPECT_THAT(resolution->overloads, SizeIs(2));
   EXPECT_THAT(resolution->result_type,
@@ -1687,27 +1825,31 @@ TEST(TypeInferenceContextTest, DynAssignmentOnlyRebindsTargetTypeParam) {
     TypeInferenceContext::AssignabilityContext assignability_context =
         context.CreateAssignabilityContext();
     // T1 -> T0 -> int.
-    ASSERT_TRUE(assignability_context.IsAssignable(t1, t0));
-    ASSERT_TRUE(assignability_context.IsAssignable(IntType(), t0));
-    EXPECT_TRUE(assignability_context.IsAssignable(DynType(),
-                                                   OptionalType(&arena, t1)));
+    ASSERT_EQ(assignability_context.IsAssignable(t1, t0),
+              Assignability::kAssignable);
+    ASSERT_EQ(assignability_context.IsAssignable(IntType(), t0),
+              Assignability::kAssignable);
+    EXPECT_EQ(
+        assignability_context.IsAssignable(DynType(), OptionalType(&arena, t1)),
+        Assignability::kAssignable);
     assignability_context.UpdateInferredTypeAssignments();
   }
 
-  EXPECT_THAT(context.FinalizeType(t1), IsTypeKind(TypeKind::kDyn));
-  EXPECT_THAT(context.FinalizeType(t0), IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(t1).value(), IsTypeKind(TypeKind::kDyn));
+  EXPECT_THAT(context.FinalizeType(t0).value(), IsTypeKind(TypeKind::kInt));
 }
 
 TEST(TypeInferenceContextTest, DynAssignmentKeepsTypeParamBoundByEarlierCheck) {
   google::protobuf::Arena arena;
   TypeInferenceContext context(&arena);
   Type t0 = context.InstantiateTypeParams(TypeParamType("T0"));
-  ASSERT_TRUE(context.IsAssignable(IntType(), t0));
+  ASSERT_EQ(context.IsAssignable(IntType(), t0), Assignability::kAssignable);
 
   // T0 was inferred by an earlier check, so it isn't rebound.
-  EXPECT_TRUE(context.IsAssignable(DynType(), OptionalType(&arena, t0)));
+  EXPECT_EQ(context.IsAssignable(DynType(), OptionalType(&arena, t0)),
+            Assignability::kAssignable);
 
-  EXPECT_THAT(context.FinalizeType(t0), IsTypeKind(TypeKind::kInt));
+  EXPECT_THAT(context.FinalizeType(t0).value(), IsTypeKind(TypeKind::kInt));
 }
 
 TEST(TypeInferenceContextTest, DynParameterKeepsTypeParamBoundByEarlierCheck) {
@@ -1715,13 +1857,15 @@ TEST(TypeInferenceContextTest, DynParameterKeepsTypeParamBoundByEarlierCheck) {
   TypeInferenceContext context(&arena);
   Type t0 = context.InstantiateTypeParams(TypeParamType("T0"));
   Type t1 = context.InstantiateTypeParams(TypeParamType("T1"));
-  ASSERT_TRUE(context.IsAssignable(IntType(), t0));
-  ASSERT_TRUE(
-      context.IsAssignable(ListType(&arena, OptionalType(&arena, t0)), t1));
+  ASSERT_EQ(context.IsAssignable(IntType(), t0), Assignability::kAssignable);
+  ASSERT_EQ(
+      context.IsAssignable(ListType(&arena, OptionalType(&arena, t0)), t1),
+      Assignability::kAssignable);
 
-  EXPECT_TRUE(context.IsAssignable(ListType(&arena, DynType()), t1));
+  EXPECT_EQ(context.IsAssignable(ListType(&arena, DynType()), t1),
+            Assignability::kAssignable);
 
-  EXPECT_EQ(FormatTypeName(context.FinalizeType(t1)),
+  EXPECT_EQ(FormatTypeName(context.FinalizeType(t1).value()),
             "list(optional_type(int))");
 }
 
@@ -1730,9 +1874,397 @@ TEST(TypeInferenceContextTest, ErrorArgLeavesTypeParamsFree) {
   TypeInferenceContext context(&arena);
   Type t0 = context.InstantiateTypeParams(TypeParamType("T0"));
 
-  EXPECT_TRUE(context.IsAssignable(ErrorType(), OptionalType(&arena, t0)));
+  EXPECT_EQ(context.IsAssignable(ErrorType(), OptionalType(&arena, t0)),
+            Assignability::kAssignable);
 
-  EXPECT_THAT(context.FullySubstitute(t0), IsTypeKind(TypeKind::kTypeParam));
+  EXPECT_THAT(context.FullySubstitute(t0).value(),
+              IsTypeKind(TypeKind::kTypeParam));
+}
+
+// Returns a map type nested `depth` levels deep in both its key and its value,
+// with `leaf` at the leaves: 2^(depth + 1) - 1 nodes.
+Type NestedMapType(google::protobuf::Arena* arena, int depth, const Type& leaf) {
+  if (depth == 0) {
+    return leaf;
+  }
+  Type param = NestedMapType(arena, depth - 1, leaf);
+  return MapType(arena, param, param);
+}
+
+// Returns a type var that is bound through a chain of `depth` type vars, each
+// bound to a map from the next one to itself. Fully substituted, it is
+// `NestedMapType(depth, <free type var>)`.
+Type MakeNestedMapTypeVar(google::protobuf::Arena* arena, TypeInferenceContext& context,
+                          int depth) {
+  Type head = context.InstantiateTypeParams(TypeParamType("T"));
+  Type type_var = head;
+  for (int i = 0; i < depth; ++i) {
+    Type next = context.InstantiateTypeParams(TypeParamType("T"));
+    ABSL_CHECK(context.IsAssignable(MapType(arena, next, next), type_var) ==
+               Assignability::kAssignable);
+    type_var = next;
+  }
+  return head;
+}
+
+TEST(TypeInferenceContextTest, TypeComplexityLimitIsInclusive) {
+  google::protobuf::Arena arena;
+  // NestedMapType(3, ...) has 15 nodes.
+  {
+    TypeInferenceContext context(&arena,
+                                 /*enable_legacy_null_assignment=*/true,
+                                 /*max_type_complexity=*/15);
+    Type type_var = MakeNestedMapTypeVar(&arena, context, 3);
+    EXPECT_EQ(FormatTypeName(context.FinalizeType(type_var).value()),
+              FormatTypeName(NestedMapType(&arena, 3, DynType())));
+    EXPECT_TRUE(context.FullySubstitute(type_var).has_value());
+    EXPECT_TRUE(context.Generalize(type_var).has_value());
+    EXPECT_TRUE(context.GeneralizeWithCanonicalNames(type_var).has_value());
+    // One node over.
+    EXPECT_EQ(context.FinalizeType(ListType(&arena, type_var)), std::nullopt);
+  }
+  {
+    TypeInferenceContext context(&arena,
+                                 /*enable_legacy_null_assignment=*/true,
+                                 /*max_type_complexity=*/14);
+    Type type_var = MakeNestedMapTypeVar(&arena, context, 3);
+    EXPECT_EQ(context.FinalizeType(type_var), std::nullopt);
+    EXPECT_EQ(context.FullySubstitute(type_var), std::nullopt);
+    EXPECT_EQ(context.Generalize(type_var), std::nullopt);
+    EXPECT_EQ(context.Generalize(IntType(), {type_var}), std::nullopt);
+    EXPECT_EQ(context.GeneralizeWithCanonicalNames(type_var), std::nullopt);
+  }
+}
+
+TEST(TypeInferenceContextTest, IsAssignableLimitExceeded) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type lhs = MakeNestedMapTypeVar(&arena, context, 12);
+  Type rhs = MakeNestedMapTypeVar(&arena, context, 12);
+
+  EXPECT_EQ(context.IsAssignable(lhs, rhs), Assignability::kLimitExceeded);
+
+  TypeInferenceContext::AssignabilityContext assignability_context =
+      context.CreateAssignabilityContext();
+  EXPECT_EQ(assignability_context.IsAssignable(lhs, rhs),
+            Assignability::kLimitExceeded);
+
+  // The limit applies to each check separately.
+  EXPECT_EQ(assignability_context.IsAssignable(IntType(), IntType()),
+            Assignability::kAssignable);
+  EXPECT_EQ(context.IsAssignable(IntType(), StringType()),
+            Assignability::kNotAssignable);
+  Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+  EXPECT_EQ(context.IsAssignable(IntType(), type_var),
+            Assignability::kAssignable);
+  EXPECT_THAT(context.FinalizeType(type_var).value(),
+              IsTypeKind(TypeKind::kInt));
+}
+
+TEST(TypeInferenceContextTest, IsAssignableLimitExceededLeavesBindings) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type lhs = MakeNestedMapTypeVar(&arena, context, 12);
+  Type rhs = MakeNestedMapTypeVar(&arena, context, 12);
+  Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+
+  // The first parameter binds the type var before the second one exceeds the
+  // limit. Nothing is bound in the context.
+  EXPECT_EQ(context.IsAssignable(MapType(&arena, IntType(), lhs),
+                                 MapType(&arena, type_var, rhs)),
+            Assignability::kLimitExceeded);
+
+  EXPECT_THAT(context.FullySubstitute(type_var).value(),
+              IsTypeKind(TypeKind::kTypeParam));
+}
+
+TEST(TypeInferenceContextTest,
+     LimitExceededLeavesAssignabilityContextUnchanged) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type lhs = MakeNestedMapTypeVar(&arena, context, 12);
+  Type rhs = MakeNestedMapTypeVar(&arena, context, 12);
+  Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+
+  {
+    TypeInferenceContext::AssignabilityContext assignability_context =
+        context.CreateAssignabilityContext();
+    // The keys are checked (binding T) before the values exceed the limit.
+    EXPECT_EQ(
+        assignability_context.IsAssignable(MapType(&arena, IntType(), lhs),
+                                           MapType(&arena, type_var, rhs)),
+        Assignability::kLimitExceeded);
+    // T is free again.
+    EXPECT_EQ(assignability_context.IsAssignable(StringType(), type_var),
+              Assignability::kAssignable);
+    assignability_context.UpdateInferredTypeAssignments();
+  }
+
+  EXPECT_THAT(context.FinalizeType(type_var).value(),
+              IsTypeKind(TypeKind::kString));
+}
+
+// Returns a list type nested `depth` levels deep: depth + 1 nodes.
+Type NestedListType(google::protobuf::Arena* arena, int depth, const Type& leaf) {
+  Type result = leaf;
+  for (int i = 0; i < depth; ++i) {
+    result = ListType(arena, result);
+  }
+  return result;
+}
+
+// Returns a type var that is bound through a chain of `depth` type vars, each
+// bound to a list of the next one. Fully substituted, it is
+// `NestedListType(depth, <free type var>)`.
+Type MakeNestedListTypeVar(google::protobuf::Arena* arena, TypeInferenceContext& context,
+                           int depth) {
+  Type head = context.InstantiateTypeParams(TypeParamType("T"));
+  Type type_var = head;
+  for (int i = 0; i < depth; ++i) {
+    Type next = context.InstantiateTypeParams(TypeParamType("T"));
+    ABSL_CHECK(context.IsAssignable(ListType(arena, next), type_var) ==
+               Assignability::kAssignable);
+    type_var = next;
+  }
+  return head;
+}
+
+// A check is abandoned when the types involved are nested more deeply than a
+// type within the type complexity limit can be, however few nodes it visits.
+TEST(TypeInferenceContextTest, IsAssignableNestingLimitExceeded) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type nested = MakeNestedListTypeVar(&arena, context, 200);
+  Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+
+  EXPECT_EQ(context.IsAssignable(nested, type_var),
+            Assignability::kLimitExceeded);
+
+  TypeInferenceContext::AssignabilityContext assignability_context =
+      context.CreateAssignabilityContext();
+  EXPECT_EQ(assignability_context.IsAssignable(nested, type_var),
+            Assignability::kLimitExceeded);
+  // The limit applies to each check separately.
+  EXPECT_EQ(assignability_context.IsAssignable(IntType(), type_var),
+            Assignability::kAssignable);
+}
+
+TEST(TypeInferenceContextTest, VeryDeeplyNestedTypeVarsExceedLimit) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
+  Type lhs = MakeNestedListTypeVar(&arena, context, 50000);
+  Type rhs = MakeNestedListTypeVar(&arena, context, 50000);
+  Type type_var = context.InstantiateTypeParams(TypeParamType("T"));
+
+  EXPECT_EQ(context.IsAssignable(lhs, type_var), Assignability::kLimitExceeded);
+  EXPECT_EQ(context.IsAssignable(lhs, rhs), Assignability::kLimitExceeded);
+  EXPECT_TRUE(context.ResolveOverload(decl, {lhs, rhs}, false).limit_exceeded);
+  EXPECT_EQ(context.FinalizeType(lhs), std::nullopt);
+  EXPECT_EQ(context.Generalize(lhs), std::nullopt);
+}
+
+// Types within the type complexity limit can be joined, however deeply they are
+// nested and whichever parts of them have to be widened.
+TEST(TypeInferenceContextTest, JoinOfTypesAtComplexityLimit) {
+  google::protobuf::Arena arena;
+  // The most deeply nested type with 64 nodes.
+  auto deep = [&arena](const Type& leaf) {
+    return NestedListType(&arena, 63, leaf);
+  };
+  // NestedMapType(5, ...) has 63 nodes; with the list, 64.
+  auto wide = [&arena](const Type& leaf) {
+    return ListType(&arena, NestedMapType(&arena, 5, leaf));
+  };
+  auto wide_type_of = [&arena](const Type& type) {
+    return NestedMapType(&arena, 4, TypeType(&arena, type));
+  };
+
+  struct TestCase {
+    std::vector<Type> elements;
+    Type expected;
+  };
+  std::vector<TestCase> test_cases = {
+      {{deep(IntType()), deep(DynType())}, deep(DynType())},
+      {{deep(IntWrapperType()), deep(IntType())}, deep(IntWrapperType())},
+      {{deep(NullType()), deep(IntWrapperType())}, deep(IntWrapperType())},
+      {{wide(IntType()), wide(DynType())}, wide(DynType())},
+      {{wide(DynType()), wide(IntType())}, wide(DynType())},
+      {{wide(IntType()), wide(IntWrapperType()), wide(NullType())},
+       wide(IntWrapperType())},
+      {{wide(NullType()), wide(IntWrapperType()), wide(IntType())},
+       wide(IntWrapperType())},
+      {{wide_type_of(IntType()), wide_type_of(UintType())},
+       wide_type_of(DynType())},
+  };
+  for (const TestCase& test_case : test_cases) {
+    TypeInferenceContext context(&arena);
+    Type elem_type = context.InstantiateTypeParams(TypeParamType("E"));
+    TypeInferenceContext::AssignabilityContext assignability_context =
+        context.CreateAssignabilityContext();
+    for (const Type& element : test_case.elements) {
+      ASSERT_EQ(assignability_context.IsAssignable(element, elem_type),
+                Assignability::kAssignable);
+    }
+    assignability_context.UpdateInferredTypeAssignments();
+
+    std::optional<Type> finalized = context.FinalizeType(elem_type);
+    ASSERT_TRUE(finalized.has_value());
+    EXPECT_EQ(FormatTypeName(*finalized), FormatTypeName(test_case.expected));
+  }
+}
+
+// As above, for the most deeply nested type, where each level is a `type`
+// known only through a type var that was bound by an earlier check in the same
+// context.
+TEST(TypeInferenceContextTest,
+     JoinOfMostDeeplyNestedTypeVarsAtComplexityLimit) {
+  constexpr int kDepth = 63;
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  TypeInferenceContext::AssignabilityContext assignability_context =
+      context.CreateAssignabilityContext();
+  // Returns a type var that is `type` nested kDepth levels deep, with `leaf`
+  // innermost.
+  auto make_nested_type_var = [&](const Type& leaf) {
+    Type head = context.InstantiateTypeParams(TypeParamType("T"));
+    Type type_var = head;
+    for (int i = 0; i < kDepth; ++i) {
+      Type next = context.InstantiateTypeParams(TypeParamType("T"));
+      ABSL_CHECK(assignability_context.IsAssignable(TypeType(&arena, next),
+                                                    type_var) ==
+                 Assignability::kAssignable);
+      type_var = next;
+    }
+    ABSL_CHECK(assignability_context.IsAssignable(leaf, type_var) ==
+               Assignability::kAssignable);
+    return head;
+  };
+  Type lhs = make_nested_type_var(IntType());
+  Type rhs = make_nested_type_var(IntWrapperType());
+
+  EXPECT_EQ(assignability_context.IsAssignable(lhs, rhs),
+            Assignability::kAssignable);
+  assignability_context.UpdateInferredTypeAssignments();
+
+  std::optional<Type> finalized = context.FinalizeType(rhs);
+  ASSERT_TRUE(finalized.has_value());
+  Type innermost = *finalized;
+  for (int i = 0; i < kDepth; ++i) {
+    ASSERT_TRUE(innermost.IsType());
+    innermost = innermost.GetType().GetType();
+  }
+  EXPECT_THAT(innermost, IsTypeKind(TypeKind::kIntWrapper));
+}
+
+// Types within the type complexity limit can be joined if they are only known
+// through type var bindings.
+TEST(TypeInferenceContextTest, JoinOfTypeVarsAtComplexityLimit) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  ASSERT_OK_AND_ASSIGN(FunctionDecl decl, MakeSameTypeDecl());
+  // 63 nodes each when fully substituted.
+  Type lhs = MakeNestedMapTypeVar(&arena, context, 5);
+  Type rhs = MakeNestedMapTypeVar(&arena, context, 5);
+
+  TypeInferenceContext::OverloadResolutionResult result =
+      context.ResolveOverload(decl, {lhs, rhs}, false);
+
+  EXPECT_FALSE(result.limit_exceeded);
+  ASSERT_TRUE(result.resolution.has_value());
+  EXPECT_EQ(FormatTypeName(
+                context.FinalizeType(result.resolution->result_type).value()),
+            FormatTypeName(NestedMapType(&arena, 5, DynType())));
+}
+
+// Binding the type params of a type to dyn walks the whole type. A type over
+// the type complexity limit abandons the check.
+TEST(TypeInferenceContextTest, DynAssignmentToTypeOverComplexityLimit) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena,
+                               /*enable_legacy_null_assignment=*/true,
+                               /*max_type_complexity=*/4);
+  Type within_limit = context.InstantiateTypeParams(TypeParamType("T"));
+  Type over_limit = context.InstantiateTypeParams(TypeParamType("T"));
+
+  // 4 nodes.
+  EXPECT_EQ(
+      context.IsAssignable(DynType(), NestedListType(&arena, 3, within_limit)),
+      Assignability::kAssignable);
+  EXPECT_THAT(context.FinalizeType(within_limit).value(),
+              IsTypeKind(TypeKind::kDyn));
+  // 5 nodes. The type param is left unbound.
+  EXPECT_EQ(
+      context.IsAssignable(DynType(), NestedListType(&arena, 4, over_limit)),
+      Assignability::kLimitExceeded);
+  EXPECT_THAT(context.FullySubstitute(over_limit).value(),
+              IsTypeKind(TypeKind::kTypeParam));
+}
+
+// Checking that a `type(...)` is concrete walks the whole type. A type over
+// the type complexity limit abandons the check.
+TEST(TypeInferenceContextTest, TypeOfTypeOverComplexityLimit) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena,
+                               /*enable_legacy_null_assignment=*/true,
+                               /*max_type_complexity=*/4);
+
+  // Concrete type values are interchangeable. 4 nodes each.
+  EXPECT_EQ(context.IsAssignable(
+                TypeType(&arena, NestedListType(&arena, 2, IntType())),
+                TypeType(&arena, NestedListType(&arena, 2, StringType()))),
+            Assignability::kAssignable);
+  // 5 nodes each.
+  EXPECT_EQ(context.IsAssignable(
+                TypeType(&arena, NestedListType(&arena, 3, IntType())),
+                TypeType(&arena, NestedListType(&arena, 3, StringType()))),
+            Assignability::kLimitExceeded);
+}
+
+// Matching a later overload can bind a type param in the result of an earlier
+// one, pushing that earlier result over the type complexity limit.
+TEST(TypeInferenceContextTest,
+     ResolveOverloadEarlierResultOverComplexityLimit) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena,
+                               /*enable_legacy_null_assignment=*/true,
+                               /*max_type_complexity=*/4);
+  // 4 nodes.
+  Type list_of_int = NestedListType(&arena, 3, IntType());
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl(
+          "f",
+          MakeOverloadDecl("f_generic", ListType(&arena, TypeParamType("A")),
+                           TypeParamType("A"), DynType()),
+          MakeOverloadDecl("f_specific", IntType(), list_of_int, IntType())));
+  Type arg = context.InstantiateTypeParams(TypeParamType("X"));
+
+  // The first overload matches with result list(X) (2 nodes). The second binds
+  // X to list_of_int (4 nodes) with result int (1 node); updating the first
+  // overload's result produces 5 nodes.
+  TypeInferenceContext::OverloadResolutionResult result =
+      context.ResolveOverload(decl, {arg, DynType()}, /*is_receiver=*/false);
+  EXPECT_TRUE(result.limit_exceeded);
+  EXPECT_EQ(result.resolution, std::nullopt);
+}
+
+TEST(TypeInferenceContextTest, InstantiateTypeParamsDeeplyNestedType) {
+  constexpr int kDepth = 100000;
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+  Type type = TypeParamType("T");
+  for (int i = 0; i < kDepth; ++i) {
+    type = ListType(&arena, type);
+  }
+
+  Type instantiated = context.InstantiateTypeParams(type);
+
+  for (int i = 0; i < kDepth; ++i) {
+    ASSERT_TRUE(instantiated.IsList());
+    instantiated = instantiated.GetList().GetElement();
+  }
+  EXPECT_THAT(instantiated, IsTypeKind(TypeKind::kTypeParam));
 }
 
 }  // namespace

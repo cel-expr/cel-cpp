@@ -249,6 +249,7 @@ cc_library(
     hdrs = ["type_inference_context.h"],
     deps = [
         ":builtins_arena",
+        "//checker:checker_options",
         "//common:decl",
         "//common:format_type_name",
         "//common:standard_definitions",

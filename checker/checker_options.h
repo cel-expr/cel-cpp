@@ -86,6 +86,16 @@ struct CheckerOptions {
   // type5(T)->type(type(type(type(type(T)))))); type5(type5(T)) -> type10(T)
   int max_type_decl_nesting = 13;
 
+  // Maximum type complexity allowed for any subexpression.
+  //
+  // Type complexity is an abstract unit of work that loosely maps to the node
+  // count of a type, counting the type itself and each of its parameters
+  // recursively (e.g. map(string, list(int)) has 4 nodes).
+  //
+  // If exceeded, the checker reports an error issue for the subexpression and
+  // stops checking: the rest of the expression is not checked.
+  int max_type_complexity = 64;
+
   // If true, the checker will include the resolved function name in the
   // reference map for the function call expr.
   //

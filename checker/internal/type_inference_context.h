@@ -30,11 +30,21 @@
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "checker/checker_options.h"
 #include "common/decl.h"
 #include "common/type.h"
 #include "google/protobuf/arena.h"
 
 namespace cel::checker_internal {
+
+// The outcome of an assignability check.
+enum class Assignability {
+  kAssignable,
+  kNotAssignable,
+  // The check was abandoned because the types involved exceed the type
+  // complexity limit. Nothing was determined about the types.
+  kLimitExceeded,
+};
 
 // Class manages context for type inferences in the type checker.
 // TODO(uncreated-issue/72): for now, just checks assignability for concrete types.
@@ -53,6 +63,16 @@ class TypeInferenceContext {
     std::vector<OverloadDecl> overloads;
   };
 
+  // The result of `ResolveOverload`.
+  struct OverloadResolutionResult {
+    // True if resolution was abandoned because the types involved exceed the
+    // type complexity limit. `resolution` is unset.
+    bool limit_exceeded = false;
+    // The result type and the applicable overloads. Unset if no overload is
+    // applicable.
+    std::optional<OverloadResolution> resolution;
+  };
+
  private:
   // Alias for a map from type var name to the type it is bound to.
   //
@@ -60,13 +80,19 @@ class TypeInferenceContext {
   // without affecting final assigned types.
   using SubstitutionMap = absl::flat_hash_map<absl::string_view, Type>;
 
-  // The speculative type var bindings made during assignability checks.
+  // The speculative type var bindings made during assignability checks, and
+  // the limits on a single check.
   //
   // Bindings can be marked with a checkpoint and later restored to it, so
   // that a part of a check that does not work out leaves no bindings behind.
   class SubstitutionTracker {
    public:
-    SubstitutionTracker() = default;
+    // `max_steps` and `max_depth` limit each check: the number of steps it
+    // may take (see `ScopedStep`), and how deeply those steps may nest.
+    SubstitutionTracker(int64_t max_steps, int64_t max_depth)
+        : max_steps_(max_steps),
+          max_depth_(max_depth),
+          remaining_steps_(max_steps) {}
 
     SubstitutionTracker(const SubstitutionTracker&) = delete;
     SubstitutionTracker& operator=(const SubstitutionTracker&) = delete;
@@ -97,6 +123,42 @@ class TypeInferenceContext {
     // Removes all bindings. There must be no open checkpoint.
     void Clear();
 
+    // Starts counting the steps of a new check.
+    void BeginCheck() {
+      ABSL_DCHECK_EQ(depth_, 0);
+      remaining_steps_ = max_steps_;
+      limit_exceeded_ = false;
+    }
+
+    // Whether the current check exceeded a limit. If so, the check was
+    // abandoned: what the functions involved returned is not meaningful, and
+    // the result of the check is `Assignability::kLimitExceeded`.
+    bool limit_exceeded() const { return limit_exceeded_; }
+
+    // Abandons the current check: a type involved exceeds the type complexity
+    // limit.
+    void SetLimitExceeded() { limit_exceeded_ = true; }
+
+    // Counts one step of the current check. For as long as the object lives,
+    // the steps that follow are nested one level deeper.
+    class ScopedStep {
+     public:
+      explicit ScopedStep(SubstitutionTracker& tracker)
+          : tracker_(tracker), ok_(tracker.EnterStep()) {}
+
+      ScopedStep(const ScopedStep&) = delete;
+      ScopedStep& operator=(const ScopedStep&) = delete;
+
+      ~ScopedStep() { tracker_.LeaveStep(); }
+
+      // False if the check has exceeded a limit and has to be abandoned.
+      bool ok() const { return ok_; }
+
+     private:
+      SubstitutionTracker& tracker_;
+      bool ok_;
+    };
+
    private:
     // A change to `bindings_` that an open checkpoint may have to undo.
     struct Change {
@@ -105,11 +167,31 @@ class TypeInferenceContext {
       std::optional<Type> previous;
     };
 
+    bool EnterStep() {
+      ++depth_;
+      if (limit_exceeded_) {
+        return false;
+      }
+      if (remaining_steps_ <= 0 || depth_ > max_depth_) {
+        limit_exceeded_ = true;
+        return false;
+      }
+      --remaining_steps_;
+      return true;
+    }
+
+    void LeaveStep() { --depth_; }
+
     SubstitutionMap bindings_;
     // The changes made since the outermost open checkpoint, in order.
     std::vector<Change> undo_log_;
     // The number of open checkpoints.
     size_t checkpoint_depth_ = 0;
+    int64_t max_steps_;
+    int64_t max_depth_;
+    int64_t remaining_steps_;
+    int64_t depth_ = 0;
+    bool limit_exceeded_ = false;
   };
 
   // Opens a checkpoint on a tracker and rolls it back when destroyed, unless
@@ -151,10 +233,10 @@ class TypeInferenceContext {
     // substitutions and any additional prospective substitutions in the parent
     // inference context.
     //
-    // If this returns false, the context is left as it was before the call:
-    // substitutions from the parts of the types that were checked before the
-    // mismatch are discarded.
-    bool IsAssignable(const Type& from, const Type& to);
+    // Unless this returns `kAssignable`, the context is left as it was before
+    // the call: substitutions from the parts of the types that were checked
+    // before the check stopped are discarded.
+    Assignability IsAssignable(const Type& from, const Type& to);
 
     // Applies any prospective type assignments to the parent inference context.
     //
@@ -171,7 +253,9 @@ class TypeInferenceContext {
 
    private:
     explicit AssignabilityContext(TypeInferenceContext& inference_context)
-        : inference_context_(inference_context) {}
+        : inference_context_(inference_context),
+          tracker_(inference_context.MaxAssignabilitySteps(),
+                   inference_context.MaxAssignabilityDepth()) {}
 
     AssignabilityContext(const AssignabilityContext&) = delete;
     AssignabilityContext& operator=(const AssignabilityContext&) = delete;
@@ -184,10 +268,14 @@ class TypeInferenceContext {
     SubstitutionTracker tracker_;
   };
 
-  explicit TypeInferenceContext(google::protobuf::Arena* arena,
-                                bool enable_legacy_null_assignment = true)
+  // `max_type_complexity` is the limit on type complexity. See
+  // `CheckerOptions::max_type_complexity`.
+  explicit TypeInferenceContext(
+      google::protobuf::Arena* arena, bool enable_legacy_null_assignment = true,
+      int max_type_complexity = CheckerOptions().max_type_complexity)
       : arena_(arena),
-        enable_legacy_null_assignment_(enable_legacy_null_assignment) {}
+        enable_legacy_null_assignment_(enable_legacy_null_assignment),
+        max_type_complexity_(max_type_complexity) {}
 
   // Creates a new AssignabilityContext for the current inference context.
   //
@@ -202,12 +290,17 @@ class TypeInferenceContext {
   }
   // Resolves any remaining type parameters in the given type to a concrete
   // type or dyn.
-  Type FinalizeType(const Type& type) const {
+  //
+  // Returns nullopt if the result exceeds the type complexity limit.
+  std::optional<Type> FinalizeType(const Type& type) const {
     return FullySubstitute(type, /*free_to_dyn=*/true);
   }
 
   // Recursively apply any substitutions to the given type.
-  Type FullySubstitute(const Type& type, bool free_to_dyn = false) const;
+  //
+  // Returns nullopt if the result exceeds the type complexity limit.
+  std::optional<Type> FullySubstitute(const Type& type,
+                                      bool free_to_dyn = false) const;
 
   // Returns `type` with bound type variables fully substituted and every
   // remaining free type variable that does not occur free in any of
@@ -224,13 +317,19 @@ class TypeInferenceContext {
   // an enclosing comprehension's iteration variable). Free type variables
   // shared with them are left as is, so constraints from references to the
   // binding still flow to the enclosing variables.
-  Type Generalize(const Type& type, absl::Span<const Type> env_types = {});
+  //
+  // Returns nullopt if `type` or any of `env_types`, fully substituted, exceeds
+  // the type complexity limit.
+  std::optional<Type> Generalize(const Type& type,
+                                 absl::Span<const Type> env_types = {});
 
   // Like `Generalize`, but names the generic type parameters `T1`, `T2`, ...
   // in order of first occurrence. Names are allocated on the arena, so the
   // result does not depend on the lifetime of this context and is suitable
   // for declaring variables in another type checker environment.
-  Type GeneralizeWithCanonicalNames(const Type& type) const;
+  //
+  // Returns nullopt if the result exceeds the type complexity limit.
+  std::optional<Type> GeneralizeWithCanonicalNames(const Type& type) const;
 
   // Replace any generic type parameters in the given type with specific type
   // variables. Internally, type variables are just a unique string parameter
@@ -245,12 +344,12 @@ class TypeInferenceContext {
   // inferred argument types.
   //
   // If found, returns the result type and the list of applicable overloads.
-  absl::optional<OverloadResolution> ResolveOverload(
+  OverloadResolutionResult ResolveOverload(
       const FunctionDecl& decl, absl::Span<const Type> argument_types,
       bool is_receiver);
 
   // Checks if `from` is assignable to `to`.
-  bool IsAssignable(const Type& from, const Type& to);
+  Assignability IsAssignable(const Type& from, const Type& to);
 
   std::string DebugString() const;
 
@@ -259,6 +358,39 @@ class TypeInferenceContext {
     absl::optional<Type> type;
     absl::string_view name;
   };
+
+  // The number of steps an assignability check is allowed per unit of type
+  // complexity. A check visits each node of the types involved a small number
+  // of times.
+  static constexpr int64_t kAssignabilityStepsPerComplexityUnit = 8;
+
+  // How deeply the steps of an assignability check may nest: a number of
+  // levels per unit of type complexity, plus a fixed allowance. A type is
+  // nested at most as deeply as it has nodes, and a check nests at most two
+  // steps for each level of nesting of the types involved, plus a few at the
+  // innermost level.
+  static constexpr int64_t kAssignabilityDepthPerComplexityUnit = 2;
+  static constexpr int64_t kAssignabilityDepthAllowance = 8;
+
+  int64_t MaxAssignabilitySteps() const {
+    return kAssignabilityStepsPerComplexityUnit * max_type_complexity_;
+  }
+
+  int64_t MaxAssignabilityDepth() const {
+    return kAssignabilityDepthPerComplexityUnit * max_type_complexity_ +
+           kAssignabilityDepthAllowance;
+  }
+
+  // Returns the outcome of an assignability check that used `tracker` and
+  // returned `assignable`.
+  static Assignability ToAssignability(bool assignable,
+                                       const SubstitutionTracker& tracker) {
+    if (tracker.limit_exceeded()) {
+      return Assignability::kLimitExceeded;
+    }
+    return assignable ? Assignability::kAssignable
+                      : Assignability::kNotAssignable;
+  }
 
   absl::string_view NewTypeVar(absl::string_view name = "") {
     next_type_parameter_id_++;
@@ -285,6 +417,10 @@ class TypeInferenceContext {
   // modified (e.g. with bindings for the parameters that were checked before
   // the mismatch), so the caller is responsible for rolling it back to a
   // checkpoint or discarding it.
+  //
+  // The result is not meaningful if the check exceeds a limit (see
+  // `SubstitutionTracker::limit_exceeded()`). This applies to all the
+  // functions below that take a tracker.
   bool IsAssignableInternal(const Type& from, const Type& to,
                             SubstitutionTracker& tracker);
 
@@ -309,7 +445,9 @@ class TypeInferenceContext {
 
   // Fully substitutes `type`, replacing each remaining free type variable
   // with the result of `replace_free_var(var_name)`.
-  Type SubstituteFreeVars(
+  //
+  // Returns nullopt if the result exceeds the type complexity limit.
+  std::optional<Type> SubstituteFreeVars(
       const Type& type,
       absl::FunctionRef<Type(absl::string_view)> replace_free_var) const;
 
@@ -356,11 +494,16 @@ class TypeInferenceContext {
   // context but not in `tracker`) are left as is: they were inferred from
   // another expression. Bindings are not followed: a type param that another
   // one is bound to keeps its own binding.
+  //
+  // If `type` exceeds the type complexity limit, the check is abandoned (see
+  // `SubstitutionTracker::limit_exceeded()`).
   void BindTypeParamsToDyn(const Type& type,
                            SubstitutionTracker& tracker) const;
 
+  // Returns true if the type var `var_name` occurs in `type` with the
+  // substitutions in `tracker` applied.
   bool OccursWithin(absl::string_view var_name, const Type& type,
-                    const SubstitutionTracker& tracker) const;
+                    SubstitutionTracker& tracker) const;
 
   void UpdateTypeParameterBindings(
       const SubstitutionMap& prospective_substitutions);
@@ -387,6 +530,7 @@ class TypeInferenceContext {
   int64_t next_type_parameter_id_ = 0;
   google::protobuf::Arena* arena_;
   bool enable_legacy_null_assignment_;
+  int max_type_complexity_;
 };
 
 }  // namespace cel::checker_internal

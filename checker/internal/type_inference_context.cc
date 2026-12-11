@@ -15,6 +15,7 @@
 #include "checker/internal/type_inference_context.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -146,64 +147,168 @@ std::optional<Type> WrapperToPrimitive(const Type& t) {
   }
 }
 
-// Tests whether the type contains any type params directly or transitively.
-bool HasTypeParam(const Type& type) {
-  if (type.kind() == TypeKind::kTypeParam) {
-    return true;
-  }
-  for (const auto& param : type.GetParameters()) {
-    if (HasTypeParam(param)) {
-      return true;
+// Returns a copy of `type` with `transform` applied to every type in it, in
+// pre-order: first to `type` itself (updating it in place), then to each type
+// parameter of the result (the element type of a list, the key and value types
+// of a map, the parameter of a `type`, or the parameters of an opaque type),
+// in order.
+//
+// The traversal follows the transformed type, so a replacement may introduce
+// more types to transform (e.g. substituting a type variable with
+// `list(T%2)`).
+//
+// If `max_nodes` is set, returns nullopt if the transformed type has more than
+// `*max_nodes` nodes.
+std::optional<Type> TransformTypePreorder(
+    google::protobuf::Arena* arena, const Type& type,
+    absl::FunctionRef<void(Type&)> transform,
+    std::optional<int64_t> max_nodes) {
+  struct WorkItem {
+    Type type;
+    // If false, `type` is still to be transformed. If true, `type` has been
+    // transformed and so have its parameters: they are the last entries of
+    // `transformed`, and `type` is to be rebuilt from them.
+    bool rebuild = false;
+  };
+  // The types still to be handled. The next one is at the back.
+  std::vector<WorkItem> pending;
+  // The transformed types that have not been used to rebuild the type they
+  // are a parameter of yet, in the order they were completed.
+  std::vector<Type> transformed;
+  pending.push_back(WorkItem{type});
+  while (!pending.empty()) {
+    WorkItem item = pending.back();
+    pending.pop_back();
+    if (item.rebuild) {
+      switch (item.type.kind()) {
+        case TypeKind::kType: {
+          Type param = transformed.back();
+          transformed.back() = TypeType(arena, param);
+          break;
+        }
+        case TypeKind::kList: {
+          Type elem = transformed.back();
+          transformed.back() = ListType(arena, elem);
+          break;
+        }
+        case TypeKind::kMap: {
+          Type value = transformed.back();
+          transformed.pop_back();
+          Type key = transformed.back();
+          transformed.back() = MapType(arena, key, value);
+          break;
+        }
+        case TypeKind::kOpaque: {
+          OpaqueType opaque_type = item.type.GetOpaque();
+          const size_t param_count = opaque_type.GetParameters().size();
+          ABSL_DCHECK_GE(transformed.size(), param_count);
+          Type rebuilt =
+              OpaqueType(arena, opaque_type.name(),
+                         absl::MakeConstSpan(transformed).last(param_count));
+          transformed.erase(transformed.end() - param_count, transformed.end());
+          transformed.push_back(rebuilt);
+          break;
+        }
+        default:
+          // Only the kinds above are queued to be rebuilt.
+          ABSL_LOG(DFATAL) << "unexpected type kind";
+          transformed.push_back(item.type);
+          break;
+      }
+      continue;
+    }
+    if (max_nodes.has_value()) {
+      if (*max_nodes <= 0) {
+        return std::nullopt;
+      }
+      --*max_nodes;
+    }
+    Type current = item.type;
+    transform(current);
+    // The parameters are pushed in reverse so that they are handled in order,
+    // each one completely before the next.
+    switch (current.kind()) {
+      case TypeKind::kType:
+        if (current.GetParameters().empty()) {
+          transformed.push_back(current);
+          break;
+        }
+        pending.push_back(WorkItem{current, /*rebuild=*/true});
+        pending.push_back(WorkItem{current.GetType().GetType()});
+        break;
+      case TypeKind::kList:
+        pending.push_back(WorkItem{current, /*rebuild=*/true});
+        pending.push_back(WorkItem{current.GetList().GetElement()});
+        break;
+      case TypeKind::kMap:
+        pending.push_back(WorkItem{current, /*rebuild=*/true});
+        pending.push_back(WorkItem{current.GetMap().GetValue()});
+        pending.push_back(WorkItem{current.GetMap().GetKey()});
+        break;
+      case TypeKind::kOpaque: {
+        pending.push_back(WorkItem{current, /*rebuild=*/true});
+        OpaqueType opaque_type = current.GetOpaque();
+        TypeParameters params = opaque_type.GetParameters();
+        for (size_t i = params.size(); i > 0; --i) {
+          pending.push_back(WorkItem{params[i - 1]});
+        }
+        break;
+      }
+      default:
+        transformed.push_back(current);
+        break;
     }
   }
-  return false;
+  ABSL_DCHECK_EQ(transformed.size(), 1);
+  return transformed.back();
 }
 
-// Returns a copy of `type` with `transform` applied to every type in it, in
-// pre-order: first to `type` itself (updating it in place), then recursively
-// to each type parameter of the result (the element type of a list, the key
-// and value types of a map, the parameter of a `type`, or the parameters of an
-// opaque type), in order.
+// Visits `type` and each of its parameters transitively in pre-order, calling
+// `visit` on each type.
 //
-// Recursion follows the transformed type, so a replacement may introduce more
-// types to transform (e.g. substituting a type variable with `list(T%2)`).
-Type TransformTypeRecursively(google::protobuf::Arena* arena, const Type& type,
-                              absl::FunctionRef<void(Type&)> transform) {
-  Type result = type;
-  transform(result);
-  switch (result.kind()) {
-    case TypeKind::kType: {
-      if (result.GetParameters().empty()) {
-        return result;
-      }
-      Type param = TransformTypeRecursively(arena, result.GetType().GetType(),
-                                            transform);
-      return TypeType(arena, param);
+// Returns false without visiting the rest of `type` if it has more than
+// `max_nodes` nodes; otherwise returns true.
+bool VisitTypePreorder(const Type& type,
+                       absl::FunctionRef<void(const Type&)> visit,
+                       int64_t max_nodes) {
+  // The types still to be visited. The next one is at the back.
+  std::vector<Type> pending;
+  pending.push_back(type);
+  while (!pending.empty()) {
+    Type current = pending.back();
+    pending.pop_back();
+    if (max_nodes <= 0) {
+      return false;
     }
-    case TypeKind::kList: {
-      Type elem = TransformTypeRecursively(arena, result.GetList().GetElement(),
-                                           transform);
-      return ListType(arena, elem);
+    --max_nodes;
+    visit(current);
+    // The parameters are pushed in reverse so that they are visited in order,
+    // each one completely before the next.
+    TypeParameters params = current.GetParameters();
+    for (size_t i = params.size(); i > 0; --i) {
+      pending.push_back(params[i - 1]);
     }
-    case TypeKind::kMap: {
-      Type key =
-          TransformTypeRecursively(arena, result.GetMap().GetKey(), transform);
-      Type value = TransformTypeRecursively(arena, result.GetMap().GetValue(),
-                                            transform);
-      return MapType(arena, key, value);
-    }
-    case TypeKind::kOpaque: {
-      OpaqueType opaque_type = result.GetOpaque();
-      std::vector<Type> params;
-      params.reserve(opaque_type.GetParameters().size());
-      for (const Type& param : opaque_type.GetParameters()) {
-        params.push_back(TransformTypeRecursively(arena, param, transform));
-      }
-      return OpaqueType(arena, opaque_type.name(), params);
-    }
-    default:
-      return result;
   }
+  return true;
+}
+
+// Returns whether `type` contains any type params, directly or transitively.
+// Type var bindings are not followed.
+//
+// Returns nullopt if `type` has more than `max_nodes` nodes.
+std::optional<bool> HasTypeParam(const Type& type, int64_t max_nodes) {
+  bool has_type_param = false;
+  if (!VisitTypePreorder(
+          type,
+          [&has_type_param](const Type& t) {
+            if (t.kind() == TypeKind::kTypeParam) {
+              has_type_param = true;
+            }
+          },
+          max_nodes)) {
+    return std::nullopt;
+  }
+  return has_type_param;
 }
 
 }  // namespace
@@ -216,7 +321,7 @@ Type TypeInferenceContext::InstantiateTypeParams(const Type& type) {
 Type TypeInferenceContext::InstantiateTypeParams(
     const Type& type,
     absl::flat_hash_map<std::string, absl::string_view>& substitutions) {
-  return TransformTypeRecursively(arena_, type, [&](Type& t) {
+  auto transform = [&](Type& t) {
     switch (t.kind()) {
       // Unparameterized types -- just forward.
       case TypeKind::kAny:
@@ -239,7 +344,7 @@ Type TypeInferenceContext::InstantiateTypeParams(
       case TypeKind::kIntWrapper:
       case TypeKind::kUintWrapper:
       case TypeKind::kEnum:
-      // Parameterized types -- parameters are instantiated recursively.
+      // Parameterized types -- parameters are visited in pre-order.
       case TypeKind::kList:
       case TypeKind::kMap:
       case TypeKind::kOpaque:
@@ -269,7 +374,12 @@ Type TypeInferenceContext::InstantiateTypeParams(
         t = ErrorType();
         return;
     }
-  });
+  };
+  // Declared types are not subject to the type complexity limit.
+  std::optional<Type> result = TransformTypePreorder(
+      arena_, type, transform, /*max_nodes=*/std::nullopt);
+  ABSL_DCHECK(result.has_value());
+  return result.value_or(ErrorType());
 }
 
 std::optional<Type> TypeInferenceContext::SubstitutionTracker::Get(
@@ -341,10 +451,12 @@ void TypeInferenceContext::SubstitutionTracker::Clear() {
   undo_log_.clear();
 }
 
-bool TypeInferenceContext::IsAssignable(const Type& from, const Type& to) {
-  SubstitutionTracker tracker;
-  bool result = IsAssignableInternal(from, to, tracker);
-  if (result) {
+Assignability TypeInferenceContext::IsAssignable(const Type& from,
+                                                 const Type& to) {
+  SubstitutionTracker tracker(MaxAssignabilitySteps(), MaxAssignabilityDepth());
+  Assignability result =
+      ToAssignability(IsAssignableInternal(from, to, tracker), tracker);
+  if (result == Assignability::kAssignable) {
     UpdateTypeParameterBindings(tracker.bindings());
   }
   return result;
@@ -353,6 +465,10 @@ bool TypeInferenceContext::IsAssignable(const Type& from, const Type& to) {
 bool TypeInferenceContext::IsAssignableInternal(const Type& from,
                                                 const Type& to,
                                                 SubstitutionTracker& tracker) {
+  SubstitutionTracker::ScopedStep step(tracker);
+  if (!step.ok()) {
+    return false;
+  }
   Type to_subs = Substitute(to, tracker.bindings());
   Type from_subs = Substitute(from, tracker.bindings());
 
@@ -414,9 +530,18 @@ bool TypeInferenceContext::IsAssignableSubstituted(
   // Concrete type values are interchangeable for declared (non type param)
   // `type(...)` parameters, e.g. type(1) is accepted where type(string) is
   // declared.
-  if (from_subs.IsType() && to_subs.IsType() && !to_is_type_param &&
-      !HasTypeParam(from_subs) && !HasTypeParam(to_subs)) {
-    return true;
+  if (from_subs.IsType() && to_subs.IsType() && !to_is_type_param) {
+    std::optional<bool> from_has_type_param =
+        HasTypeParam(from_subs, max_type_complexity_);
+    std::optional<bool> to_has_type_param =
+        HasTypeParam(to_subs, max_type_complexity_);
+    if (!from_has_type_param.has_value() || !to_has_type_param.has_value()) {
+      tracker.SetLimitExceeded();
+      return false;
+    }
+    if (!*from_has_type_param && !*to_has_type_param) {
+      return true;
+    }
   }
 
   // Type is as concrete as it can be under current substitutions.
@@ -487,21 +612,26 @@ bool TypeInferenceContext::IsAssignableSubstituted(
 
 void TypeInferenceContext::BindTypeParamsToDyn(
     const Type& type, SubstitutionTracker& tracker) const {
-  if (type.kind() == TypeKind::kTypeParam) {
-    TypeParamType type_param = type.GetTypeParam();
-    absl::string_view name = type_param.name();
-    if (!tracker.Get(name).has_value()) {
-      if (auto it = type_parameter_bindings_.find(name);
-          it != type_parameter_bindings_.end() && it->second.type.has_value()) {
-        // Inferred by an earlier check.
-        return;
-      }
-    }
-    tracker.Set(name, DynType());
-    return;
-  }
-  for (const Type& param : type.GetParameters()) {
-    BindTypeParamsToDyn(param, tracker);
+  if (!VisitTypePreorder(
+          type,
+          [&](const Type& t) {
+            if (t.kind() != TypeKind::kTypeParam) {
+              return;
+            }
+            TypeParamType type_param = t.GetTypeParam();
+            absl::string_view name = type_param.name();
+            if (!tracker.Get(name).has_value()) {
+              if (auto it = type_parameter_bindings_.find(name);
+                  it != type_parameter_bindings_.end() &&
+                  it->second.type.has_value()) {
+                // Inferred by an earlier check.
+                return;
+              }
+            }
+            tracker.Set(name, DynType());
+          },
+          max_type_complexity_)) {
+    tracker.SetLimitExceeded();
   }
 }
 
@@ -533,6 +663,10 @@ Type TypeInferenceContext::Substitute(
 
 TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
     const Type& from, const Type& to, SubstitutionTracker& tracker) {
+  SubstitutionTracker::ScopedStep step(tracker);
+  if (!step.ok()) {
+    return JoinResult{};
+  }
   Type from_subs = Substitute(from, tracker.bindings());
   Type to_subs = Substitute(to, tracker.bindings());
   if (from_subs == to_subs) {
@@ -640,9 +774,14 @@ TypeInferenceContext::JoinResult TypeInferenceContext::JoinTypes(
       .widened = OpaqueType(arena_, to_subs.GetOpaque().name(), joined)};
 }
 
-bool TypeInferenceContext::OccursWithin(
-    absl::string_view var_name, const Type& type,
-    const SubstitutionTracker& tracker) const {
+bool TypeInferenceContext::OccursWithin(absl::string_view var_name,
+                                        const Type& type,
+                                        SubstitutionTracker& tracker) const {
+  SubstitutionTracker::ScopedStep step(tracker);
+  if (!step.ok()) {
+    // Not known. The check is abandoned.
+    return true;
+  }
   // This is difficult to trigger in normal CEL expressions, but may
   // happen with comprehensions where we can potentially reference a variable
   // with a free type var in different ways.
@@ -728,7 +867,7 @@ bool TypeInferenceContext::IsAssignableWithConstraints(
   return false;
 }
 
-std::optional<TypeInferenceContext::OverloadResolution>
+TypeInferenceContext::OverloadResolutionResult
 TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
                                       absl::Span<const Type> argument_types,
                                       bool is_receiver) {
@@ -754,8 +893,14 @@ TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
     AssignabilityContext assignability_context = CreateAssignabilityContext();
     for (int i = 0; i < argument_types.size(); ++i) {
       int param_index = is_logical_op ? 0 : i;
-      if (!assignability_context.IsAssignable(
-              argument_types[i], call_type_instance.param_types[param_index])) {
+      Assignability assignability = assignability_context.IsAssignable(
+          argument_types[i], call_type_instance.param_types[param_index]);
+      if (assignability == Assignability::kLimitExceeded) {
+        // Don't try the remaining overloads: which overloads apply must not
+        // depend on the limit.
+        return OverloadResolutionResult{.limit_exceeded = true};
+      }
+      if (assignability != Assignability::kAssignable) {
         is_match = false;
         break;
       }
@@ -768,15 +913,21 @@ TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
       // overload is instantiated with its own type params, so overloads that
       // agree on the result (e.g. optional(dyn) for a dyn operand) would
       // otherwise never compare equal.
-      Type overload_result_type = FullySubstitute(
+      std::optional<Type> overload_result_type = FullySubstitute(
           call_type_instance.result_type, /*free_to_dyn=*/false);
+      if (!overload_result_type.has_value()) {
+        return OverloadResolutionResult{.limit_exceeded = true};
+      }
       if (!result_type.has_value()) {
-        result_type = overload_result_type;
+        result_type = *overload_result_type;
       } else {
         // Matching this overload may have bound type params in the result of
         // the earlier ones.
         result_type = FullySubstitute(*result_type, /*free_to_dyn=*/false);
-        if (!TypeEquivalent(*result_type, overload_result_type)) {
+        if (!result_type.has_value()) {
+          return OverloadResolutionResult{.limit_exceeded = true};
+        }
+        if (!TypeEquivalent(*result_type, *overload_result_type)) {
           result_type = DynType();
         }
       }
@@ -784,11 +935,13 @@ TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
   }
 
   if (!result_type.has_value() || matching_overloads.empty()) {
-    return std::nullopt;
+    return OverloadResolutionResult{};
   }
-  return OverloadResolution{
-      .result_type = FullySubstitute(*result_type, /*free_to_dyn=*/false),
-      .overloads = std::move(matching_overloads),
+  return OverloadResolutionResult{
+      .resolution = OverloadResolution{
+          .result_type = *std::move(result_type),
+          .overloads = std::move(matching_overloads),
+      },
   };
 }
 
@@ -812,47 +965,57 @@ bool TypeInferenceContext::TypeEquivalent(const Type& a, const Type& b) {
   return a == b;
 }
 
-Type TypeInferenceContext::FullySubstitute(const Type& type,
-                                           bool free_to_dyn) const {
-  return TransformTypeRecursively(arena_, type, [&](Type& t) {
-    if (t.kind() != TypeKind::kTypeParam) {
-      return;
-    }
-    // The substitution may itself contain type params; they are substituted
-    // as the transform recurses into it.
-    t = Substitute(t, {});
-    if (free_to_dyn && t.kind() == TypeKind::kTypeParam) {
-      t = DynType();
-    }
-  });
+std::optional<Type> TypeInferenceContext::FullySubstitute(
+    const Type& type, bool free_to_dyn) const {
+  return TransformTypePreorder(
+      arena_, type,
+      [&](Type& t) {
+        if (t.kind() != TypeKind::kTypeParam) {
+          return;
+        }
+        // The substitution may itself contain type params; they are
+        // substituted as the traversal visits them.
+        t = Substitute(t, {});
+        if (free_to_dyn && t.kind() == TypeKind::kTypeParam) {
+          t = DynType();
+        }
+      },
+      /*max_nodes=*/max_type_complexity_);
 }
 
-Type TypeInferenceContext::SubstituteFreeVars(
+std::optional<Type> TypeInferenceContext::SubstituteFreeVars(
     const Type& type,
     absl::FunctionRef<Type(absl::string_view)> replace_free_var) const {
-  return TransformTypeRecursively(arena_, type, [&](Type& t) {
-    if (t.kind() != TypeKind::kTypeParam) {
-      return;
-    }
-    // The substitution may itself contain type params; they are handled as
-    // the transform recurses into it.
-    t = Substitute(t, {});
-    if (t.kind() == TypeKind::kTypeParam &&
-        IsTypeVar(t.GetTypeParam().name())) {
-      t = replace_free_var(t.GetTypeParam().name());
-    }
-  });
+  return TransformTypePreorder(
+      arena_, type,
+      [&](Type& t) {
+        if (t.kind() != TypeKind::kTypeParam) {
+          return;
+        }
+        // The substitution may itself contain type params; they are handled
+        // as the traversal visits them.
+        t = Substitute(t, {});
+        if (t.kind() == TypeKind::kTypeParam &&
+            IsTypeVar(t.GetTypeParam().name())) {
+          t = replace_free_var(t.GetTypeParam().name());
+        }
+      },
+      /*max_nodes=*/max_type_complexity_);
 }
 
-Type TypeInferenceContext::Generalize(const Type& type,
-                                      absl::Span<const Type> env_types) {
+std::optional<Type> TypeInferenceContext::Generalize(
+    const Type& type, absl::Span<const Type> env_types) {
   // Free type vars that occur in the environment stay monomorphic.
   absl::flat_hash_set<absl::string_view> env_free_vars;
   for (const Type& env_type : env_types) {
-    SubstituteFreeVars(env_type, [&](absl::string_view var_name) -> Type {
-      env_free_vars.insert(var_name);
-      return DynType();
-    });
+    std::optional<Type> substituted =
+        SubstituteFreeVars(env_type, [&](absl::string_view var_name) -> Type {
+          env_free_vars.insert(var_name);
+          return DynType();
+        });
+    if (!substituted.has_value()) {
+      return std::nullopt;
+    }
   }
   return SubstituteFreeVars(type, [&](absl::string_view var_name) -> Type {
     if (env_free_vars.contains(var_name)) {
@@ -870,7 +1033,7 @@ Type TypeInferenceContext::Generalize(const Type& type,
   });
 }
 
-Type TypeInferenceContext::GeneralizeWithCanonicalNames(
+std::optional<Type> TypeInferenceContext::GeneralizeWithCanonicalNames(
     const Type& type) const {
   absl::flat_hash_map<absl::string_view, absl::string_view> names;
   return SubstituteFreeVars(type, [&](absl::string_view var_name) -> Type {
@@ -883,15 +1046,17 @@ Type TypeInferenceContext::GeneralizeWithCanonicalNames(
   });
 }
 
-bool TypeInferenceContext::AssignabilityContext::IsAssignable(const Type& from,
-                                                              const Type& to) {
-  // A failed check leaves no bindings behind.
+Assignability TypeInferenceContext::AssignabilityContext::IsAssignable(
+    const Type& from, const Type& to) {
+  tracker_.BeginCheck();
+  // A check that fails or exceeds a limit leaves no bindings behind.
   ScopedCheckpoint checkpoint(tracker_);
-  if (!inference_context_.IsAssignableInternal(from, to, tracker_)) {
-    return false;
+  Assignability result = ToAssignability(
+      inference_context_.IsAssignableInternal(from, to, tracker_), tracker_);
+  if (result == Assignability::kAssignable) {
+    checkpoint.Commit();
   }
-  checkpoint.Commit();
-  return true;
+  return result;
 }
 
 std::string TypeInferenceContext::DebugString() const {
