@@ -59,6 +59,16 @@ TEST(FunctionType, Hash) {
 
 TEST(FunctionType, Equal) {
   google::protobuf::Arena arena;
+  EXPECT_EQ(FunctionType(), FunctionType());
+  EXPECT_EQ(Type(FunctionType()), FunctionType());
+  EXPECT_NE(FunctionType(), FunctionType(&arena, DynType(), {}));
+  EXPECT_NE(FunctionType(&arena, DynType(), {}), FunctionType());
+
+  EXPECT_EQ(FunctionType(&arena, IntType(), {}),
+            FunctionType(&arena, IntType(), {}));
+  EXPECT_NE(FunctionType(&arena, IntType(), {}),
+            FunctionType(&arena, StringType(), {}));
+
   EXPECT_EQ(FunctionType(&arena, DynType{}, {BytesType()}),
             FunctionType(&arena, DynType{}, {BytesType()}));
   EXPECT_EQ(Type(FunctionType(&arena, DynType{}, {BytesType()})),
@@ -67,6 +77,20 @@ TEST(FunctionType, Equal) {
             Type(FunctionType(&arena, DynType{}, {BytesType()})));
   EXPECT_EQ(Type(FunctionType(&arena, DynType{}, {BytesType()})),
             Type(FunctionType(&arena, DynType{}, {BytesType()})));
+
+  EXPECT_NE(FunctionType(&arena, IntType(), {BytesType()}),
+            FunctionType(&arena, StringType(), {BytesType()}));
+  EXPECT_NE(FunctionType(&arena, DynType(), {IntType()}),
+            FunctionType(&arena, DynType(), {IntType(), StringType()}));
+  EXPECT_NE(FunctionType(&arena, DynType(), {IntType(), StringType()}),
+            FunctionType(&arena, DynType(), {StringType(), IntType()}));
+  EXPECT_EQ(
+      FunctionType(&arena, BoolType(), {IntType(), StringType(), BytesType()}),
+      FunctionType(&arena, BoolType(), {IntType(), StringType(), BytesType()}));
+  EXPECT_NE(
+      FunctionType(&arena, BoolType(), {IntType(), StringType(), BytesType()}),
+      FunctionType(&arena, BoolType(),
+                   {IntType(), StringType(), DoubleType()}));
 }
 
 }  // namespace

@@ -672,5 +672,85 @@ TEST(Type, LegacyRuntimeType) {
             DynType());
 }
 
+TEST(Type, NestedStructAndProtoBackedEqual) {
+  google::protobuf::Arena arena;
+  const google::protobuf::Descriptor* descriptor =
+      ABSL_DIE_IF_NULL(GetTestingDescriptorPool()->FindMessageTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes"));
+  const google::protobuf::Descriptor* nested_descriptor =
+      ABSL_DIE_IF_NULL(GetTestingDescriptorPool()->FindMessageTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes.NestedMessage"));
+
+  EXPECT_EQ(
+      Type(ListType(&arena, MessageType(descriptor))),
+      Type(ListType(&arena, common_internal::MakeBasicStructType(
+                                "cel.expr.conformance.proto3.TestAllTypes"))));
+  EXPECT_EQ(
+      Type(MapType(&arena,
+                   common_internal::MakeBasicStructType(
+                       "cel.expr.conformance.proto3.TestAllTypes"),
+                   MessageType(nested_descriptor))),
+      Type(MapType(
+          &arena, MessageType(descriptor),
+          common_internal::MakeBasicStructType(
+              "cel.expr.conformance.proto3.TestAllTypes.NestedMessage"))));
+
+  EXPECT_EQ(
+      Type::Field(ABSL_DIE_IF_NULL(
+          descriptor->FindFieldByName("repeated_nested_message"))),
+      Type(ListType(
+          &arena,
+          common_internal::MakeBasicStructType(
+              "cel.expr.conformance.proto3.TestAllTypes.NestedMessage"))));
+  EXPECT_EQ(
+      Type::Field(
+          ABSL_DIE_IF_NULL(descriptor->FindFieldByName("map_bool_message"))),
+      Type(MapType(
+          &arena, BoolType(),
+          common_internal::MakeBasicStructType(
+              "cel.expr.conformance.proto3.TestAllTypes.NestedMessage"))));
+  EXPECT_EQ(Type(ListType(&arena,
+                          Type::Field(ABSL_DIE_IF_NULL(
+                              descriptor->FindFieldByName("repeated_int64"))))),
+            Type(ListType(&arena, ListType(&arena, IntType()))));
+}
+
+TEST(Type, DeepNestingEqual) {
+  google::protobuf::Arena arena;
+  constexpr int kDepth = 100000;
+  auto build_deep_type = [&arena](Type leaf) {
+    Type current = leaf;
+    for (int i = 0; i < kDepth - 1; ++i) {
+      switch (i % 5) {
+        case 0:
+          current = ListType(&arena, current);
+          break;
+        case 1:
+          current = MapType(&arena, StringType(), current);
+          break;
+        case 2:
+          current = TypeType(&arena, current);
+          break;
+        case 3:
+          current = OpaqueType(&arena, "test.Box", {current});
+          break;
+        case 4:
+          current = FunctionType(&arena, current, {IntType()});
+          break;
+      }
+    }
+    return ListType(&arena, current);
+  };
+
+  ListType lhs = build_deep_type(IntType());
+  ListType rhs_equal = build_deep_type(IntType());
+  ListType rhs_different = build_deep_type(StringType());
+
+  EXPECT_EQ(Type(lhs), Type(rhs_equal));
+  EXPECT_EQ(lhs, rhs_equal);
+  EXPECT_NE(Type(lhs), Type(rhs_different));
+  EXPECT_NE(lhs, rhs_different);
+}
+
 }  // namespace
 }  // namespace cel

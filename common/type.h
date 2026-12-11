@@ -25,7 +25,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/log/absl_check.h"
@@ -893,6 +892,17 @@ class Type final {
   friend class MessageType;
   friend class common_internal::BasicStructType;
 
+  enum class ShallowEqualResult {
+    kNotEqual,
+    kEqual,
+    kEqualCheckParameters,
+  };
+
+  static ShallowEqualResult CompareNodesShallow(const Type& lhs,
+                                                const Type& rhs);
+
+  static bool Equals(const Type& lhs, const Type& rhs);
+
   common_internal::StructTypeVariant ToStructTypeVariant() const;
 
   common_internal::TypeVariant variant_;
@@ -1245,7 +1255,7 @@ inline bool operator!=(const MessageTypeField& lhs,
 }
 
 inline bool operator==(const ListType& lhs, const ListType& rhs) {
-  return &lhs == &rhs || lhs.GetElement() == rhs.GetElement();
+  return Type(lhs) == Type(rhs);
 }
 
 template <typename H>
@@ -1254,8 +1264,7 @@ inline H AbslHashValue(H state, const ListType& type) {
 }
 
 inline bool operator==(const MapType& lhs, const MapType& rhs) {
-  return &lhs == &rhs ||
-         (lhs.GetKey() == rhs.GetKey() && lhs.GetValue() == rhs.GetValue());
+  return Type(lhs) == Type(rhs);
 }
 
 template <typename H>
@@ -1265,7 +1274,7 @@ inline H AbslHashValue(H state, const MapType& type) {
 }
 
 inline bool operator==(const TypeType& lhs, const TypeType& rhs) {
-  return absl::c_equal(lhs.GetParameters(), rhs.GetParameters());
+  return Type(lhs) == Type(rhs);
 }
 
 template <typename H>
@@ -1278,8 +1287,7 @@ inline H AbslHashValue(H state, const TypeType& type) {
 }
 
 inline bool operator==(const OpaqueType& lhs, const OpaqueType& rhs) {
-  return lhs.name() == rhs.name() &&
-         absl::c_equal(lhs.GetParameters(), rhs.GetParameters());
+  return Type(lhs) == Type(rhs);
 }
 
 template <typename H>
@@ -1293,7 +1301,7 @@ inline H AbslHashValue(H state, const OpaqueType& type) {
 }
 
 inline bool operator==(const FunctionType& lhs, const FunctionType& rhs) {
-  return lhs.result() == rhs.result() && absl::c_equal(lhs.args(), rhs.args());
+  return Type(lhs) == Type(rhs);
 }
 
 template <typename H>

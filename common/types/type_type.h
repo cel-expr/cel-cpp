@@ -62,6 +62,8 @@ class TypeType final {
   Type GetType() const;
 
  private:
+  friend class Type;
+
   explicit TypeType(const common_internal::TypeTypeData* absl_nullable data)
       : data_(data) {}
 

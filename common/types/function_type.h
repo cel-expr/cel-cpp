@@ -66,6 +66,8 @@ class FunctionType final {
   explicit operator bool() const { return data_ != nullptr; }
 
  private:
+  friend class Type;
+
   explicit FunctionType(
       const common_internal::FunctionTypeData* absl_nullable data)
       : data_(data) {}

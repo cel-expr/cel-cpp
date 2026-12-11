@@ -65,6 +65,16 @@ TEST(OpaqueType, Hash) {
 
 TEST(OpaqueType, Equal) {
   google::protobuf::Arena arena;
+  EXPECT_EQ(OpaqueType(), OpaqueType());
+  EXPECT_EQ(Type(OpaqueType()), OpaqueType());
+  EXPECT_NE(OpaqueType(), OpaqueType(&arena, "test.Opaque", {}));
+  EXPECT_NE(OpaqueType(&arena, "test.Opaque", {}), OpaqueType());
+
+  EXPECT_EQ(OpaqueType(&arena, "test.Opaque", {}),
+            OpaqueType(&arena, "test.Opaque", {}));
+  EXPECT_NE(OpaqueType(&arena, "test.Opaque1", {}),
+            OpaqueType(&arena, "test.Opaque2", {}));
+
   EXPECT_EQ(OpaqueType(&arena, "test.Opaque", {BytesType()}),
             OpaqueType(&arena, "test.Opaque", {BytesType()}));
   EXPECT_EQ(Type(OpaqueType(&arena, "test.Opaque", {BytesType()})),
@@ -73,6 +83,20 @@ TEST(OpaqueType, Equal) {
             Type(OpaqueType(&arena, "test.Opaque", {BytesType()})));
   EXPECT_EQ(Type(OpaqueType(&arena, "test.Opaque", {BytesType()})),
             Type(OpaqueType(&arena, "test.Opaque", {BytesType()})));
+
+  EXPECT_NE(OpaqueType(&arena, "test.Opaque1", {BytesType()}),
+            OpaqueType(&arena, "test.Opaque2", {BytesType()}));
+  EXPECT_NE(OpaqueType(&arena, "test.Opaque", {BytesType()}),
+            OpaqueType(&arena, "test.Opaque", {BytesType(), IntType()}));
+  EXPECT_NE(OpaqueType(&arena, "test.Opaque", {BytesType()}),
+            OpaqueType(&arena, "test.Opaque", {StringType()}));
+  EXPECT_EQ(
+      OpaqueType(&arena, "test.Opaque", {IntType(), StringType(), BoolType()}),
+      OpaqueType(&arena, "test.Opaque", {IntType(), StringType(), BoolType()}));
+  EXPECT_NE(
+      OpaqueType(&arena, "test.Opaque", {IntType(), StringType(), BoolType()}),
+      OpaqueType(&arena, "test.Opaque",
+                 {IntType(), StringType(), BytesType()}));
 }
 
 }  // namespace

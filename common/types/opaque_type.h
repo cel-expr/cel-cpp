@@ -92,6 +92,7 @@ class OpaqueType final {
 
  private:
   friend class OptionalType;
+  friend class Type;
 
   constexpr explicit OpaqueType(
       const common_internal::OpaqueTypeData* absl_nullable data)

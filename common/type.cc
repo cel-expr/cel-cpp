@@ -15,12 +15,15 @@
 #include "common/type.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <variant>
 
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -130,14 +133,143 @@ TypeParameters Type::GetParameters() const {
       variant_);
 }
 
-bool operator==(const Type& lhs, const Type& rhs) {
-  if (lhs.IsStruct() && rhs.IsStruct()) {
-    return lhs.GetStruct() == rhs.GetStruct();
-  } else if (lhs.IsStruct() || rhs.IsStruct()) {
-    return false;
-  } else {
-    return lhs.variant_ == rhs.variant_;
+Type::ShallowEqualResult Type::CompareNodesShallow(const Type& lhs,
+                                                   const Type& rhs) {
+  static_assert(std::variant_size_v<common_internal::TypeVariant> == 28,
+                "Update Type::CompareNodesShallow when modifying TypeVariant.");
+  TypeKind kind = lhs.kind();
+  if (kind != rhs.kind()) {
+    return ShallowEqualResult::kNotEqual;
   }
+  switch (kind) {
+    case TypeKind::kDyn:
+    case TypeKind::kAny:
+    case TypeKind::kBool:
+    case TypeKind::kBoolWrapper:
+    case TypeKind::kBytes:
+    case TypeKind::kBytesWrapper:
+    case TypeKind::kDouble:
+    case TypeKind::kDoubleWrapper:
+    case TypeKind::kDuration:
+    case TypeKind::kError:
+    case TypeKind::kInt:
+    case TypeKind::kIntWrapper:
+    case TypeKind::kNull:
+    case TypeKind::kString:
+    case TypeKind::kStringWrapper:
+    case TypeKind::kTimestamp:
+    case TypeKind::kUint:
+    case TypeKind::kUintWrapper:
+    case TypeKind::kUnknown:
+      return ShallowEqualResult::kEqual;
+    case TypeKind::kEnum:
+      return absl::get<EnumType>(lhs.variant_) ==
+                     absl::get<EnumType>(rhs.variant_)
+                 ? ShallowEqualResult::kEqual
+                 : ShallowEqualResult::kNotEqual;
+    case TypeKind::kStruct:
+      return lhs.GetStruct() == rhs.GetStruct() ? ShallowEqualResult::kEqual
+                                                : ShallowEqualResult::kNotEqual;
+    case TypeKind::kTypeParam:
+      return absl::get<TypeParamType>(lhs.variant_) ==
+                     absl::get<TypeParamType>(rhs.variant_)
+                 ? ShallowEqualResult::kEqual
+                 : ShallowEqualResult::kNotEqual;
+    case TypeKind::kList: {
+      const ListType& lhs_list = absl::get<ListType>(lhs.variant_);
+      const ListType& rhs_list = absl::get<ListType>(rhs.variant_);
+      return lhs_list.data_ == rhs_list.data_
+                 ? ShallowEqualResult::kEqual
+                 : ShallowEqualResult::kEqualCheckParameters;
+    }
+    case TypeKind::kMap: {
+      const MapType& lhs_map = absl::get<MapType>(lhs.variant_);
+      const MapType& rhs_map = absl::get<MapType>(rhs.variant_);
+      return lhs_map.data_ == rhs_map.data_
+                 ? ShallowEqualResult::kEqual
+                 : ShallowEqualResult::kEqualCheckParameters;
+    }
+    case TypeKind::kType: {
+      const TypeType& lhs_type = absl::get<TypeType>(lhs.variant_);
+      const TypeType& rhs_type = absl::get<TypeType>(rhs.variant_);
+      if (lhs_type.data_ == rhs_type.data_) {
+        return ShallowEqualResult::kEqual;
+      }
+      if (lhs_type.data_ == nullptr || rhs_type.data_ == nullptr) {
+        return ShallowEqualResult::kNotEqual;
+      }
+      return ShallowEqualResult::kEqualCheckParameters;
+    }
+    case TypeKind::kOpaque: {
+      const OpaqueType& lhs_opaque = absl::get<OpaqueType>(lhs.variant_);
+      const OpaqueType& rhs_opaque = absl::get<OpaqueType>(rhs.variant_);
+      if (lhs_opaque.data_ == rhs_opaque.data_) {
+        return ShallowEqualResult::kEqual;
+      }
+      if (lhs_opaque.data_ == nullptr || rhs_opaque.data_ == nullptr) {
+        return ShallowEqualResult::kNotEqual;
+      }
+      if (lhs_opaque.data_->name != rhs_opaque.data_->name ||
+          lhs_opaque.data_->parameters_size !=
+              rhs_opaque.data_->parameters_size) {
+        return ShallowEqualResult::kNotEqual;
+      }
+      if (lhs_opaque.data_->parameters_size == 0) {
+        return ShallowEqualResult::kEqual;
+      }
+      return ShallowEqualResult::kEqualCheckParameters;
+    }
+    case TypeKind::kFunction: {
+      const FunctionType& lhs_func = absl::get<FunctionType>(lhs.variant_);
+      const FunctionType& rhs_func = absl::get<FunctionType>(rhs.variant_);
+      if (lhs_func.data_ == rhs_func.data_) {
+        return ShallowEqualResult::kEqual;
+      }
+      if (lhs_func.data_ == nullptr || rhs_func.data_ == nullptr) {
+        return ShallowEqualResult::kNotEqual;
+      }
+      if (lhs_func.data_->args_size != rhs_func.data_->args_size) {
+        return ShallowEqualResult::kNotEqual;
+      }
+      return ShallowEqualResult::kEqualCheckParameters;
+    }
+    case TypeKind::kNotForUseWithExhaustiveSwitchStatements:
+      ABSL_DCHECK(false) << "unexpected type kind";
+      return ShallowEqualResult::kNotEqual;
+  }
+}
+
+bool Type::Equals(const Type& lhs, const Type& rhs) {
+  struct TypePair {
+    Type lhs;
+    Type rhs;
+  };
+  absl::InlinedVector<TypePair, 2> worklist;
+  worklist.push_back({lhs, rhs});
+  while (!worklist.empty()) {
+    TypePair pair = worklist.back();
+    worklist.pop_back();
+    switch (CompareNodesShallow(pair.lhs, pair.rhs)) {
+      case ShallowEqualResult::kNotEqual:
+        return false;
+      case ShallowEqualResult::kEqual:
+        continue;
+      case ShallowEqualResult::kEqualCheckParameters: {
+        TypeParameters lhs_params = pair.lhs.GetParameters();
+        TypeParameters rhs_params = pair.rhs.GetParameters();
+        ABSL_DCHECK_EQ(lhs_params.size(), rhs_params.size());
+        for (size_t i = lhs_params.size(); i > 0; --i) {
+          worklist.push_back({lhs_params[i - 1], rhs_params[i - 1]});
+        }
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+bool operator==(const Type& lhs, const Type& rhs) {
+  return Type::Equals(lhs, rhs);
 }
 
 common_internal::StructTypeVariant Type::ToStructTypeVariant() const {
