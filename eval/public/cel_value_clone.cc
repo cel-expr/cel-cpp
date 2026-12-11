@@ -85,7 +85,7 @@ struct CloneVisitor {
     }
     google::protobuf::MessageLite* dup = arg.message_ptr()->New(arena);
     absl::Cord serialized;
-    if (!arg.message_ptr()->SerializePartialToCord(&serialized)) {
+    if (!arg.message_ptr()->SerializePartialToString(&serialized)) {
       return absl::UnknownError(
           absl::StrCat("failed to serialize message: ", dup->GetTypeName()));
     }
