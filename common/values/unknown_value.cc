@@ -15,14 +15,18 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "base/attribute.h"
 #include "base/attribute_set.h"
 #include "base/function_result.h"
@@ -74,6 +78,102 @@ absl::Status UnknownValue::Equal(
 
   *result = FalseValue();
   return absl::OkStatus();
+}
+
+AttributePattern::MatchType UnknownValue::MatchAttribute(
+    const Attribute& attribute) const {
+  if (rep_.root == nullptr || rep_.attributes == nullptr ||
+      rep_.attributes->size == 0 || !attribute.has_variable_name()) {
+    return AttributePattern::MatchType::NONE;
+  }
+  const common_internal::UnknownAttributeNode* const* nodes_begin =
+      rep_.attributes->nodes;
+  const common_internal::UnknownAttributeNode* const* nodes_end =
+      nodes_begin + rep_.attributes->size;
+  auto is_in_set =
+      [nodes_begin,
+       nodes_end](const common_internal::UnknownAttributeNode* node) -> bool {
+    return std::binary_search(
+        nodes_begin, nodes_end, node,
+        std::less<const common_internal::UnknownAttributeNode*>{});
+  };
+
+  const common_internal::UnknownAttributeNode* node =
+      rep_.root->Attributes()->Find(
+          AttributeQualifierView::OfString(attribute.variable_name()));
+  if (node == nullptr) {
+    return AttributePattern::MatchType::NONE;
+  }
+  if (is_in_set(node)) {
+    return AttributePattern::MatchType::FULL;
+  }
+
+  for (const auto& qualifier : attribute.qualifier_path()) {
+    if (!qualifier) {
+      return AttributePattern::MatchType::NONE;
+    }
+    node = node->Find(qualifier);
+    if (node == nullptr) {
+      return AttributePattern::MatchType::NONE;
+    }
+    if (is_in_set(node)) {
+      return AttributePattern::MatchType::FULL;
+    }
+  }
+
+  if (rep_.attributes->max_depth <= node->depth()) {
+    return AttributePattern::MatchType::NONE;
+  }
+  // Walk ancestors from this set's nodes rather than inspecting `node`'s
+  // children because `rep_.root` may be shared across multiple UnknownValues.
+  for (uint32_t i = 0; i < rep_.attributes->size; ++i) {
+    const common_internal::UnknownAttributeNode* leaf =
+        rep_.attributes->nodes[i];
+    if (leaf->depth() <= node->depth()) {
+      continue;
+    }
+    size_t steps = leaf->depth() - node->depth();
+    while (steps > 0) {
+      leaf = leaf->parent();
+      --steps;
+    }
+    if (leaf == node) {
+      return AttributePattern::MatchType::PARTIAL;
+    }
+  }
+  return AttributePattern::MatchType::NONE;
+}
+
+void UnknownValue::ForEachAttributeString(
+    absl::FunctionRef<void(absl::string_view)> callback) const {
+  if (rep_.attributes == nullptr || rep_.attributes->size == 0) {
+    return;
+  }
+  absl::InlinedVector<const common_internal::UnknownAttributeNode*, 4> path(
+      rep_.attributes->max_depth);
+  std::string formatted;
+  for (uint32_t i = 0; i < rep_.attributes->size; ++i) {
+    const common_internal::UnknownAttributeNode* leaf =
+        rep_.attributes->nodes[i];
+    const size_t depth = leaf->depth();
+    if (depth == 0) {
+      continue;
+    }
+    if (depth == 1) {
+      callback(leaf->key().GetString());
+      continue;
+    }
+    for (size_t j = depth; j > 0; --j) {
+      path[j - 1] = leaf;
+      leaf = leaf->parent();
+    }
+    absl::string_view var = path[0]->key().GetString();
+    formatted.assign(var.data(), var.size());
+    for (size_t j = 1; j < depth; ++j) {
+      path[j]->key().AppendJoinString(&formatted);
+    }
+    callback(formatted);
+  }
 }
 
 [[nodiscard]]

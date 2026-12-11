@@ -13,9 +13,16 @@
 // limitations under the License.
 
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
+#include "base/attribute.h"
+#include "base/attribute_set.h"
+#include "common/internal/unknowns.h"
 #include "common/native_type.h"
+#include "common/unknown.h"
 #include "common/value.h"
 #include "common/value_testing.h"
 #include "internal/testing.h"
@@ -25,6 +32,8 @@ namespace cel {
 namespace {
 
 using ::absl_testing::StatusIs;
+using testing::IsEmpty;
+using testing::UnorderedElementsAre;
 
 using UnknownValueTest = common_internal::ValueTest<>;
 
@@ -65,6 +74,141 @@ TEST_F(UnknownValueTest, NativeTypeId) {
             NativeTypeId::For<UnknownValue>());
   EXPECT_EQ(NativeTypeId::Of(Value(UnknownValue())),
             NativeTypeId::For<UnknownValue>());
+}
+
+TEST_F(UnknownValueTest, MatchAttribute) {
+  EXPECT_EQ(UnknownValue().MatchAttribute(Attribute("user")),
+            AttributePattern::MatchType::NONE);
+
+  Attribute attr_user_email("user", {AttributeQualifier::OfInt(3),
+                                     AttributeQualifier::OfString("email")});
+  Attribute attr_var("x");
+  Attribute attr_uint("m", {AttributeQualifier::OfUint(1)});
+  Attribute attr_bool("m", {AttributeQualifier::OfBool(true)});
+  UnknownValue unknown = common_internal::MakeUnknownValue(
+      Unknown(AttributeSet({attr_user_email, attr_var, attr_uint, attr_bool})),
+      arena());
+
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("")),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("x", {AttributeQualifier()})),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("other", {AttributeQualifier()})),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("user")),
+            AttributePattern::MatchType::PARTIAL);
+  EXPECT_EQ(
+      unknown.MatchAttribute(Attribute("user", {AttributeQualifier::OfInt(3)})),
+      AttributePattern::MatchType::PARTIAL);
+  EXPECT_EQ(unknown.MatchAttribute(attr_user_email),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(unknown.MatchAttribute(
+                Attribute("user", {AttributeQualifier::OfInt(3),
+                                   AttributeQualifier::OfString("email"),
+                                   AttributeQualifier::OfString("sub")})),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(unknown.MatchAttribute(
+                Attribute("user", {AttributeQualifier::OfInt(3),
+                                   AttributeQualifier::OfString("name")})),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(
+      unknown.MatchAttribute(Attribute("user", {AttributeQualifier::OfInt(4)})),
+      AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(
+                Attribute("user", {AttributeQualifier::OfUint(3)})),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(
+                Attribute("user", {AttributeQualifier::OfBool(true)})),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("x")),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(unknown.MatchAttribute(
+                Attribute("x", {AttributeQualifier::OfString("nested")})),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(unknown.MatchAttribute(attr_uint),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(
+      unknown.MatchAttribute(Attribute("m", {AttributeQualifier::OfInt(1)})),
+      AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(attr_bool),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(unknown.MatchAttribute(
+                Attribute("m", {AttributeQualifier::OfBool(false)})),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("missing")),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute("user", {AttributeQualifier()})),
+            AttributePattern::MatchType::NONE);
+  EXPECT_EQ(unknown.MatchAttribute(Attribute(
+                "user", {AttributeQualifier::OfInt(3), AttributeQualifier()})),
+            AttributePattern::MatchType::NONE);
+}
+
+TEST_F(UnknownValueTest, MatchAttributeSharedRoot) {
+  common_internal::UnknownTree tree(arena());
+  common_internal::UnknownRoot* root = tree.Root();
+  auto* node_a =
+      root->Attributes()->Step(&tree, AttributeQualifierView::OfString("a"));
+  auto* node_ab = node_a->Step(&tree, AttributeQualifierView::OfString("b"));
+  auto* node_ac = node_a->Step(&tree, AttributeQualifierView::OfString("c"));
+  auto* node_acd = node_ac->Step(&tree, AttributeQualifierView::OfString("d"));
+  auto* node_x =
+      root->Attributes()->Step(&tree, AttributeQualifierView::OfString("x"));
+
+  UnknownValue first = common_internal::MakeUnknownValue(
+      root, common_internal::CreateUnknownAttributeSet(node_ab, arena()),
+      nullptr);
+  const auto* second_attrs = common_internal::MergeUnknownAttributeSets(
+      common_internal::CreateUnknownAttributeSet(node_x, arena()),
+      common_internal::CreateUnknownAttributeSet(node_acd, arena()), arena());
+  UnknownValue second =
+      common_internal::MakeUnknownValue(root, second_attrs, nullptr);
+
+  EXPECT_EQ(first.MatchAttribute(Attribute("a")),
+            AttributePattern::MatchType::PARTIAL);
+  EXPECT_EQ(
+      first.MatchAttribute(Attribute("a", {AttributeQualifier::OfString("b")})),
+      AttributePattern::MatchType::FULL);
+  EXPECT_EQ(
+      first.MatchAttribute(Attribute("a", {AttributeQualifier::OfString("c")})),
+      AttributePattern::MatchType::NONE);
+  EXPECT_EQ(
+      first.MatchAttribute(Attribute("a", {AttributeQualifier::OfString("c"),
+                                           AttributeQualifier::OfString("d")})),
+      AttributePattern::MatchType::NONE);
+  EXPECT_EQ(second.MatchAttribute(Attribute("x")),
+            AttributePattern::MatchType::FULL);
+  EXPECT_EQ(second.MatchAttribute(
+                Attribute("a", {AttributeQualifier::OfString("c")})),
+            AttributePattern::MatchType::PARTIAL);
+  EXPECT_EQ(second.MatchAttribute(
+                Attribute("a", {AttributeQualifier::OfString("b")})),
+            AttributePattern::MatchType::NONE);
+}
+
+TEST_F(UnknownValueTest, ForEachAttributeString) {
+  std::vector<std::string> attrs;
+  UnknownValue().ForEachAttributeString(
+      [&](absl::string_view s) { attrs.emplace_back(s); });
+  EXPECT_THAT(attrs, IsEmpty());
+
+  UnknownValue unknown = common_internal::MakeUnknownValue(
+      Unknown(AttributeSet({
+          Attribute("user", {AttributeQualifier::OfInt(3),
+                             AttributeQualifier::OfString("email")}),
+          Attribute("headers", {AttributeQualifier::OfString("content-type")}),
+          Attribute("m", {AttributeQualifier::OfUint(1)}),
+          Attribute("m", {AttributeQualifier::OfBool(true)}),
+          Attribute("x"),
+      })),
+      arena());
+
+  unknown.ForEachAttributeString(
+      [&](absl::string_view s) { attrs.emplace_back(s); });
+
+  EXPECT_THAT(
+      attrs, UnorderedElementsAre("user[3].email", R"(headers["content-type"])",
+                                  "m[1u]", "m[true]", "x"));
 }
 
 }  // namespace
