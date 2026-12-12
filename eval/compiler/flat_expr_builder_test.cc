@@ -2309,6 +2309,45 @@ TEST(FlatExprBuilderTest, FastEqualityDisabledWithCustomEquality) {
   EXPECT_TRUE(result.BoolOrDie());
 }
 
+TEST(FlatExprBuilderTest, FastEqualityDisabledLazyCacheCoversInequalFirst) {
+  ASSERT_OK_AND_ASSIGN(
+      ParsedExpr parsed_expr,
+      parser::Parse("!(1 != b'\001') && (1 == b'\001') && !(2 != b'\002')"));
+  cel::RuntimeOptions options;
+  options.enable_fast_builtins = true;
+  InterpreterOptions legacy_options;
+  legacy_options.enable_fast_builtins = true;
+  CelExpressionBuilderFlatImpl builder(NewTestingRuntimeEnv(), options);
+  ASSERT_THAT(RegisterBuiltinFunctions(builder.GetRegistry(), legacy_options),
+              IsOk());
+
+  auto& registry = builder.GetRegistry()->InternalGetRegistry();
+  ASSERT_THAT(
+      (cel::BinaryFunctionAdapter<bool, int64_t, const BytesValue&>::
+           RegisterGlobalOverload(
+               "_==_", [](int64_t, const cel::BytesValue&) { return true; },
+               registry)),
+      IsOk());
+  ASSERT_THAT(
+      (cel::BinaryFunctionAdapter<bool, int64_t, const BytesValue&>::
+           RegisterGlobalOverload(
+               "_!=_", [](int64_t, const cel::BytesValue&) { return false; },
+               registry)),
+      IsOk());
+
+  ASSERT_OK_AND_ASSIGN(auto expression,
+                       builder.CreateExpression(&parsed_expr.expr(),
+                                                &parsed_expr.source_info()));
+
+  Activation activation;
+  google::protobuf::Arena arena;
+  ASSERT_OK_AND_ASSIGN(CelValue result,
+                       expression->Evaluate(activation, &arena));
+
+  ASSERT_TRUE(result.IsBool()) << result.DebugString();
+  EXPECT_TRUE(result.BoolOrDie());
+}
+
 TEST(FlatExprBuilderTest, AnyPackingList) {
   google::protobuf::LinkMessageReflection<TestAllTypes>();
   ASSERT_OK_AND_ASSIGN(ParsedExpr parsed_expr,
