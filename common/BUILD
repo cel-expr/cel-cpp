@@ -849,6 +849,7 @@ cc_test(
         "//internal:testing",
         "//internal:testing_descriptor_pool",
         "//internal:testing_message_factory",
+        "//internal:utf8",
         "//runtime:runtime_options",
         "//runtime/internal:errors",
         "//testutil:test_lazy_message_cc_proto",

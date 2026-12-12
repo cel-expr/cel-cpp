@@ -720,7 +720,7 @@ absl::Status LegacyMapValue::Get(
   CEL_ASSIGN_OR_RETURN(auto cel_key, LegacyValue(arena, key));
   auto cel_value = impl_->Get(arena, cel_key);
   if (!cel_value.has_value()) {
-    *result = NoSuchKeyError(key.DebugString(), arena);
+    *result = common_internal::NoSuchKeyError(key, arena);
     return absl::OkStatus();
   }
   CEL_RETURN_IF_ERROR(ModernValue(arena, *cel_value, *result));
