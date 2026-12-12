@@ -18,6 +18,55 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "ast_mutator",
+    srcs = ["ast_mutator.cc"],
+    hdrs = ["ast_mutator.h"],
+    deps = [
+        "//common:ast",
+        "//common:ast_rewrite",
+        "//common:ast_traverse",
+        "//common:ast_visitor_base",
+        "//common:expr",
+        "//common:navigable_ast",
+        "//internal:status_macros",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "ast_mutator_test",
+    srcs = ["ast_mutator_test.cc"],
+    deps = [
+        ":ast_mutator",
+        ":optimizer_expr_factory",
+        "//checker:validation_result",
+        "//common:ast",
+        "//common:ast_proto",
+        "//common:constant",
+        "//common:decl",
+        "//common:expr",
+        "//common:navigable_ast",
+        "//common:type",
+        "//compiler",
+        "//compiler:compiler_factory",
+        "//compiler:standard_library",
+        "//internal:status_macros",
+        "//internal:testing",
+        "//internal:testing_descriptor_pool",
+        "//tools:cel_unparser",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "optimizer_expr_factory",
     srcs = ["optimizer_expr_factory.cc"],
     hdrs = ["optimizer_expr_factory.h"],
