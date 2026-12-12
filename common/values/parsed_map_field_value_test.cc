@@ -14,6 +14,7 @@
 
 #include <limits>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,7 +30,10 @@
 #include "common/value.h"
 #include "common/value_kind.h"
 #include "common/value_testing.h"
+#include "internal/protobuf_runtime_version.h"
 #include "internal/testing.h"
+#include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 
 namespace cel {
@@ -697,6 +701,235 @@ TEST_F(ParsedMapFieldValueTest, CloneDifferentArena) {
   EXPECT_THAT(cloned.Get(StringValue::WrapUnsafe("bar"), descriptor_pool(),
                          message_factory(), arena()),
               IsOkAndHolds(StringValueIs("foo")));
+}
+
+TEST_F(ParsedMapFieldValueTest, UnsafeBorrowsMessageEntries) {
+  constexpr absl::string_view kLongKey =
+      "key that is too big to be inlined into ByteString...";
+  const google::protobuf::FieldDescriptor* field =
+      TestAllTypesProto3::descriptor()->FindFieldByName("map_string_message");
+  ASSERT_NE(field, nullptr);
+
+  auto verify_unsafe = [&](const TestAllTypesProto3& message) {
+    const auto map_it =
+        message.map_string_message().find(std::string(kLongKey));
+    ASSERT_NE(map_it, message.map_string_message().end());
+    ParsedMapFieldValue unsafe_value =
+        UnsafeParsedMapFieldValue(&message, field);
+
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<Value> found,
+        unsafe_value.Find(StringValue::WrapUnsafe(kLongKey), descriptor_pool(),
+                          message_factory(), arena()));
+    ASSERT_TRUE(found.has_value());
+    ASSERT_TRUE(found->IsParsedMessage());
+    EXPECT_EQ(found->GetParsedMessage().message(), &map_it->second);
+
+    std::string scratch;
+    ASSERT_OK_AND_ASSIGN(
+        ListValue keys,
+        unsafe_value.ListKeys(descriptor_pool(), message_factory(), arena()));
+    ASSERT_OK_AND_ASSIGN(
+        Value key0, keys.Get(0, descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(key0.IsString());
+    absl::string_view key0_view = key0.GetString().ToStringView(&scratch);
+    EXPECT_EQ(key0_view, kLongKey);
+#if CEL_INTERNAL_PROTOBUF_OSS_VERSION_PREREQ(5, 30, 0)
+    EXPECT_EQ(key0_view.data(), map_it->first.data());
+#endif
+
+    std::vector<std::pair<Value, Value>> entries;
+    ASSERT_THAT(
+        unsafe_value.ForEach(
+            [&](const Value& k, const Value& v) -> absl::StatusOr<bool> {
+              entries.emplace_back(k, v);
+              return true;
+            },
+            descriptor_pool(), message_factory(), arena()),
+        IsOk());
+    ASSERT_EQ(entries.size(), 1);
+    ASSERT_TRUE(entries[0].first.IsString());
+    absl::string_view foreach_key_view =
+        entries[0].first.GetString().ToStringView(&scratch);
+    EXPECT_EQ(foreach_key_view, kLongKey);
+#if CEL_INTERNAL_PROTOBUF_OSS_VERSION_PREREQ(5, 30, 0)
+    EXPECT_EQ(foreach_key_view.data(), map_it->first.data());
+#endif
+    ASSERT_TRUE(entries[0].second.IsParsedMessage());
+    EXPECT_EQ(entries[0].second.GetParsedMessage().message(), &map_it->second);
+
+    ASSERT_OK_AND_ASSIGN(ValueIteratorPtr it_next, unsafe_value.NewIterator());
+    ASSERT_OK_AND_ASSIGN(
+        Value next_key,
+        it_next->Next(descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(next_key.IsString());
+    absl::string_view next_key_view =
+        next_key.GetString().ToStringView(&scratch);
+    EXPECT_EQ(next_key_view, kLongKey);
+#if CEL_INTERNAL_PROTOBUF_OSS_VERSION_PREREQ(5, 30, 0)
+    EXPECT_EQ(next_key_view.data(), map_it->first.data());
+#endif
+
+    ASSERT_OK_AND_ASSIGN(ValueIteratorPtr it1, unsafe_value.NewIterator());
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<Value> next1_key,
+        it1->Next1(descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(next1_key.has_value());
+    ASSERT_TRUE(next1_key->IsString());
+    absl::string_view next1_key_view =
+        next1_key->GetString().ToStringView(&scratch);
+    EXPECT_EQ(next1_key_view, kLongKey);
+#if CEL_INTERNAL_PROTOBUF_OSS_VERSION_PREREQ(5, 30, 0)
+    EXPECT_EQ(next1_key_view.data(), map_it->first.data());
+#endif
+
+    using ValuePair = std::pair<Value, Value>;
+    ASSERT_OK_AND_ASSIGN(ValueIteratorPtr it, unsafe_value.NewIterator());
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<ValuePair> next2,
+        it->Next2(descriptor_pool(), message_factory(), arena()));
+    ASSERT_TRUE(next2.has_value());
+    ASSERT_TRUE(next2->first.IsString());
+    absl::string_view iter_key_view =
+        next2->first.GetString().ToStringView(&scratch);
+    EXPECT_EQ(iter_key_view, kLongKey);
+#if CEL_INTERNAL_PROTOBUF_OSS_VERSION_PREREQ(5, 30, 0)
+    EXPECT_EQ(iter_key_view.data(), map_it->first.data());
+#endif
+    ASSERT_TRUE(next2->second.IsParsedMessage());
+    EXPECT_EQ(next2->second.GetParsedMessage().message(), &map_it->second);
+  };
+
+  // Heap-allocated message (not on `arena()`).
+  TestAllTypesProto3 heap_message;
+  (*heap_message.mutable_map_string_message())[std::string(kLongKey)].set_bb(
+      42);
+  verify_unsafe(heap_message);
+
+  // Message allocated on a different arena than `arena()`.
+  google::protobuf::Arena other_arena;
+  TestAllTypesProto3* other_arena_message =
+      google::protobuf::Arena::Create<TestAllTypesProto3>(&other_arena);
+  (*other_arena_message->mutable_map_string_message())[std::string(kLongKey)]
+      .set_bb(42);
+  verify_unsafe(*other_arena_message);
+
+  // Cloning an unsafe value copies onto the target arena.
+  ParsedMapFieldValue cloned =
+      UnsafeParsedMapFieldValue(other_arena_message, field).Clone(arena());
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<Value> cloned_entry,
+      cloned.Find(StringValue::WrapUnsafe(kLongKey), descriptor_pool(),
+                  message_factory(), arena()));
+  ASSERT_TRUE(cloned_entry.has_value());
+  ASSERT_TRUE(cloned_entry->IsParsedMessage());
+  EXPECT_NE(
+      cloned_entry->GetParsedMessage().message(),
+      &other_arena_message->map_string_message().at(std::string(kLongKey)));
+  EXPECT_EQ(cloned_entry->GetParsedMessage().message()->GetArena(), arena());
+
+  // Safe wrapper copies keys and values onto `arena()`.
+  const auto heap_map_it =
+      heap_message.map_string_message().find(std::string(kLongKey));
+  ASSERT_NE(heap_map_it, heap_message.map_string_message().end());
+  using ValuePair = std::pair<Value, Value>;
+  ParsedMapFieldValue safe_value(&heap_message, field, arena());
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr safe_it, safe_value.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<ValuePair> safe_entry,
+      safe_it->Next2(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(safe_entry.has_value());
+  ASSERT_TRUE(safe_entry->first.IsString());
+  std::string safe_scratch;
+  absl::string_view safe_key_view =
+      safe_entry->first.GetString().ToStringView(&safe_scratch);
+  EXPECT_EQ(safe_key_view, kLongKey);
+  EXPECT_NE(safe_key_view.data(), heap_map_it->first.data());
+  ASSERT_TRUE(safe_entry->second.IsParsedMessage());
+  EXPECT_NE(safe_entry->second.GetParsedMessage().message(),
+            &heap_map_it->second);
+  EXPECT_EQ(safe_entry->second.GetParsedMessage().message()->GetArena(),
+            arena());
+}
+
+TEST_F(ParsedMapFieldValueTest, UnsafeBorrowsStringAndBytesValues) {
+  constexpr absl::string_view kLongKey =
+      "key that is too big to be inlined into ByteString...";
+  constexpr absl::string_view kLongString =
+      "foo that is too big to be inlined into ByteString...";
+  constexpr absl::string_view kLongBytes =
+      "bar that is too big to be inlined into ByteString...";
+
+  TestAllTypesProto3 message;
+  (*message.mutable_map_string_string())[std::string(kLongKey)] =
+      std::string(kLongString);
+  (*message.mutable_map_string_bytes())[std::string(kLongKey)] =
+      std::string(kLongBytes);
+
+  const google::protobuf::FieldDescriptor* string_field =
+      TestAllTypesProto3::descriptor()->FindFieldByName("map_string_string");
+  const google::protobuf::FieldDescriptor* bytes_field =
+      TestAllTypesProto3::descriptor()->FindFieldByName("map_string_bytes");
+  ASSERT_NE(string_field, nullptr);
+  ASSERT_NE(bytes_field, nullptr);
+
+  using ValuePair = std::pair<Value, Value>;
+  std::string scratch;
+  ParsedMapFieldValue unsafe_strings =
+      UnsafeParsedMapFieldValue(&message, string_field);
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr str_it, unsafe_strings.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<ValuePair> str_entry,
+      str_it->Next2(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(str_entry.has_value());
+  ASSERT_TRUE(str_entry->second.IsString());
+  absl::string_view str_view =
+      str_entry->second.GetString().ToStringView(&scratch);
+  EXPECT_EQ(str_view, kLongString);
+  EXPECT_EQ(str_view.data(),
+            message.map_string_string().at(std::string(kLongKey)).data());
+
+  ParsedMapFieldValue safe_strings(&message, string_field, arena());
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr safe_str_it,
+                       safe_strings.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<ValuePair> safe_str_entry,
+      safe_str_it->Next2(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(safe_str_entry.has_value());
+  ASSERT_TRUE(safe_str_entry->second.IsString());
+  absl::string_view safe_str_view =
+      safe_str_entry->second.GetString().ToStringView(&scratch);
+  EXPECT_EQ(safe_str_view, kLongString);
+  EXPECT_NE(safe_str_view.data(),
+            message.map_string_string().at(std::string(kLongKey)).data());
+
+  ParsedMapFieldValue unsafe_bytes =
+      UnsafeParsedMapFieldValue(&message, bytes_field);
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr bytes_it, unsafe_bytes.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<ValuePair> bytes_entry,
+      bytes_it->Next2(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(bytes_entry.has_value());
+  ASSERT_TRUE(bytes_entry->second.IsBytes());
+  absl::string_view bytes_view =
+      bytes_entry->second.GetBytes().ToStringView(&scratch);
+  EXPECT_EQ(bytes_view, kLongBytes);
+  EXPECT_EQ(bytes_view.data(),
+            message.map_string_bytes().at(std::string(kLongKey)).data());
+
+  ParsedMapFieldValue safe_bytes(&message, bytes_field, arena());
+  ASSERT_OK_AND_ASSIGN(ValueIteratorPtr safe_bytes_it,
+                       safe_bytes.NewIterator());
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<ValuePair> safe_bytes_entry,
+      safe_bytes_it->Next2(descriptor_pool(), message_factory(), arena()));
+  ASSERT_TRUE(safe_bytes_entry.has_value());
+  ASSERT_TRUE(safe_bytes_entry->second.IsBytes());
+  absl::string_view safe_bytes_view =
+      safe_bytes_entry->second.GetBytes().ToStringView(&scratch);
+  EXPECT_EQ(safe_bytes_view, kLongBytes);
+  EXPECT_NE(safe_bytes_view.data(),
+            message.map_string_bytes().at(std::string(kLongKey)).data());
 }
 
 }  // namespace

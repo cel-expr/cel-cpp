@@ -548,6 +548,35 @@ INSTANTIATE_TEST_SUITE_P(
                 test::StructValueIs(ParsedProtoStructEquals(
                     R"pb(single_string: "foo is a long string that is not inlined abcdef")pb")),
             },
+            TestCase{
+                "unsafe_message_access_assign_from_repeated_string_filter",
+                "TestAllTypes{single_string: "
+                "nested_test_all_types.payload.repeated_string"
+                ".filter(s, s.size() > 0)[0]}",
+                {{"nested_test_all_types", MakeNestedTestAllTypes(R"pb(
+                    payload {
+                      repeated_string: "foo is a long string that is not inlined abcdef"
+                    }
+                  )pb")}},
+                test::StructValueIs(ParsedProtoStructEquals(
+                    R"pb(single_string: "foo is a long string that is not inlined abcdef")pb")),
+            },
+            TestCase{
+                "unsafe_message_access_assign_from_map_key_filter",
+                "TestAllTypes{single_string: "
+                "nested_test_all_types.payload.map_string_string"
+                ".filter(k, k.size() > 0)[0]}",
+                {{"nested_test_all_types", MakeNestedTestAllTypes(R"pb(
+                    payload {
+                      map_string_string {
+                        key: "foo is a long string that is not inlined abcdef"
+                        value: "bar"
+                      }
+                    }
+                  )pb")}},
+                test::StructValueIs(ParsedProtoStructEquals(
+                    R"pb(single_string: "foo is a long string that is not inlined abcdef")pb")),
+            },
         }),
         testing::Values(Options::kDefault, Options::kExhaustive,
                         Options::kFoldConstants)),
@@ -1105,6 +1134,129 @@ TEST_P(ViewTypesMemorySafetyTest, UnsafeWrappedMessageStringFieldAssign) {
               StringValueIs("foo that is too big to be inlined..."));
   EXPECT_THAT(result_string, Not(IsSameStringInstance(absl::string_view(
                                  proto.child().payload().single_string()))));
+}
+
+TEST_P(ViewTypesMemorySafetyTest, UnsafeWrappedMessageRepeatedFieldIteration) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       ConfigureRuntimeImpl(false, EvaluationOptions()));
+  constexpr absl::string_view kProtoValue = R"pb(
+    payload { repeated_nested_message: { bb: 42 } }
+  )pb";
+  ASSERT_OK_AND_ASSIGN(ValidationResult validation,
+                       GetCompiler().Compile(
+                           "nested_test_all_types.payload."
+                           "repeated_nested_message.filter(m, m.bb == 42)[0]"));
+  ASSERT_TRUE(validation.IsValid()) << validation.FormatError();
+  ASSERT_OK_AND_ASSIGN(auto ast, validation.ReleaseAst());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  // Heap-allocated input message.
+  {
+    google::protobuf::Arena arena;
+    NestedTestAllTypes proto;
+    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(kProtoValue, &proto));
+    Activation activation;
+    activation.InsertOrAssignValue(
+        "nested_test_all_types",
+        Value::WrapMessageUnsafe(
+            &proto, google::protobuf::DescriptorPool::generated_pool(),
+            google::protobuf::MessageFactory::generated_factory(), &arena));
+    ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+    ASSERT_TRUE(result.IsParsedMessage());
+    EXPECT_THAT(result.GetParsedMessage(),
+                IsSameInstance(&(proto.payload().repeated_nested_message(0))));
+  }
+
+  // Input message owned by a different arena.
+  {
+    google::protobuf::Arena arena;
+    google::protobuf::Arena other_arena;
+    NestedTestAllTypes* proto =
+        google::protobuf::Arena::Create<NestedTestAllTypes>(&other_arena);
+    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(kProtoValue, proto));
+    Activation activation;
+    activation.InsertOrAssignValue(
+        "nested_test_all_types",
+        Value::WrapMessageUnsafe(
+            proto, google::protobuf::DescriptorPool::generated_pool(),
+            google::protobuf::MessageFactory::generated_factory(), &arena));
+    ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+    ASSERT_TRUE(result.IsParsedMessage());
+    EXPECT_THAT(result.GetParsedMessage(),
+                IsSameInstance(&(proto->payload().repeated_nested_message(0))));
+  }
+}
+
+TEST_P(ViewTypesMemorySafetyTest, UnsafeWrappedMessageRepeatedStringIteration) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       ConfigureRuntimeImpl(false, EvaluationOptions()));
+  constexpr absl::string_view kProtoValue = R"pb(
+    payload { repeated_string: "foo that is too big to be inlined..." }
+  )pb";
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult validation,
+      GetCompiler().Compile("nested_test_all_types.payload.repeated_string"
+                            ".filter(s, s.size() > 0)[0]"));
+  ASSERT_TRUE(validation.IsValid()) << validation.FormatError();
+  ASSERT_OK_AND_ASSIGN(auto ast, validation.ReleaseAst());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  NestedTestAllTypes proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(kProtoValue, &proto));
+  Activation activation;
+  activation.InsertOrAssignValue(
+      "nested_test_all_types",
+      Value::WrapMessageUnsafe(&proto, google::protobuf::DescriptorPool::generated_pool(),
+                               google::protobuf::MessageFactory::generated_factory(),
+                               &arena));
+  ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(result.IsString());
+  EXPECT_THAT(result.GetString(),
+              StringValueIs("foo that is too big to be inlined..."));
+  EXPECT_THAT(result.GetString(), IsSameStringInstance(absl::string_view(
+                                      proto.payload().repeated_string(0))));
+}
+
+TEST_P(ViewTypesMemorySafetyTest, UnsafeWrappedMessageMapFieldOtherArena) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Runtime> runtime,
+                       ConfigureRuntimeImpl(false, EvaluationOptions()));
+  constexpr absl::string_view kProtoValue = R"pb(
+    payload {
+      map_string_message: {
+        key: "foo that is too big to be inlined..."
+        value: { bb: 42 }
+      }
+    }
+  )pb";
+  ASSERT_OK_AND_ASSIGN(
+      ValidationResult validation,
+      GetCompiler().Compile("nested_test_all_types.payload.map_string_message"
+                            "[nested_test_all_types.payload.map_string_message"
+                            ".filter(k, k.size() > 0)[0]]"));
+  ASSERT_TRUE(validation.IsValid()) << validation.FormatError();
+  ASSERT_OK_AND_ASSIGN(auto ast, validation.ReleaseAst());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Program> program,
+                       runtime->CreateProgram(std::move(ast)));
+
+  google::protobuf::Arena arena;
+  google::protobuf::Arena other_arena;
+  NestedTestAllTypes* proto =
+      google::protobuf::Arena::Create<NestedTestAllTypes>(&other_arena);
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(kProtoValue, proto));
+  Activation activation;
+  activation.InsertOrAssignValue(
+      "nested_test_all_types",
+      Value::WrapMessageUnsafe(proto, google::protobuf::DescriptorPool::generated_pool(),
+                               google::protobuf::MessageFactory::generated_factory(),
+                               &arena));
+  ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
+  ASSERT_TRUE(result.IsParsedMessage());
+  EXPECT_THAT(result.GetParsedMessage(),
+              IsSameInstance(&(proto->payload().map_string_message().at(
+                  "foo that is too big to be inlined..."))));
 }
 
 INSTANTIATE_TEST_SUITE_P(Cases, ViewTypesMemorySafetyTest,

@@ -431,6 +431,7 @@ void UInt64MapFieldKeyAccessor(const google::protobuf::MapKey& key,
   *result = UintValue(key.GetUInt64Value());
 }
 
+template <typename Unsafe>
 void StringMapFieldKeyAccessor(const google::protobuf::MapKey& key,
                                const google::protobuf::Message* absl_nonnull message,
                                google::protobuf::Arena* absl_nonnull arena,
@@ -440,8 +441,10 @@ void StringMapFieldKeyAccessor(const google::protobuf::MapKey& key,
   ABSL_DCHECK(result != nullptr);
 
 #if CEL_INTERNAL_PROTOBUF_OSS_VERSION_PREREQ(5, 30, 0)
-  if (google::protobuf::Arena* message_arena = message->GetArena();
-      message_arena != nullptr) {
+  if constexpr (Unsafe::value) {
+    *result = StringValue::WrapUnsafe(key.GetStringValue());
+  } else if (google::protobuf::Arena* message_arena = message->GetArena();
+             message_arena != nullptr) {
     *result = StringValue::Wrap(key.GetStringValue(), message_arena);
   } else {
     *result = StringValue::From(key.GetStringValue(), arena);
@@ -451,9 +454,8 @@ void StringMapFieldKeyAccessor(const google::protobuf::MapKey& key,
 #endif
 }
 
-}  // namespace
-
-absl::StatusOr<MapFieldKeyAccessor> MapFieldKeyAccessorFor(
+template <typename Unsafe>
+absl::StatusOr<MapFieldKeyAccessor> MapFieldKeyAccessorForImpl(
     const google::protobuf::FieldDescriptor* absl_nonnull field) {
   switch (field->cpp_type()) {
     case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
@@ -467,11 +469,23 @@ absl::StatusOr<MapFieldKeyAccessor> MapFieldKeyAccessorFor(
     case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
       return &UInt64MapFieldKeyAccessor;
     case google::protobuf::FieldDescriptor::CPPTYPE_STRING:
-      return &StringMapFieldKeyAccessor;
+      return &StringMapFieldKeyAccessor<Unsafe>;
     default:
       return absl::InvalidArgumentError(
           absl::StrCat("unexpected map key type: ", field->cpp_type_name()));
   }
+}
+
+}  // namespace
+
+absl::StatusOr<MapFieldKeyAccessor> MapFieldKeyAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field) {
+  return MapFieldKeyAccessorForImpl<std::false_type>(field);
+}
+
+absl::StatusOr<MapFieldKeyAccessor> UnsafeMapFieldKeyAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field) {
+  return MapFieldKeyAccessorForImpl<std::true_type>(field);
 }
 
 namespace {
@@ -609,6 +623,7 @@ void BoolMapFieldValueAccessor(
   *result = BoolValue(value.GetBoolValue());
 }
 
+template <typename Unsafe>
 void StringMapFieldValueAccessor(
     const google::protobuf::MapValueConstRef& value,
     const google::protobuf::Message* absl_nonnull message,
@@ -625,13 +640,16 @@ void StringMapFieldValueAccessor(
   ABSL_DCHECK(!field->is_repeated());
   ABSL_DCHECK_EQ(field->type(), google::protobuf::FieldDescriptor::TYPE_STRING);
 
-  if (message->GetArena() == nullptr) {
+  if constexpr (Unsafe::value) {
+    *result = StringValue::WrapUnsafe(value.GetStringValue());
+  } else if (message->GetArena() == nullptr) {
     *result = StringValue::From(value.GetStringValue(), arena);
   } else {
     *result = StringValue::Wrap(value.GetStringValue(), message->GetArena());
   }
 }
 
+template <typename Unsafe>
 void MessageMapFieldValueAccessor(
     const google::protobuf::MapValueConstRef& value,
     const google::protobuf::Message* absl_nonnull message,
@@ -648,10 +666,16 @@ void MessageMapFieldValueAccessor(
   ABSL_DCHECK(!field->is_repeated());
   ABSL_DCHECK_EQ(field->cpp_type(), google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE);
 
-  *result = Value::WrapMessage(&value.GetMessageValue(), descriptor_pool,
-                               message_factory, arena);
+  if constexpr (Unsafe::value) {
+    *result = Value::WrapMessageUnsafe(&value.GetMessageValue(),
+                                       descriptor_pool, message_factory, arena);
+  } else {
+    *result = Value::WrapMessage(&value.GetMessageValue(), descriptor_pool,
+                                 message_factory, arena);
+  }
 }
 
+template <typename Unsafe>
 void BytesMapFieldValueAccessor(
     const google::protobuf::MapValueConstRef& value,
     const google::protobuf::Message* absl_nonnull message,
@@ -668,7 +692,9 @@ void BytesMapFieldValueAccessor(
   ABSL_DCHECK(!field->is_repeated());
   ABSL_DCHECK_EQ(field->type(), google::protobuf::FieldDescriptor::TYPE_BYTES);
 
-  if (message->GetArena() == nullptr) {
+  if constexpr (Unsafe::value) {
+    *result = BytesValue::WrapUnsafe(value.GetStringValue());
+  } else if (message->GetArena() == nullptr) {
     *result = BytesValue::From(value.GetStringValue(), arena);
   } else {
     *result = BytesValue::Wrap(value.GetStringValue(), message->GetArena());
@@ -714,9 +740,8 @@ void NullMapFieldValueAccessor(
   *result = NullValue();
 }
 
-}  // namespace
-
-absl::StatusOr<MapFieldValueAccessor> MapFieldValueAccessorFor(
+template <typename Unsafe>
+absl::StatusOr<MapFieldValueAccessor> MapFieldValueAccessorForImpl(
     const google::protobuf::FieldDescriptor* absl_nonnull field) {
   switch (field->type()) {
     case google::protobuf::FieldDescriptor::TYPE_DOUBLE:
@@ -742,13 +767,13 @@ absl::StatusOr<MapFieldValueAccessor> MapFieldValueAccessorFor(
     case google::protobuf::FieldDescriptor::TYPE_BOOL:
       return &BoolMapFieldValueAccessor;
     case google::protobuf::FieldDescriptor::TYPE_STRING:
-      return &StringMapFieldValueAccessor;
+      return &StringMapFieldValueAccessor<Unsafe>;
     case google::protobuf::FieldDescriptor::TYPE_GROUP:
       ABSL_FALLTHROUGH_INTENDED;
     case google::protobuf::FieldDescriptor::TYPE_MESSAGE:
-      return &MessageMapFieldValueAccessor;
+      return &MessageMapFieldValueAccessor<Unsafe>;
     case google::protobuf::FieldDescriptor::TYPE_BYTES:
-      return &BytesMapFieldValueAccessor;
+      return &BytesMapFieldValueAccessor<Unsafe>;
     case google::protobuf::FieldDescriptor::TYPE_FIXED32:
       ABSL_FALLTHROUGH_INTENDED;
     case google::protobuf::FieldDescriptor::TYPE_UINT32:
@@ -763,6 +788,18 @@ absl::StatusOr<MapFieldValueAccessor> MapFieldValueAccessorFor(
           absl::StrCat("unexpected protocol buffer message field type: ",
                        field->type_name()));
   }
+}
+
+}  // namespace
+
+absl::StatusOr<MapFieldValueAccessor> MapFieldValueAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field) {
+  return MapFieldValueAccessorForImpl<std::false_type>(field);
+}
+
+absl::StatusOr<MapFieldValueAccessor> UnsafeMapFieldValueAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field) {
+  return MapFieldValueAccessorForImpl<std::true_type>(field);
 }
 
 namespace {
@@ -935,6 +972,7 @@ void BoolRepeatedFieldAccessor(
   *result = BoolValue(reflection->GetRepeatedBool(*message, field, index));
 }
 
+template <typename Unsafe>
 void StringRepeatedFieldAccessor(
     int index, const google::protobuf::Message* absl_nonnull message,
     const google::protobuf::FieldDescriptor* absl_nonnull field,
@@ -963,12 +1001,12 @@ void StringRepeatedFieldAccessor(
             if (string.data() == scratch.data() &&
                 string.size() == scratch.size()) {
               *result = StringValue::From(std::move(scratch), arena);
+            } else if constexpr (Unsafe::value) {
+              *result = StringValue::WrapUnsafe(string);
+            } else if (message->GetArena() == nullptr) {
+              *result = StringValue::From(string, arena);
             } else {
-              if (message->GetArena() == nullptr) {
-                *result = StringValue::From(string, arena);
-              } else {
-                *result = StringValue::Wrap(string, message->GetArena());
-              }
+              *result = StringValue::Wrap(string, message->GetArena());
             }
           },
           [&](absl::Cord&& cord) {
@@ -978,6 +1016,7 @@ void StringRepeatedFieldAccessor(
           *message, field, index, scratch)));
 }
 
+template <typename Unsafe>
 void MessageRepeatedFieldAccessor(
     int index, const google::protobuf::Message* absl_nonnull message,
     const google::protobuf::FieldDescriptor* absl_nonnull field,
@@ -999,11 +1038,18 @@ void MessageRepeatedFieldAccessor(
   ABSL_DCHECK_GE(index, 0);
   ABSL_DCHECK_LT(index, reflection->FieldSize(*message, field));
 
-  *result = Value::WrapMessage(
-      &reflection->GetRepeatedMessage(*message, field, index), descriptor_pool,
-      message_factory, arena);
+  if constexpr (Unsafe::value) {
+    *result = Value::WrapMessageUnsafe(
+        &reflection->GetRepeatedMessage(*message, field, index),
+        descriptor_pool, message_factory, arena);
+  } else {
+    *result = Value::WrapMessage(
+        &reflection->GetRepeatedMessage(*message, field, index),
+        descriptor_pool, message_factory, arena);
+  }
 }
 
+template <typename Unsafe>
 void BytesRepeatedFieldAccessor(
     int index, const google::protobuf::Message* absl_nonnull message,
     const google::protobuf::FieldDescriptor* absl_nonnull field,
@@ -1032,12 +1078,12 @@ void BytesRepeatedFieldAccessor(
             if (string.data() == scratch.data() &&
                 string.size() == scratch.size()) {
               *result = BytesValue::From(std::move(scratch), arena);
+            } else if constexpr (Unsafe::value) {
+              *result = BytesValue::WrapUnsafe(string);
+            } else if (message->GetArena() == nullptr) {
+              *result = BytesValue::From(string, arena);
             } else {
-              if (message->GetArena() == nullptr) {
-                *result = BytesValue::From(string, arena);
-              } else {
-                *result = BytesValue::Wrap(string, message->GetArena());
-              }
+              *result = BytesValue::Wrap(string, message->GetArena());
             }
           },
           [&](absl::Cord&& cord) {
@@ -1098,9 +1144,8 @@ void NullRepeatedFieldAccessor(
   *result = NullValue();
 }
 
-}  // namespace
-
-absl::StatusOr<RepeatedFieldAccessor> RepeatedFieldAccessorFor(
+template <typename Unsafe>
+absl::StatusOr<RepeatedFieldAccessor> RepeatedFieldAccessorForImpl(
     const google::protobuf::FieldDescriptor* absl_nonnull field) {
   switch (field->type()) {
     case google::protobuf::FieldDescriptor::TYPE_DOUBLE:
@@ -1126,13 +1171,13 @@ absl::StatusOr<RepeatedFieldAccessor> RepeatedFieldAccessorFor(
     case google::protobuf::FieldDescriptor::TYPE_BOOL:
       return &BoolRepeatedFieldAccessor;
     case google::protobuf::FieldDescriptor::TYPE_STRING:
-      return &StringRepeatedFieldAccessor;
+      return &StringRepeatedFieldAccessor<Unsafe>;
     case google::protobuf::FieldDescriptor::TYPE_GROUP:
       ABSL_FALLTHROUGH_INTENDED;
     case google::protobuf::FieldDescriptor::TYPE_MESSAGE:
-      return &MessageRepeatedFieldAccessor;
+      return &MessageRepeatedFieldAccessor<Unsafe>;
     case google::protobuf::FieldDescriptor::TYPE_BYTES:
-      return &BytesRepeatedFieldAccessor;
+      return &BytesRepeatedFieldAccessor<Unsafe>;
     case google::protobuf::FieldDescriptor::TYPE_FIXED32:
       ABSL_FALLTHROUGH_INTENDED;
     case google::protobuf::FieldDescriptor::TYPE_UINT32:
@@ -1147,6 +1192,18 @@ absl::StatusOr<RepeatedFieldAccessor> RepeatedFieldAccessorFor(
           absl::StrCat("unexpected protocol buffer message field type: ",
                        field->type_name()));
   }
+}
+
+}  // namespace
+
+absl::StatusOr<RepeatedFieldAccessor> RepeatedFieldAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field) {
+  return RepeatedFieldAccessorForImpl<std::false_type>(field);
+}
+
+absl::StatusOr<RepeatedFieldAccessor> UnsafeRepeatedFieldAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field) {
+  return RepeatedFieldAccessorForImpl<std::true_type>(field);
 }
 
 }  // namespace common_internal

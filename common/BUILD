@@ -845,6 +845,7 @@ cc_test(
         "//eval/public:cel_value",
         "//eval/public/structs:proto_message_type_adapter",
         "//internal:parse_text_proto",
+        "//internal:protobuf_runtime_version",
         "//internal:status_macros",
         "//internal:testing",
         "//internal:testing_descriptor_pool",
