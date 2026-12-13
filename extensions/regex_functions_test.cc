@@ -104,12 +104,12 @@ class RegexFunctionsTest : public ::testing::TestWithParam<TestCase> {
 TEST_F(RegexFunctionsTest, CaptureStringSuccessWithCombinationOfGroups) {
   // combination of named and unnamed groups should return a celmap
   EXPECT_THAT(
-      TestEvaluate((R"cel(
+      TestEvaluate(R"cel(
         re.captureN(
           'The user testuser belongs to testdomain',
           'The (user|domain) (?P<Username>.*) belongs to (?P<Domain>.*)'
         )
-      )cel")),
+      )cel"),
       IsOkAndHolds(MapValueIs(MapValueElements(
           UnorderedElementsAre(
               Pair(StringValueIs("1"), StringValueIs("user")),
