@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstddef>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
@@ -22,6 +25,7 @@
 #include "absl/strings/cord.h"
 #include "absl/strings/cord_test_helpers.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/optional.h"
 #include "common/native_type.h"
 #include "common/value.h"
 #include "common/value_testing.h"
@@ -33,6 +37,8 @@ namespace cel {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Optional;
 
@@ -580,6 +586,314 @@ TEST_F(StringValueTest, Literal) {
 
   EXPECT_THAT(StringValue::Literal("Hello, World!"),
               StringValueIs("Hello, World!"));
+}
+
+TEST_F(StringValueTest, IndexOfFragmentedCord) {
+  // Multi-byte UTF-8 ("a€😀b€😀c" padded > kSmallByteStringCapacity so
+  // StringValue stays Cord-backed) split mid-character across chunk boundaries.
+  const std::string flat_text =
+      "0123456789"
+      "a\xe2\x82\xac\xf0\x9f\x98\x80"
+      "b\xe2\x82\xac\xf0\x9f\x98\x80"
+      "c"
+      "0123456789";
+  StringValue flat = StringValue::WrapUnsafe(flat_text);
+  absl::Cord fragmented_cord = absl::MakeFragmentedCord(
+      {"01234", "56789", "a\xe2", "\x82\xac\xf0\x9f",
+       "\x98\x80"
+       "b",
+       "\xe2\x82", "\xac\xf0", "\x9f\x98\x80", "c0123", "456789"});
+  ASSERT_EQ(fragmented_cord.TryFlat(), absl::nullopt);
+  StringValue fragmented = StringValue::From(fragmented_cord, arena());
+  ASSERT_EQ(fragmented.TryFlat(), absl::nullopt);
+
+  const std::string needle_text = "\xe2\x82\xac\xf0\x9f\x98\x80";
+  absl::Cord needle_cord =
+      absl::MakeFragmentedCord({"\xe2\x82", "\xac\xf0\x9f", "\x98\x80"});
+  ASSERT_EQ(needle_cord.TryFlat(), absl::nullopt);
+  StringValue needle_flat = StringValue::WrapUnsafe(needle_text);
+
+  // Fragmented StringValue needle (> kSmallByteStringCapacity) matching at the
+  // end of the haystack (covering rem == 0 in CordStartsWith).
+  const std::string long_needle_text =
+      "b\xe2\x82\xac\xf0\x9f\x98\x80"
+      "c0123456789";
+  absl::Cord long_needle_cord =
+      absl::MakeFragmentedCord({"b\xe2", "\x82\xac\xf0",
+                                "\x9f\x98\x80"
+                                "c01",
+                                "23456", "789"});
+  // Pad to exceed kSmallByteStringCapacity (23 bytes).
+  absl::Cord suffix_needle_cord = absl::MakeFragmentedCord(
+      {"\xe2\x82", "\xac\xf0\x9f\x98\x80", "b\xe2\x82\xac", "\xf0\x9f\x98\x80",
+       "c0123", "456789"});
+  ASSERT_EQ(suffix_needle_cord.TryFlat(), absl::nullopt);
+  StringValue needle_fragmented =
+      StringValue::From(suffix_needle_cord, arena());
+  ASSERT_EQ(needle_fragmented.TryFlat(), absl::nullopt);
+
+  // Partial-prefix mismatch across chunks for both string_view and Cord needle.
+  const std::string partial_mismatch_sv = "012345678X";
+  absl::Cord partial_mismatch_cord =
+      absl::MakeFragmentedCord({"01234", "56789", "a\xe2",
+                                "\x82\xac"
+                                "ZZZZZZZZZZ"});
+  ASSERT_EQ(partial_mismatch_cord.TryFlat(), absl::nullopt);
+
+  EXPECT_THAT(fragmented.IndexOf(needle_text), Optional(Eq(11)));
+  EXPECT_THAT(fragmented.IndexOf(needle_cord), Optional(Eq(11)));
+  EXPECT_THAT(fragmented.IndexOf(needle_flat), Optional(Eq(11)));
+  EXPECT_THAT(fragmented.IndexOf(long_needle_text), Optional(Eq(13)));
+  EXPECT_THAT(fragmented.IndexOf(long_needle_cord), Optional(Eq(13)));
+  EXPECT_THAT(fragmented.IndexOf(needle_fragmented), Optional(Eq(11)));
+  EXPECT_THAT(fragmented.IndexOf(""), Optional(Eq(0)));
+  EXPECT_THAT(fragmented.IndexOf(absl::Cord("")), Optional(Eq(0)));
+  EXPECT_THAT(fragmented.IndexOf("missing"), Eq(absl::nullopt));
+  EXPECT_THAT(fragmented.IndexOf(partial_mismatch_sv), Eq(absl::nullopt));
+  EXPECT_THAT(fragmented.IndexOf(partial_mismatch_cord), Eq(absl::nullopt));
+  EXPECT_THAT(fragmented.IndexOf(absl::MakeFragmentedCord({"miss", "ing"})),
+              Eq(absl::nullopt));
+
+  // Verify parity with flat representation across all code-point positions,
+  // including out-of-range and empty-needle edge cases.
+  for (int64_t pos = -1; pos <= 29; ++pos) {
+    EXPECT_EQ(fragmented.IndexOf(needle_text, pos),
+              flat.IndexOf(needle_text, pos));
+    EXPECT_EQ(fragmented.IndexOf(needle_cord, pos),
+              flat.IndexOf(needle_cord, pos));
+    EXPECT_EQ(fragmented.IndexOf(needle_fragmented, pos),
+              flat.IndexOf(needle_fragmented, pos));
+    EXPECT_EQ(fragmented.IndexOf("", pos), flat.IndexOf("", pos));
+    EXPECT_EQ(fragmented.IndexOf(absl::Cord(""), pos),
+              flat.IndexOf(absl::Cord(""), pos));
+    EXPECT_EQ(fragmented.IndexOf("9", pos), flat.IndexOf("9", pos));
+  }
+}
+
+TEST_F(StringValueTest, LastIndexOfFragmentedCord) {
+  const std::string flat_text =
+      "0123456789"
+      "a\xe2\x82\xac\xf0\x9f\x98\x80"
+      "b\xe2\x82\xac\xf0\x9f\x98\x80"
+      "c"
+      "0123456789";
+  StringValue flat = StringValue::WrapUnsafe(flat_text);
+  absl::Cord fragmented_cord = absl::MakeFragmentedCord(
+      {"01234", "56789", "a\xe2", "\x82\xac\xf0\x9f",
+       "\x98\x80"
+       "b",
+       "\xe2\x82", "\xac\xf0", "\x9f\x98\x80", "c0123", "456789"});
+  ASSERT_EQ(fragmented_cord.TryFlat(), absl::nullopt);
+  StringValue fragmented = StringValue::From(fragmented_cord, arena());
+  ASSERT_EQ(fragmented.TryFlat(), absl::nullopt);
+
+  const std::string needle_text = "\xe2\x82\xac\xf0\x9f\x98\x80";
+  absl::Cord needle_cord =
+      absl::MakeFragmentedCord({"\xe2\x82", "\xac\xf0\x9f", "\x98\x80"});
+  ASSERT_EQ(needle_cord.TryFlat(), absl::nullopt);
+  StringValue needle_flat = StringValue::WrapUnsafe(needle_text);
+
+  absl::Cord suffix_needle_cord = absl::MakeFragmentedCord(
+      {"\xe2\x82", "\xac\xf0\x9f\x98\x80", "b\xe2\x82\xac", "\xf0\x9f\x98\x80",
+       "c0123", "456789"});
+  ASSERT_EQ(suffix_needle_cord.TryFlat(), absl::nullopt);
+  StringValue needle_fragmented =
+      StringValue::From(suffix_needle_cord, arena());
+  ASSERT_EQ(needle_fragmented.TryFlat(), absl::nullopt);
+
+  EXPECT_THAT(fragmented.LastIndexOf(needle_text), Optional(Eq(14)));
+  EXPECT_THAT(fragmented.LastIndexOf(needle_cord), Optional(Eq(14)));
+  EXPECT_THAT(fragmented.LastIndexOf(needle_flat), Optional(Eq(14)));
+  EXPECT_THAT(fragmented.LastIndexOf(needle_fragmented), Optional(Eq(11)));
+  EXPECT_THAT(fragmented.LastIndexOf(""), Optional(Eq(27)));
+  EXPECT_THAT(fragmented.LastIndexOf(absl::Cord("")), Optional(Eq(27)));
+  EXPECT_THAT(fragmented.LastIndexOf("missing"), Eq(absl::nullopt));
+  EXPECT_THAT(fragmented.LastIndexOf(absl::MakeFragmentedCord({"miss", "ing"})),
+              Eq(absl::nullopt));
+
+  for (int64_t pos = -1; pos <= 29; ++pos) {
+    EXPECT_EQ(fragmented.LastIndexOf(needle_text, pos),
+              flat.LastIndexOf(needle_text, pos));
+    EXPECT_EQ(fragmented.LastIndexOf(needle_cord, pos),
+              flat.LastIndexOf(needle_cord, pos));
+    EXPECT_EQ(fragmented.LastIndexOf(needle_fragmented, pos),
+              flat.LastIndexOf(needle_fragmented, pos));
+    EXPECT_EQ(fragmented.LastIndexOf("", pos), flat.LastIndexOf("", pos));
+    EXPECT_EQ(fragmented.LastIndexOf(absl::Cord(""), pos),
+              flat.LastIndexOf(absl::Cord(""), pos));
+    EXPECT_EQ(fragmented.LastIndexOf("a", pos), flat.LastIndexOf("a", pos));
+  }
+}
+
+TEST_F(StringValueTest, SplitFragmentedCord) {
+  using ::cel::test::ListValueElements;
+  using ::cel::test::ListValueIs;
+  using ::cel::test::StringValueIs;
+
+  // Include false-positive ':' bytes (mid-string and trailing) and exceed
+  // kSmallByteStringCapacity so StringValue stays Cord-backed.
+  const std::string flat_text =
+      "a:x\xe2\x82\xac::b\xf0\x9f\x98\x80::c0123456789:::";
+  StringValue fragmented = StringValue::From(
+      absl::MakeFragmentedCord({"a:x\xe2", "\x82\xac:", ":b\xf0\x9f",
+                                "\x98\x80:", ":c0123", "456789:", "::"}),
+      arena());
+  ASSERT_EQ(fragmented.TryFlat(), absl::nullopt);
+  StringValue flat_delim = StringValue::WrapUnsafe("::");
+  StringValue empty_delim = StringValue::WrapUnsafe("");
+
+  // Non-empty delimiter straddling chunk boundaries across limit = 0, 1, 2, -1.
+  EXPECT_THAT(
+      fragmented.Split(flat_delim, 0, arena()),
+      IsOkAndHolds(ListValueIs(ListValueElements(
+          ElementsAre(), descriptor_pool(), message_factory(), arena()))));
+  EXPECT_THAT(fragmented.Split(flat_delim, 1, arena()),
+              IsOkAndHolds(ListValueIs(ListValueElements(
+                  ElementsAre(StringValueIs(flat_text)), descriptor_pool(),
+                  message_factory(), arena()))));
+  EXPECT_THAT(
+      fragmented.Split(flat_delim, 2, arena()),
+      IsOkAndHolds(ListValueIs(ListValueElements(
+          ElementsAre(StringValueIs("a:x\xe2\x82\xac"),
+                      StringValueIs("b\xf0\x9f\x98\x80::c0123456789:::")),
+          descriptor_pool(), message_factory(), arena()))));
+  EXPECT_THAT(fragmented.Split(flat_delim, -1, arena()),
+              IsOkAndHolds(ListValueIs(ListValueElements(
+                  ElementsAre(StringValueIs("a:x\xe2\x82\xac"),
+                              StringValueIs("b\xf0\x9f\x98\x80"),
+                              StringValueIs("c0123456789"), StringValueIs(":")),
+                  descriptor_pool(), message_factory(), arena()))));
+
+  // Missing delimiter hitting false-positive first-byte near end and npos path.
+  EXPECT_THAT(fragmented.Split(StringValue::WrapUnsafe(":!"), -1, arena()),
+              IsOkAndHolds(ListValueIs(ListValueElements(
+                  ElementsAre(StringValueIs(flat_text)), descriptor_pool(),
+                  message_factory(), arena()))));
+  EXPECT_THAT(fragmented.Split(StringValue::WrapUnsafe("QQ"), -1, arena()),
+              IsOkAndHolds(ListValueIs(ListValueElements(
+                  ElementsAre(StringValueIs(flat_text)), descriptor_pool(),
+                  message_factory(), arena()))));
+
+  // Fragmented Cord-backed delimiter (> kSmallByteStringCapacity).
+  StringValue long_delim =
+      StringValue::From(absl::MakeFragmentedCord(
+                            {"---DELIM_", "PART_1_", "---DELIM_", "PART_2---"}),
+                        arena());
+  ASSERT_EQ(long_delim.TryFlat(), absl::nullopt);
+  StringValue long_haystack = StringValue::From(
+      absl::MakeFragmentedCord(
+          {"head---X", "---DELIM_PART_1_", "---DELIM_PART_2---", "tail---"}),
+      arena());
+  ASSERT_EQ(long_haystack.TryFlat(), absl::nullopt);
+  EXPECT_THAT(
+      long_haystack.Split(long_delim, -1, arena()),
+      IsOkAndHolds(ListValueIs(ListValueElements(
+          ElementsAre(StringValueIs("head---X"), StringValueIs("tail---")),
+          descriptor_pool(), message_factory(), arena()))));
+
+  // Empty delimiter splits by UTF-8 code point across chunk boundaries on a
+  // Cord-backed StringValue (> kSmallByteStringCapacity).
+  StringValue utf8_cord_val =
+      StringValue::From(absl::MakeFragmentedCord({"a\xe2", "\x82\xac\xf0\x9f",
+                                                  "\x98\x80"
+                                                  "012345",
+                                                  "6789abcdef", "ghijkl"}),
+                        arena());
+  ASSERT_EQ(utf8_cord_val.TryFlat(), absl::nullopt);
+  EXPECT_THAT(utf8_cord_val.Split(empty_delim, 3, arena()),
+              IsOkAndHolds(ListValueIs(ListValueElements(
+                  ElementsAre(StringValueIs("a"), StringValueIs("\xe2\x82\xac"),
+                              StringValueIs("\xf0\x9f\x98\x80"
+                                            "0123456789abcdefghijkl")),
+                  descriptor_pool(), message_factory(), arena()))));
+  ASSERT_OK_AND_ASSIGN(Value all_chars,
+                       utf8_cord_val.Split(empty_delim, -1, arena()));
+  EXPECT_THAT(all_chars.GetList().Size(), IsOkAndHolds(Eq(25)));
+}
+
+TEST_F(StringValueTest, ReplaceFragmentedCord) {
+  using ::cel::test::StringValueIs;
+
+  // Exceed kSmallByteStringCapacity with false-positive ':' bytes so
+  // StringValue stays Cord-backed and exercises CordFindOffset fallback paths.
+  const std::string flat_text =
+      "a:x\xe2\x82\xac::b\xf0\x9f\x98\x80::c0123456789:";
+  StringValue flat = StringValue::WrapUnsafe(flat_text);
+  StringValue fragmented = StringValue::From(
+      absl::MakeFragmentedCord({"a:x\xe2", "\x82\xac:", ":b\xf0\x9f",
+                                "\x98\x80:", ":c0123", "456789:"}),
+      arena());
+  ASSERT_EQ(fragmented.TryFlat(), absl::nullopt);
+  StringValue flat_needle = StringValue::WrapUnsafe("::");
+  StringValue empty_needle = StringValue::WrapUnsafe("");
+  StringValue replacement = StringValue::WrapUnsafe("/");
+
+  for (int64_t limit : {-1, 0, 1, 2, 10}) {
+    ASSERT_OK_AND_ASSIGN(
+        Value flat_res, flat.Replace(flat_needle, replacement, limit, arena()));
+    EXPECT_THAT(fragmented.Replace(flat_needle, replacement, limit, arena()),
+                IsOkAndHolds(StringValueIs(flat_res.GetString().ToString())));
+
+    ASSERT_OK_AND_ASSIGN(
+        Value flat_empty_res,
+        flat.Replace(empty_needle, replacement, limit, arena()));
+    EXPECT_THAT(
+        fragmented.Replace(empty_needle, replacement, limit, arena()),
+        IsOkAndHolds(StringValueIs(flat_empty_res.GetString().ToString())));
+  }
+
+  // Fragmented Cord-backed needle (> kSmallByteStringCapacity).
+  StringValue long_needle =
+      StringValue::From(absl::MakeFragmentedCord({"---NEEDLE_", "PART_1_",
+                                                  "---NEEDLE_", "PART_2---"}),
+                        arena());
+  ASSERT_EQ(long_needle.TryFlat(), absl::nullopt);
+  StringValue long_haystack = StringValue::From(
+      absl::MakeFragmentedCord(
+          {"pre---X", "---NEEDLE_PART_1_", "---NEEDLE_PART_2---", "post---"}),
+      arena());
+  ASSERT_EQ(long_haystack.TryFlat(), absl::nullopt);
+  EXPECT_THAT(long_haystack.Replace(long_needle, replacement, -1, arena()),
+              IsOkAndHolds(StringValueIs("pre---X/post---")));
+  EXPECT_THAT(long_haystack.Replace(StringValue::WrapUnsafe("post---!"),
+                                    replacement, -1, arena()),
+              IsOkAndHolds(StringValueIs(
+                  "pre---X---NEEDLE_PART_1_---NEEDLE_PART_2---post---")));
+}
+
+TEST_F(StringValueTest, FragmentedCordLargeInput) {
+  using ::cel::test::StringValueIs;
+
+  // Build a deeply fragmented Cord with thousands of small chunks to verify
+  // linear-time traversal without repeated Subcord/RemovePrefix tree rebuilds.
+  constexpr size_t kNumChunks = 4096;
+  std::vector<std::string> chunks;
+  chunks.reserve(kNumChunks + 1);
+  for (size_t i = 0; i < kNumChunks; ++i) {
+    chunks.push_back((i % 2 == 0) ? "ab" : "cd");
+  }
+  chunks.push_back("Z");
+  std::vector<absl::string_view> chunk_views(chunks.begin(), chunks.end());
+  absl::Cord large_cord = absl::MakeFragmentedCord(chunk_views);
+  ASSERT_EQ(large_cord.TryFlat(), absl::nullopt);
+  StringValue value = StringValue::From(large_cord, arena());
+
+  EXPECT_THAT(value.IndexOf("Z"), Optional(Eq(2 * kNumChunks)));
+  EXPECT_THAT(value.LastIndexOf("Z"), Optional(Eq(2 * kNumChunks)));
+  EXPECT_THAT(value.IndexOf("bcd"), Optional(Eq(1)));
+  EXPECT_THAT(value.LastIndexOf("bcd"), Optional(Eq(2 * kNumChunks - 3)));
+
+  ASSERT_OK_AND_ASSIGN(Value split_res,
+                       value.Split(StringValue::WrapUnsafe("bc"), -1, arena()));
+  ASSERT_OK_AND_ASSIGN(size_t split_size, split_res.GetList().Size());
+  EXPECT_EQ(split_size, kNumChunks / 2 + 1);
+
+  ASSERT_OK_AND_ASSIGN(
+      Value replace_res,
+      value.Replace(StringValue::WrapUnsafe("abcd"),
+                    StringValue::WrapUnsafe("X"), -1, arena()));
+  EXPECT_THAT(replace_res,
+              StringValueIs(std::string(kNumChunks / 2, 'X') + "Z"));
 }
 
 }  // namespace
