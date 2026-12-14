@@ -49,7 +49,6 @@ class TypeCheckerImpl : public TypeChecker {
 
  private:
   TypeCheckEnv env_;
-  google::protobuf::Arena type_arena_;
   CheckerOptions options_;
 };
 

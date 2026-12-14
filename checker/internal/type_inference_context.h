@@ -47,9 +47,6 @@ enum class Assignability {
 };
 
 // Class manages context for type inferences in the type checker.
-// TODO(uncreated-issue/72): for now, just checks assignability for concrete types.
-// Support for finding substitutions of type parameters will be added in a
-// follow-up CL.
 class TypeInferenceContext {
  public:
   // Convenience alias for an instance map for type parameters mapped to type

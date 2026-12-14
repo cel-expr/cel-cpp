@@ -123,15 +123,15 @@ absl::StatusOr<AstType> FlattenAbstractType(const OpaqueType& type) {
 }
 
 absl::StatusOr<AstType> FlattenMapType(const MapType& type) {
-  CEL_ASSIGN_OR_RETURN(auto key, FlattenType(type.key()));
-  CEL_ASSIGN_OR_RETURN(auto value, FlattenType(type.value()));
+  CEL_ASSIGN_OR_RETURN(auto key, FlattenType(type.GetKey()));
+  CEL_ASSIGN_OR_RETURN(auto value, FlattenType(type.GetValue()));
 
   return AstType(MapTypeSpec(std::make_unique<AstType>(std::move(key)),
                              std::make_unique<AstType>(std::move(value))));
 }
 
 absl::StatusOr<AstType> FlattenListType(const ListType& type) {
-  CEL_ASSIGN_OR_RETURN(auto elem, FlattenType(type.element()));
+  CEL_ASSIGN_OR_RETURN(auto elem, FlattenType(type.GetElement()));
 
   return AstType(ListTypeSpec(std::make_unique<AstType>(std::move(elem))));
 }
@@ -342,19 +342,22 @@ class ResolveVisitor : public AstVisitorBase {
     bool malformed;
   };
 
-  struct FunctionOverloadMatch {
-    // Overall result type.
-    // If resolution is incomplete, this will be DynType.
-    Type result_type;
-    // A new declaration with the narrowed overload candidates.
-    // Owned by the Check call scoped arena.
-    const FunctionDecl* decl;
-  };
-
   void ResolveSimpleIdentifier(const Expr& expr, absl::string_view name);
 
   void ResolveQualifiedIdentifier(const Expr& expr,
                                   absl::Span<const std::string> qualifiers);
+
+  bool RequiresDisambiguation(absl::string_view first_segment);
+
+  void RecordResolvedIdentifier(const Expr* root, const VariableDecl* decl,
+                                bool requires_disambiguation, bool is_local);
+
+  std::optional<Type> ResolveContainerElementType(const Expr* value,
+                                                  bool is_optional);
+
+  bool WidenContainerElementType(
+      int64_t expr_id, const Type& elem_type, Type& overall_type,
+      TypeInferenceContext::AssignabilityContext& assignability_context);
 
   // Resolves the function call shape (i.e. the number of arguments and call
   // style) for the given function call.
@@ -774,15 +777,9 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
           absl::StrCat("unsupported map key type: ", *key_type_name)));
     }
 
-    switch (assignability_context.IsAssignable(*key_type, overall_key_type)) {
-      case Assignability::kAssignable:
-        break;
-      case Assignability::kNotAssignable:
-        overall_key_type = DynType();
-        break;
-      case Assignability::kLimitExceeded:
-        ReportTypeComplexityLimitExceeded(key->id());
-        return;
+    if (!WidenContainerElementType(key->id(), *key_type, overall_key_type,
+                                   assignability_context)) {
+      return;
     }
   }
 
@@ -793,35 +790,17 @@ void ResolveVisitor::PostVisitMap(const Expr& expr, const MapExpr& map) {
   assignability_context.Reset();
   for (const auto& entry : map.entries()) {
     const Expr* value = &entry.value();
-    Type value_type = RawType(value);
-    OptionalType opt_value_type;
-    if (entry.optional()) {
-      std::optional<Type> substituted = GetDeducedType(value);
-      if (!substituted.has_value()) {
+    std::optional<Type> value_type =
+        ResolveContainerElementType(value, entry.optional());
+    if (!value_type.has_value()) {
+      if (type_complexity_limit_exceeded_) {
         return;
       }
-      if (substituted->IsOptional()) {
-        opt_value_type = substituted->GetOptional();
-        value_type = opt_value_type.GetParameter();
-      } else {
-        ReportTypeMismatch(entry.value().id(),
-                           OptionalType(arena_, *substituted), *substituted);
-        if (type_complexity_limit_exceeded_) {
-          return;
-        }
-        continue;
-      }
+      continue;
     }
-    switch (
-        assignability_context.IsAssignable(value_type, overall_value_type)) {
-      case Assignability::kAssignable:
-        break;
-      case Assignability::kNotAssignable:
-        overall_value_type = DynType();
-        break;
-      case Assignability::kLimitExceeded:
-        ReportTypeComplexityLimitExceeded(value->id());
-        return;
+    if (!WidenContainerElementType(value->id(), *value_type, overall_value_type,
+                                   assignability_context)) {
+      return;
     }
   }
 
@@ -848,35 +827,18 @@ void ResolveVisitor::PostVisitList(const Expr& expr, const ListExpr& list) {
   auto assignability_context = inference_context_->CreateAssignabilityContext();
   for (const auto& element : list.elements()) {
     const Expr* value = &element.expr();
-    Type value_type = RawType(value);
-    OptionalType opt_value_type;
-    if (element.optional()) {
-      std::optional<Type> substituted = GetDeducedType(value);
-      if (!substituted.has_value()) {
+    std::optional<Type> value_type =
+        ResolveContainerElementType(value, element.optional());
+    if (!value_type.has_value()) {
+      if (type_complexity_limit_exceeded_) {
         return;
       }
-      if (substituted->IsOptional()) {
-        opt_value_type = substituted->GetOptional();
-        value_type = opt_value_type.GetParameter();
-      } else {
-        ReportTypeMismatch(element.expr().id(),
-                           OptionalType(arena_, *substituted), *substituted);
-        if (type_complexity_limit_exceeded_) {
-          return;
-        }
-        continue;
-      }
+      continue;
     }
 
-    switch (assignability_context.IsAssignable(value_type, overall_elem_type)) {
-      case Assignability::kAssignable:
-        break;
-      case Assignability::kNotAssignable:
-        overall_elem_type = DynType();
-        break;
-      case Assignability::kLimitExceeded:
-        ReportTypeComplexityLimitExceeded(value->id());
-        return;
+    if (!WidenContainerElementType(value->id(), *value_type, overall_elem_type,
+                                   assignability_context)) {
+      return;
     }
   }
 
@@ -885,6 +847,39 @@ void ResolveVisitor::PostVisitList(const Expr& expr, const ListExpr& list) {
   }
 
   SetSubstitutedType(expr, ListType(arena_, overall_elem_type));
+}
+
+std::optional<Type> ResolveVisitor::ResolveContainerElementType(
+    const Expr* value, bool is_optional) {
+  if (!is_optional) {
+    return RawType(value);
+  }
+  std::optional<Type> substituted = GetDeducedType(value);
+  if (!substituted.has_value()) {
+    return std::nullopt;
+  }
+  if (substituted->IsOptional()) {
+    return substituted->GetOptional().GetParameter();
+  }
+  ReportTypeMismatch(value->id(), OptionalType(arena_, *substituted),
+                     *substituted);
+  return std::nullopt;
+}
+
+bool ResolveVisitor::WidenContainerElementType(
+    int64_t expr_id, const Type& elem_type, Type& overall_type,
+    TypeInferenceContext::AssignabilityContext& assignability_context) {
+  switch (assignability_context.IsAssignable(elem_type, overall_type)) {
+    case Assignability::kAssignable:
+      return true;
+    case Assignability::kNotAssignable:
+      overall_type = DynType();
+      return true;
+    case Assignability::kLimitExceeded:
+      ReportTypeComplexityLimitExceeded(expr_id);
+      return false;
+  }
+  return true;
 }
 
 void ResolveVisitor::PostVisitStruct(const Expr& expr,
@@ -1141,11 +1136,11 @@ void ResolveVisitor::PostVisitComprehensionSubexpression(
       switch (range_type.kind()) {
         case TypeKind::kList:
           iter_type1 = IntType();
-          iter_type = iter_type2 = range_type.GetList().element();
+          iter_type = iter_type2 = range_type.GetList().GetElement();
           break;
         case TypeKind::kMap:
-          iter_type = iter_type1 = range_type.GetMap().key();
-          iter_type2 = range_type.GetMap().value();
+          iter_type = iter_type1 = range_type.GetMap().GetKey();
+          iter_type2 = range_type.GetMap().GetValue();
           break;
         case TypeKind::kTypeParam:
           // Set the range type to DYN to prevent assignment to a potentially
@@ -1303,6 +1298,19 @@ const VariableDecl* absl_nullable ResolveVisitor::LookupGlobalIdentifier(
   return nullptr;
 }
 
+bool ResolveVisitor::RequiresDisambiguation(absl::string_view first_segment) {
+  return absl::StartsWith(first_segment, ".") &&
+         LookupLocalIdentifier(first_segment.substr(1)) != nullptr;
+}
+
+void ResolveVisitor::RecordResolvedIdentifier(const Expr* root,
+                                              const VariableDecl* decl,
+                                              bool requires_disambiguation,
+                                              bool is_local) {
+  attributes_[root] = {decl, requires_disambiguation, is_local};
+  types_[root] = inference_context_->InstantiateTypeParams(decl->type());
+}
+
 void ResolveVisitor::ResolveSimpleIdentifier(const Expr& expr,
                                              absl::string_view name) {
   // Local variables (comprehension, bind) are simple identifiers so we can
@@ -1310,10 +1318,9 @@ void ResolveVisitor::ResolveSimpleIdentifier(const Expr& expr,
   if (!absl::StartsWith(name, ".")) {
     const VariableDecl* local_decl = LookupLocalIdentifier(name);
     if (local_decl != nullptr) {
-      attributes_[&expr] = {local_decl, /*requires_disambiguation=*/false,
-                            /*local=*/true};
-      types_[&expr] =
-          inference_context_->InstantiateTypeParams(local_decl->type());
+      RecordResolvedIdentifier(&expr, local_decl,
+                               /*requires_disambiguation=*/false,
+                               /*is_local=*/true);
       return;
     }
   }
@@ -1326,14 +1333,9 @@ void ResolveVisitor::ResolveSimpleIdentifier(const Expr& expr,
         return decl == nullptr;
       });
 
-  bool requires_disambiguation = false;
-  if (absl::StartsWith(name, ".")) {
-    requires_disambiguation = LookupLocalIdentifier(name.substr(1)) != nullptr;
-  }
-
   if (decl != nullptr) {
-    attributes_[&expr] = {decl, requires_disambiguation, /*local=*/false};
-    types_[&expr] = inference_context_->InstantiateTypeParams(decl->type());
+    RecordResolvedIdentifier(&expr, decl, RequiresDisambiguation(name),
+                             /*is_local=*/false);
     return;
   }
 
@@ -1354,42 +1356,33 @@ void ResolveVisitor::ResolveQualifiedIdentifier(
   bool is_local = false;
   // Local variables (comprehension, bind) are simple identifiers so we can
   // skip generating the different namespace-qualified candidates.
-  if (!absl::StartsWith(qualifiers[0], ".")) {
-    const VariableDecl* local_decl = LookupLocalIdentifier(qualifiers[0]);
-    if (local_decl != nullptr) {
-      decl = local_decl;
-      matched_segment_index = 0;
-      is_local = true;
-      goto resolve_select_trail;
+  const VariableDecl* local_decl = !absl::StartsWith(qualifiers[0], ".")
+                                       ? LookupLocalIdentifier(qualifiers[0])
+                                       : nullptr;
+  if (local_decl != nullptr) {
+    decl = local_decl;
+    matched_segment_index = 0;
+    is_local = true;
+  } else {
+    namespace_generator_.GenerateCandidates(
+        qualifiers, [&decl, &matched_segment_index, this](
+                        absl::string_view candidate, int segment_index) {
+          decl = LookupGlobalIdentifier(candidate);
+          if (decl != nullptr) {
+            matched_segment_index = segment_index;
+            return false;
+          }
+          return true;
+        });
+
+    if (decl == nullptr) {
+      ReportMissingReference(expr, FormatCandidate(qualifiers));
+      types_[&expr] = ErrorType();
+      return;
     }
+
+    requires_disambiguation = RequiresDisambiguation(qualifiers[0]);
   }
-
-  namespace_generator_.GenerateCandidates(
-      qualifiers, [&decl, &matched_segment_index, this](
-                      absl::string_view candidate, int segment_index) {
-        decl = LookupGlobalIdentifier(candidate);
-        if (decl != nullptr) {
-          matched_segment_index = segment_index;
-          return false;
-        }
-        return true;
-      });
-
-  if (decl == nullptr) {
-    ReportMissingReference(expr, FormatCandidate(qualifiers));
-    types_[&expr] = ErrorType();
-    return;
-  }
-
-  if (absl::StartsWith(qualifiers[0], ".")) {
-    const VariableDecl* local_decl =
-        LookupLocalIdentifier(qualifiers[0].substr(1));
-    if (local_decl != nullptr) {
-      requires_disambiguation = true;
-    }
-  }
-
-resolve_select_trail:
 
   const int num_select_opts = qualifiers.size() - matched_segment_index - 1;
 
@@ -1401,8 +1394,7 @@ resolve_select_trail:
     root = &root->select_expr().operand();
   }
 
-  attributes_[root] = {decl, requires_disambiguation, is_local};
-  types_[root] = inference_context_->InstantiateTypeParams(decl->type());
+  RecordResolvedIdentifier(root, decl, requires_disambiguation, is_local);
 
   // fix-up select operations that were deferred.
   for (auto iter = select_opts.rbegin(); iter != select_opts.rend(); ++iter) {

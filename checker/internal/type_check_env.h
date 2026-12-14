@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
@@ -125,8 +126,7 @@ class TypeCheckEnv {
         proto_type_introspector_(
             std::make_shared<DescriptorPoolTypeIntrospector>(
                 descriptor_pool_.get())) {
-    type_providers_.push_back(
-        std::make_shared<cel::WellKnownTypeIntrospector>());
+    type_providers_.push_back(SharedWellKnownTypeIntrospector());
     type_providers_.push_back(proto_type_introspector_);
   }
 
@@ -148,7 +148,7 @@ class TypeCheckEnv {
     return *proto_type_introspector_;
   }
 
-  void set_expected_type(const Type& type) { expected_type_ = std::move(type); }
+  void set_expected_type(const Type& type) { expected_type_ = type; }
 
   const absl::optional<Type>& expected_type() const { return expected_type_; }
 
@@ -250,6 +250,14 @@ class TypeCheckEnv {
   }
 
  private:
+  static const std::shared_ptr<const cel::WellKnownTypeIntrospector>&
+  SharedWellKnownTypeIntrospector() {
+    static const absl::NoDestructor<
+        std::shared_ptr<const cel::WellKnownTypeIntrospector>>
+        kInstance(std::make_shared<cel::WellKnownTypeIntrospector>());
+    return *kInstance;
+  }
+
   absl::StatusOr<absl::optional<VariableDecl>> LookupEnumConstant(
       absl::string_view type, absl::string_view value) const;
 

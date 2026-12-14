@@ -178,4 +178,4 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
 
 }  // namespace cel::checker_internal
 
-#endif  // THIRD_PARTY_CEL_CPP_CHECKER_TYPE_CHECKER_BUILDER_H_
+#endif  // THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_TYPE_CHECKER_BUILDER_IMPL_H_

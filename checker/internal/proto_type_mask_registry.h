@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_CEL_CPP_CHECKER_PROTO_TYPE_MASK_REGISTRY_H_
-#define THIRD_PARTY_CEL_CPP_CHECKER_PROTO_TYPE_MASK_REGISTRY_H_
+#ifndef THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_PROTO_TYPE_MASK_REGISTRY_H_
+#define THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_PROTO_TYPE_MASK_REGISTRY_H_
 
 #include <memory>
 #include <string>
@@ -80,4 +80,4 @@ class ProtoTypeMaskRegistry {
 
 }  // namespace cel::checker_internal
 
-#endif  // THIRD_PARTY_CEL_CPP_CHECKER_PROTO_TYPE_MASK_REGISTRY_H_
+#endif  // THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_PROTO_TYPE_MASK_REGISTRY_H_

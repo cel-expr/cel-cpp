@@ -85,8 +85,7 @@ absl::StatusOr<std::optional<VariableDecl>> TypeCheckEnv::LookupTypeConstant(
     return MakeVariableDecl(type->name(), TypeType(arena, *type));
   }
 
-  if (name.find('.') != name.npos) {
-    size_t last_dot = name.rfind('.');
+  if (size_t last_dot = name.rfind('.'); last_dot != name.npos) {
     absl::string_view enum_name_candidate = name.substr(0, last_dot);
     absl::string_view value_name_candidate = name.substr(last_dot + 1);
     return LookupEnumConstant(enum_name_candidate, value_name_candidate);

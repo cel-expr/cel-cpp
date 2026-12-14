@@ -92,18 +92,39 @@ absl::Status CheckStdMacroOverlap(const FunctionDecl& decl) {
   return absl::OkStatus();
 }
 
+const absl::btree_set<absl::string_view>* FindVisibleContextFields(
+    const absl::flat_hash_map<absl::string_view,
+                              absl::btree_set<absl::string_view>>&
+        context_type_fields,
+    absl::string_view type_name) {
+  auto it = context_type_fields.find(type_name);
+  return it != context_type_fields.end() ? &it->second : nullptr;
+}
+
+absl::Status InsertContextDeclarationVariable(
+    absl::string_view var_name, Type type, absl::string_view context_type_name,
+    TypeCheckEnv& env) {
+  if (!env.InsertVariableIfAbsent(MakeVariableDecl(var_name, type))) {
+    return absl::AlreadyExistsError(
+        absl::StrCat("variable '", var_name,
+                     "' declared multiple times (from context declaration: '",
+                     context_type_name, "')"));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status AddWellKnownContextDeclarationVariables(
     const google::protobuf::Descriptor* absl_nonnull descriptor,
     const absl::flat_hash_map<absl::string_view,
                               absl::btree_set<absl::string_view>>&
         context_type_fields,
     TypeCheckEnv& env, bool use_json_name) {
+  const absl::btree_set<absl::string_view>* visible_fields =
+      FindVisibleContextFields(context_type_fields, descriptor->full_name());
   for (int i = 0; i < descriptor->field_count(); ++i) {
     const google::protobuf::FieldDescriptor* field = descriptor->field(i);
     // Skip fields that are hidden because of a proto type mask.
-    auto map_iterator = context_type_fields.find(descriptor->full_name());
-    if (map_iterator != context_type_fields.end() &&
-        !map_iterator->second.contains(field->name())) {
+    if (visible_fields != nullptr && !visible_fields->contains(field->name())) {
       continue;
     }
     Type type = MessageTypeField(field).GetType();
@@ -111,12 +132,8 @@ absl::Status AddWellKnownContextDeclarationVariables(
     if (use_json_name) {
       name = field->json_name();
     }
-    if (!env.InsertVariableIfAbsent(MakeVariableDecl(name, type))) {
-      return absl::AlreadyExistsError(
-          absl::StrCat("variable '", name,
-                       "' declared multiple times (from context declaration: '",
-                       descriptor->full_name(), "')"));
-    }
+    CEL_RETURN_IF_ERROR(InsertContextDeclarationVariable(
+        name, type, descriptor->full_name(), env));
   }
   return absl::OkStatus();
 }
@@ -140,24 +157,17 @@ absl::Status AddContextDeclarationVariables(
                                             descriptor->full_name(),
                                             "' not found, but was expected"));
   }
+  const absl::btree_set<absl::string_view>* visible_fields =
+      FindVisibleContextFields(context_type_fields, descriptor->full_name());
   for (const auto& field_entry : *fields) {
     Type type = field_entry.field.GetType();
-
     absl::string_view name = field_entry.name;
-
     // Skip fields that are hidden because of a proto type mask.
-    auto map_iterator = context_type_fields.find(descriptor->full_name());
-    if (map_iterator != context_type_fields.end() &&
-        !map_iterator->second.contains(name)) {
+    if (visible_fields != nullptr && !visible_fields->contains(name)) {
       continue;
     }
-
-    if (!env.InsertVariableIfAbsent(MakeVariableDecl(name, type))) {
-      return absl::AlreadyExistsError(
-          absl::StrCat("variable '", name,
-                       "' declared multiple times (from context declaration: '",
-                       descriptor->full_name(), "')"));
-    }
+    CEL_RETURN_IF_ERROR(InsertContextDeclarationVariable(
+        name, type, descriptor->full_name(), env));
   }
 
   return absl::OkStatus();
@@ -751,8 +761,7 @@ absl::Status TypeCheckerBuilderImpl::AddFunction(const FunctionDecl& decl) {
   CEL_RETURN_IF_ERROR(
       ValidateFunctionDecl(decl, options_.enable_type_parameter_name_validation,
                            options_.max_type_decl_nesting));
-  target_config_->functions.push_back(
-      {std::move(decl), AddSemantic::kInsertIfAbsent});
+  target_config_->functions.push_back({decl, AddSemantic::kInsertIfAbsent});
   return absl::OkStatus();
 }
 
@@ -760,8 +769,7 @@ absl::Status TypeCheckerBuilderImpl::MergeFunction(const FunctionDecl& decl) {
   CEL_RETURN_IF_ERROR(
       ValidateFunctionDecl(decl, options_.enable_type_parameter_name_validation,
                            options_.max_type_decl_nesting));
-  target_config_->functions.push_back(
-      {std::move(decl), AddSemantic::kTryMerge});
+  target_config_->functions.push_back({decl, AddSemantic::kTryMerge});
   return absl::OkStatus();
 }
 

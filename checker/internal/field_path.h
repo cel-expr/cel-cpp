@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_CEL_CPP_CHECKER_FIELD_PATH_H_
-#define THIRD_PARTY_CEL_CPP_CHECKER_FIELD_PATH_H_
+#ifndef THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_FIELD_PATH_H_
+#define THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_FIELD_PATH_H_
 
 #include <string>
 #include <utility>
@@ -74,4 +74,4 @@ inline bool operator<(const FieldPath& lhs, const FieldPath& rhs) {
 
 }  // namespace cel::checker_internal
 
-#endif  // THIRD_PARTY_CEL_CPP_CHECKER_FIELD_PATH_H_
+#endif  // THIRD_PARTY_CEL_CPP_CHECKER_INTERNAL_FIELD_PATH_H_

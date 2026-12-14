@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -153,7 +154,8 @@ ProtoTypeMaskRegistry::Create(
       auto types_and_visible_fields,
       ComputeVisibleFieldsMap(descriptor_pool, proto_type_masks));
   std::shared_ptr<ProtoTypeMaskRegistry> proto_type_mask_registry =
-      absl::WrapUnique(new ProtoTypeMaskRegistry(types_and_visible_fields));
+      absl::WrapUnique(
+          new ProtoTypeMaskRegistry(std::move(types_and_visible_fields)));
   return proto_type_mask_registry;
 }
 
