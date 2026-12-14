@@ -17,6 +17,7 @@
 #include "google/protobuf/field_mask.pb.h"
 #include "google/protobuf/struct.pb.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
 #include "cel/expr/conformance/proto3/test_all_types.pb.h"
@@ -27,6 +28,7 @@
 #include "common/value_kind.h"
 #include "common/value_testing.h"
 #include "internal/testing.h"
+#include "google/protobuf/arena.h"
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 
 namespace cel {
@@ -216,6 +218,56 @@ TEST_F(ParsedMessageValueTest, QualifyUnsafeBorrowsMapMessageField) {
   EXPECT_NE(result.GetParsedMessage().message(),
             &message.map_string_message().at("key"));
   EXPECT_EQ(result.GetParsedMessage().message()->GetArena(), arena());
+}
+
+TEST_F(ParsedMessageValueTest, ForEachFieldUnsafeBorrowsMessageField) {
+  auto verify_unsafe = [&](const TestAllTypesProto3& message) {
+    Value wrapped = Value::WrapMessageUnsafe(&message, descriptor_pool(),
+                                             message_factory(), arena());
+    ASSERT_TRUE(wrapped.IsParsedMessage());
+
+    Value unsafe_field;
+    ASSERT_THAT(wrapped.GetParsedMessage().ForEachField(
+                    [&](absl::string_view name,
+                        const Value& value) -> absl::StatusOr<bool> {
+                      if (name == "standalone_message") {
+                        unsafe_field = value;
+                      }
+                      return true;
+                    },
+                    descriptor_pool(), message_factory(), arena()),
+                IsOk());
+    ASSERT_TRUE(unsafe_field.IsParsedMessage());
+    EXPECT_EQ(unsafe_field.GetParsedMessage().message(),
+              &message.standalone_message());
+  };
+
+  TestAllTypesProto3 heap_message;  // Heap-allocated, not on `arena()`.
+  heap_message.mutable_standalone_message()->set_bb(42);
+  verify_unsafe(heap_message);
+
+  google::protobuf::Arena other_arena;
+  TestAllTypesProto3* other_arena_message =
+      google::protobuf::Arena::Create<TestAllTypesProto3>(&other_arena);
+  other_arena_message->mutable_standalone_message()->set_bb(42);
+  verify_unsafe(*other_arena_message);
+
+  ParsedMessageValue safe_wrapped(&heap_message, arena());
+  Value safe_field;
+  ASSERT_THAT(safe_wrapped.ForEachField(
+                  [&](absl::string_view name,
+                      const Value& value) -> absl::StatusOr<bool> {
+                    if (name == "standalone_message") {
+                      safe_field = value;
+                    }
+                    return true;
+                  },
+                  descriptor_pool(), message_factory(), arena()),
+              IsOk());
+  ASSERT_TRUE(safe_field.IsParsedMessage());
+  EXPECT_NE(safe_field.GetParsedMessage().message(),
+            &heap_message.standalone_message());
+  EXPECT_EQ(safe_field.GetParsedMessage().message()->GetArena(), arena());
 }
 
 }  // namespace

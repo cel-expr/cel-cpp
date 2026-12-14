@@ -2870,6 +2870,9 @@ using MapFieldKeyAccessor = void (*)(const google::protobuf::MapKey&,
 absl::StatusOr<MapFieldKeyAccessor> MapFieldKeyAccessorFor(
     const google::protobuf::FieldDescriptor* absl_nonnull field);
 
+absl::StatusOr<MapFieldKeyAccessor> UnsafeMapFieldKeyAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field);
+
 using MapFieldValueAccessor = void (*)(
     const google::protobuf::MapValueConstRef&, const google::protobuf::Message* absl_nonnull,
     const google::protobuf::FieldDescriptor* absl_nonnull,
@@ -2878,6 +2881,9 @@ using MapFieldValueAccessor = void (*)(
     Value* absl_nonnull);
 
 absl::StatusOr<MapFieldValueAccessor> MapFieldValueAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field);
+
+absl::StatusOr<MapFieldValueAccessor> UnsafeMapFieldValueAccessorFor(
     const google::protobuf::FieldDescriptor* absl_nonnull field);
 
 using RepeatedFieldAccessor =
@@ -2889,6 +2895,9 @@ using RepeatedFieldAccessor =
              Value* absl_nonnull);
 
 absl::StatusOr<RepeatedFieldAccessor> RepeatedFieldAccessorFor(
+    const google::protobuf::FieldDescriptor* absl_nonnull field);
+
+absl::StatusOr<RepeatedFieldAccessor> UnsafeRepeatedFieldAccessorFor(
     const google::protobuf::FieldDescriptor* absl_nonnull field);
 
 }  // namespace common_internal

@@ -258,8 +258,12 @@ absl::Status ParsedMessageValue::ForEachField(
   const auto* reflection = GetReflection();
   reflection->ListFields(*value_, &fields);
   for (const auto* field : fields) {
-    auto value = Value::WrapField(value_, field, descriptor_pool,
-                                  message_factory, arena);
+    Value value = is_unsafe()
+                      ? Value::WrapFieldUnsafe(
+                            ProtoWrapperTypeOptions::kUnsetNull, value_, field,
+                            descriptor_pool, message_factory, arena)
+                      : Value::WrapField(value_, field, descriptor_pool,
+                                         message_factory, arena);
     CEL_ASSIGN_OR_RETURN(auto ok, callback(field->name(), value));
     if (!ok) {
       break;
