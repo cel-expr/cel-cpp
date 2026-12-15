@@ -36,7 +36,6 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
-#include "absl/functional/any_invocable.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -529,12 +528,6 @@ class FlatExprVisitor : public cel::AstVisitor {
     kNotIntercepted,
   };
 
-  // Handler for functions with builtin implementations.
-  // This is used to replace the usual dispatcher step that applies
-  // the arguments to a candidate function from the function registry.
-  using CallHandler = absl::AnyInvocable<CallHandlerResult(
-      const cel::Expr&, const cel::CallExpr&)>;
-
   FlatExprVisitor(
       const Resolver& resolver, const cel::RuntimeOptions& options,
       std::vector<std::unique_ptr<ProgramOptimizer>> program_optimizers,
@@ -552,64 +545,7 @@ class FlatExprVisitor : public cel::AstVisitor {
         issue_collector_(issue_collector),
         program_builder_(program_builder),
         extension_context_(extension_context),
-        enable_optional_types_(enable_optional_types) {
-    constexpr size_t kCallHandlerSizeHint = 11;
-    call_handlers_.reserve(kCallHandlerSizeHint);
-    call_handlers_[cel::builtin::kIndex] = [this](const cel::Expr& expr,
-                                                  const cel::CallExpr& call) {
-      return HandleIndex(expr, call);
-    };
-    call_handlers_[kBlock] = [this](const cel::Expr& expr,
-                                    const cel::CallExpr& call) {
-      return HandleBlock(expr, call);
-    };
-    call_handlers_[cel::builtin::kAdd] = [this](const cel::Expr& expr,
-                                                const cel::CallExpr& call) {
-      return HandleListAppend(expr, call);
-    };
-    if (options_.enable_fast_builtins) {
-      call_handlers_[cel::builtin::kNotStrictlyFalse] =
-          [this](const cel::Expr& expr, const cel::CallExpr& call) {
-            return HandleNotStrictlyFalse(expr, call);
-          };
-      call_handlers_[cel::builtin::kNotStrictlyFalseDeprecated] =
-          [this](const cel::Expr& expr, const cel::CallExpr& call) {
-            return HandleNotStrictlyFalse(expr, call);
-          };
-      call_handlers_[cel::builtin::kNot] = [this](const cel::Expr& expr,
-                                                  const cel::CallExpr& call) {
-        return HandleNot(expr, call);
-      };
-      if (options_.enable_heterogeneous_equality) {
-        for (const auto& in_op :
-             {cel::builtin::kIn, cel::builtin::kInDeprecated,
-              cel::builtin::kInFunction}) {
-          call_handlers_[in_op] = [this](const cel::Expr& expr,
-                                         const cel::CallExpr& call) {
-            return HandleHeterogeneousEqualityIn(expr, call);
-          };
-        }
-        // Try to detect if the environment is setup with a custom equality
-        // implementation.
-        if (resolver_
-                .FindOverloads(cel::builtin::kEqual,
-                               /*receiver_style=*/false,
-                               {cel::Kind::kAny, cel::Kind::kAny})
-                .empty()) {
-          call_handlers_[cel::builtin::kEqual] =
-              [this](const cel::Expr& expr, const cel::CallExpr& call) {
-                return HandleHeterogeneousEquality(expr, call,
-                                                   /*inequality=*/false);
-              };
-          call_handlers_[cel::builtin::kInequal] =
-              [this](const cel::Expr& expr, const cel::CallExpr& call) {
-                return HandleHeterogeneousEquality(expr, call,
-                                                   /*inequality=*/true);
-              };
-        }
-      }
-    }
-  }
+        enable_optional_types_(enable_optional_types) {}
 
   void PreVisitExpr(const cel::Expr& expr) override {
     ValidateOrError(!absl::holds_alternative<cel::UnspecifiedExpr>(expr.kind()),
@@ -1096,12 +1032,8 @@ class FlatExprVisitor : public cel::AstVisitor {
     }
 
     // Check if the call is intercepted by a custom handler.
-    if (auto handler = call_handlers_.find(call_expr.function());
-        handler != call_handlers_.end()) {
-      CallHandlerResult result = handler->second(expr, call_expr);
-      if (result == CallHandlerResult::kIntercepted) {
-        return;
-      }  // otherwise, apply default function handling.
+    if (HandleBuiltinCall(expr, call_expr) == CallHandlerResult::kIntercepted) {
+      return;
     }
 
     AddResolvedFunctionStep(&call_expr, &expr, call_expr.function());
@@ -1697,6 +1629,43 @@ class FlatExprVisitor : public cel::AstVisitor {
     return std::make_pair(std::move(resolved_name), std::move(fields));
   }
 
+  CallHandlerResult HandleBuiltinCall(const cel::Expr& expr,
+                                      const cel::CallExpr& call) {
+    absl::string_view fn = call.function();
+    if (fn == cel::builtin::kIndex) return HandleIndex(expr, call);
+    if (fn == kBlock) return HandleBlock(expr, call);
+    if (fn == cel::builtin::kAdd) return HandleListAppend(expr, call);
+    if (!options_.enable_fast_builtins) {
+      return CallHandlerResult::kNotIntercepted;
+    }
+    if (fn == cel::builtin::kNot) return HandleNot(expr, call);
+    if (fn == cel::builtin::kNotStrictlyFalse ||
+        fn == cel::builtin::kNotStrictlyFalseDeprecated) {
+      return HandleNotStrictlyFalse(expr, call);
+    }
+    if (!options_.enable_heterogeneous_equality) {
+      return CallHandlerResult::kNotIntercepted;
+    }
+    if (fn == cel::builtin::kIn || fn == cel::builtin::kInDeprecated ||
+        fn == cel::builtin::kInFunction) {
+      return HandleHeterogeneousEqualityIn(expr, call);
+    }
+    if (fn == cel::builtin::kEqual || fn == cel::builtin::kInequal) {
+      if (!use_fast_equality_.has_value()) {
+        use_fast_equality_ =
+            resolver_
+                .FindOverloads(cel::builtin::kEqual, /*receiver_style=*/false,
+                               {cel::Kind::kAny, cel::Kind::kAny})
+                .empty();
+      }
+      if (*use_fast_equality_) {
+        return HandleHeterogeneousEquality(expr, call,
+                                           fn == cel::builtin::kInequal);
+      }
+    }
+    return CallHandlerResult::kNotIntercepted;
+  }
+
   CallHandlerResult HandleIndex(const cel::Expr& expr,
                                 const cel::CallExpr& call);
   CallHandlerResult HandleBlock(const cel::Expr& expr,
@@ -1721,7 +1690,7 @@ class FlatExprVisitor : public cel::AstVisitor {
   const Resolver& resolver_;
   const cel::TypeProvider& type_provider_;
   absl::Status progress_status_;
-  absl::flat_hash_map<std::string, CallHandler> call_handlers_;
+  std::optional<bool> use_fast_equality_;
 
   std::stack<std::pair<const cel::Expr*, std::unique_ptr<CondVisitor>>>
       cond_visitor_stack_;
