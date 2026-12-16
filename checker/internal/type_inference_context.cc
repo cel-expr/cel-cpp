@@ -107,27 +107,6 @@ bool IsSubsetOf(Type a, Type b) {
   }
 }
 
-struct FunctionOverloadInstance {
-  Type result_type;
-  std::vector<Type> param_types;
-};
-
-FunctionOverloadInstance InstantiateFunctionOverload(
-    TypeInferenceContext& inference_context, const OverloadDecl& ovl) {
-  FunctionOverloadInstance result;
-  result.param_types.reserve(ovl.args().size());
-
-  TypeInferenceContext::InstanceMap substitutions;
-  result.result_type =
-      inference_context.InstantiateTypeParams(ovl.result(), substitutions);
-
-  for (int i = 0; i < ovl.args().size(); ++i) {
-    result.param_types.push_back(
-        inference_context.InstantiateTypeParams(ovl.args()[i], substitutions));
-  }
-  return result;
-}
-
 // Converts a wrapper type to its corresponding primitive type.
 // Returns nullopt if the type is not a wrapper type.
 std::optional<Type> WrapperToPrimitive(const Type& t) {
@@ -935,24 +914,31 @@ TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
                         decl.name() == cel::StandardFunctions::kOr) &&
                        argument_types.size() >= 2;
 
-  std::vector<OverloadDecl> matching_overloads;
+  std::vector<const OverloadDecl*> matching_overloads;
+  AssignabilityContext assignability_context = CreateAssignabilityContext();
+  InstanceMap substitutions;
   for (const auto& ovl : decl.overloads()) {
     if (ovl.member() != is_receiver ||
         (!is_logical_op && argument_types.size() != ovl.args().size())) {
       continue;
     }
 
-    auto call_type_instance = InstantiateFunctionOverload(*this, ovl);
-    if (!is_logical_op) {
-      ABSL_DCHECK_EQ(argument_types.size(),
-                     call_type_instance.param_types.size());
+    substitutions.clear();
+    assignability_context.Reset();
+
+    Type first_param_type;
+    if (is_logical_op) {
+      ABSL_DCHECK(!ovl.args().empty());
+      first_param_type = InstantiateTypeParams(ovl.args()[0], substitutions);
     }
+
     bool is_match = true;
-    AssignabilityContext assignability_context = CreateAssignabilityContext();
     for (int i = 0; i < argument_types.size(); ++i) {
-      int param_index = is_logical_op ? 0 : i;
-      Assignability assignability = assignability_context.IsAssignable(
-          argument_types[i], call_type_instance.param_types[param_index]);
+      const Type param_type =
+          is_logical_op ? first_param_type
+                        : InstantiateTypeParams(ovl.args()[i], substitutions);
+      Assignability assignability =
+          assignability_context.IsAssignable(argument_types[i], param_type);
       if (assignability == Assignability::kLimitExceeded) {
         // Don't try the remaining overloads: which overloads apply must not
         // depend on the limit.
@@ -965,14 +951,16 @@ TypeInferenceContext::ResolveOverload(const FunctionDecl& decl,
     }
 
     if (is_match) {
-      matching_overloads.push_back(ovl);
+      matching_overloads.push_back(&ovl);
+      Type instantiated_result =
+          InstantiateTypeParams(ovl.result(), substitutions);
       assignability_context.UpdateInferredTypeAssignments();
       // Compare the result types with the inferred bindings applied: each
       // overload is instantiated with its own type params, so overloads that
       // agree on the result (e.g. optional(dyn) for a dyn operand) would
       // otherwise never compare equal.
-      std::optional<Type> overload_result_type = FullySubstitute(
-          call_type_instance.result_type, /*free_to_dyn=*/false);
+      std::optional<Type> overload_result_type =
+          FullySubstitute(instantiated_result, /*free_to_dyn=*/false);
       if (!overload_result_type.has_value()) {
         return OverloadResolutionResult{.limit_exceeded = true};
       }

@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/container/node_hash_set.h"
@@ -57,7 +58,8 @@ class TypeInferenceContext {
 
   struct OverloadResolution {
     Type result_type;
-    std::vector<OverloadDecl> overloads;
+    // Pointers into the `FunctionDecl` passed to `ResolveOverload`.
+    std::vector<const OverloadDecl*> overloads;
   };
 
   // The result of `ResolveOverload`.
@@ -342,8 +344,8 @@ class TypeInferenceContext {
   //
   // If found, returns the result type and the list of applicable overloads.
   OverloadResolutionResult ResolveOverload(
-      const FunctionDecl& decl, absl::Span<const Type> argument_types,
-      bool is_receiver);
+      const FunctionDecl& decl ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      absl::Span<const Type> argument_types, bool is_receiver);
 
   // Checks if `from` is assignable to `to`.
   Assignability IsAssignable(const Type& from, const Type& to);

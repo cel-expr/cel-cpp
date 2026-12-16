@@ -225,6 +225,7 @@ class ResolveVisitor : public AstVisitorBase {
  public:
   struct FunctionResolution {
     const FunctionDecl* decl;
+    std::vector<const OverloadDecl*> overloads;
     bool namespace_rewrite;
   };
 
@@ -1235,7 +1236,7 @@ void ResolveVisitor::ResolveFunctionOverloads(const Expr& expr,
     return;
   }
 
-  const std::optional<TypeInferenceContext::OverloadResolution>& resolution =
+  std::optional<TypeInferenceContext::OverloadResolution>& resolution =
       result.resolution;
   if (!resolution.has_value()) {
     ReportIssue(TypeCheckIssue::CreateError(
@@ -1251,19 +1252,7 @@ void ResolveVisitor::ResolveFunctionOverloads(const Expr& expr,
     return;
   }
 
-  auto* result_decl = google::protobuf::Arena::Create<FunctionDecl>(arena_);
-  result_decl->set_name(decl.name());
-  for (const auto& ovl : resolution->overloads) {
-    absl::Status s = result_decl->AddOverload(ovl);
-    if (!s.ok()) {
-      // Overloads should be filtered list from the original declaration,
-      // so a status means an invariant was broken.
-      status_.Update(absl::InternalError(absl::StrCat(
-          "failed to add overload to resolved function declaration: ", s)));
-    }
-  }
-
-  functions_[&expr] = {result_decl, is_namespaced};
+  functions_[&expr] = {&decl, std::move(resolution->overloads), is_namespaced};
   types_[&expr] = resolution->result_type;
 }
 
@@ -1536,7 +1525,12 @@ void ResolveVisitor::HandleOptSelect(const Expr& expr) {
   // a valid field access instead of a string literal.
   types_.erase(field);
   if (select_decl != nullptr) {
-    functions_[&expr] = FunctionResolution{select_decl,
+    std::vector<const OverloadDecl*> overloads;
+    overloads.reserve(select_decl->overloads().size());
+    for (const OverloadDecl& ovl : select_decl->overloads()) {
+      overloads.push_back(&ovl);
+    }
+    functions_[&expr] = FunctionResolution{select_decl, std::move(overloads),
                                            /*.namespace_rewrite=*/false};
   }
 }
@@ -1631,8 +1625,8 @@ class ResolveRewriter : public AstRewriterBase {
       if (options_.enable_function_name_in_reference) {
         ast_ref.set_name(decl->name());
       }
-      for (const auto& overload : decl->overloads()) {
-        ast_ref.mutable_overload_id().push_back(overload.id());
+      for (const OverloadDecl* overload : iter->second.overloads) {
+        ast_ref.mutable_overload_id().push_back(overload->id());
       }
       expr.mutable_call_expr().set_function(decl->name());
       if (needs_rewrite && expr.call_expr().has_target()) {

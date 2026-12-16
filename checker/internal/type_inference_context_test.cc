@@ -384,8 +384,8 @@ TEST(TypeInferenceContextTest, MultipleOverloadsResultTypeDyn) {
 }
 
 MATCHER_P(IsOverloadDecl, name, "") {
-  const OverloadDecl& got = arg;
-  return got.id() == name;
+  const OverloadDecl* got = arg;
+  return got != nullptr && got->id() == name;
 }
 
 TEST(TypeInferenceContextTest, ResolveOverloadBasic) {
@@ -2489,6 +2489,46 @@ TEST(TypeInferenceContextTest, GeneralizePreservesEnvironmentVars) {
               testing::Optional(env_var));
   EXPECT_THAT(context.Generalize(ListType(&arena, var1), {env_var}),
               testing::Optional(list_env_var));
+}
+
+TEST(TypeInferenceContextTest, ResolveOverloadInstantiatesLazilyOnMatch) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+
+  // First overload mismatches on arg 0 so its parameterized arg 1 and result
+  // should not allocate on the arena. Second overload has a parameterized
+  // result with no arguments and must mint a fresh type var on match.
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl decl,
+      MakeFunctionDecl(
+          "f",
+          MakeOverloadDecl("f_pair", ListType(&arena, TypeParamType("A")),
+                           StringType(), ListType(&arena, TypeParamType("A"))),
+          MakeOverloadDecl("f_empty",
+                           OptionalType(&arena, TypeParamType("V")))));
+
+  Type list_int = ListType(&arena, IntType());
+  const uint64_t space_before = arena.SpaceUsed();
+  TypeInferenceContext::OverloadResolutionResult no_match =
+      context.ResolveOverload(decl, {IntType(), list_int}, false);
+  EXPECT_FALSE(no_match.resolution.has_value());
+  EXPECT_EQ(arena.SpaceUsed(), space_before);
+
+  ASSERT_OK_AND_ASSIGN(
+      FunctionDecl zero_arg_decl,
+      MakeFunctionDecl(
+          "none", MakeOverloadDecl("none_v",
+                                   OptionalType(&arena, TypeParamType("V")))));
+  TypeInferenceContext::OverloadResolutionResult r1 =
+      context.ResolveOverload(zero_arg_decl, {}, false);
+  TypeInferenceContext::OverloadResolutionResult r2 =
+      context.ResolveOverload(zero_arg_decl, {}, false);
+  ASSERT_TRUE(r1.resolution.has_value());
+  ASSERT_TRUE(r2.resolution.has_value());
+  ASSERT_TRUE(r1.resolution->result_type.IsOptional());
+  ASSERT_TRUE(r2.resolution->result_type.IsOptional());
+  EXPECT_NE(r1.resolution->result_type.GetOptional().GetParameter(),
+            r2.resolution->result_type.GetOptional().GetParameter());
 }
 
 }  // namespace
