@@ -2409,5 +2409,87 @@ TEST(TypeInferenceContextTest, EnumTypesBehaveIdenticallyToInt) {
   }
 }
 
+TEST(TypeInferenceContextTest, TransformReusesUnchangedParameterizedTypes) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+
+  Type list_int = ListType(&arena, IntType());
+  Type map_str_int = MapType(&arena, StringType(), IntType());
+  Type type_int = TypeType(&arena, IntType());
+  Type opaque_int = OpaqueType(&arena, "foo", {IntType()});
+  Type opaque_empty = OpaqueType(&arena, "bar", {});
+  Type bare_type = TypeType();
+
+  const uint64_t space_before = arena.SpaceUsed();
+  for (const Type& t :
+       {list_int, map_str_int, type_int, opaque_int, opaque_empty, bare_type}) {
+    EXPECT_EQ(context.InstantiateTypeParams(t), t);
+    EXPECT_THAT(context.FullySubstitute(t), testing::Optional(t));
+    EXPECT_THAT(context.FinalizeType(t), testing::Optional(t));
+  }
+  EXPECT_EQ(arena.SpaceUsed(), space_before);
+}
+
+TEST(TypeInferenceContextTest,
+     TransformRebuildsParentWhileReusingUnchangedSubstitutedChild) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+
+  Type var1 = context.InstantiateTypeParams(TypeParamType("T1"));
+  Type list_int = ListType(&arena, IntType());
+  Type map_type = MapType(&arena, StringType(), var1);
+
+  ASSERT_EQ(context.IsAssignable(list_int, var1), Assignability::kAssignable);
+  std::optional<Type> substituted_map = context.FinalizeType(map_type);
+  ASSERT_TRUE(substituted_map.has_value());
+  EXPECT_EQ(*substituted_map, MapType(&arena, StringType(), list_int));
+
+  TypeInferenceContext nested_context(&arena);
+  Type outer_var = nested_context.InstantiateTypeParams(TypeParamType("A"));
+  Type inner_var = nested_context.InstantiateTypeParams(TypeParamType("B"));
+  Type mid_list = ListType(&arena, inner_var);
+  ASSERT_EQ(nested_context.IsAssignable(mid_list, outer_var),
+            Assignability::kAssignable);
+  ASSERT_EQ(nested_context.IsAssignable(IntType(), inner_var),
+            Assignability::kAssignable);
+  EXPECT_THAT(nested_context.FinalizeType(ListType(&arena, outer_var)),
+              testing::Optional(ListType(&arena, list_int)));
+}
+
+TEST(TypeInferenceContextTest, ComplexityLimitEnforcedOnScalarRoot) {
+  google::protobuf::Arena arena;
+  {
+    TypeInferenceContext context(&arena, /*enable_legacy_null_assignment=*/true,
+                                 /*max_type_complexity=*/0);
+    EXPECT_EQ(context.FinalizeType(IntType()), std::nullopt);
+  }
+  {
+    TypeInferenceContext context(&arena, /*enable_legacy_null_assignment=*/true,
+                                 /*max_type_complexity=*/1);
+    EXPECT_THAT(context.FinalizeType(IntType()),
+                testing::Optional(IsTypeKind(TypeKind::kInt)));
+    EXPECT_EQ(context.FinalizeType(ListType(&arena, IntType())), std::nullopt);
+  }
+}
+
+TEST(TypeInferenceContextTest, GeneralizePreservesEnvironmentVars) {
+  google::protobuf::Arena arena;
+  TypeInferenceContext context(&arena);
+
+  Type env_var = context.InstantiateTypeParams(TypeParamType("E"));
+  Type list_env_var = ListType(&arena, env_var);
+  const uint64_t space_before = arena.SpaceUsed();
+  EXPECT_THAT(context.Generalize(list_env_var, {env_var}),
+              testing::Optional(list_env_var));
+  EXPECT_EQ(arena.SpaceUsed(), space_before);
+
+  Type var1 = context.InstantiateTypeParams(TypeParamType("T"));
+  ASSERT_EQ(context.IsAssignable(var1, env_var), Assignability::kAssignable);
+  ASSERT_THAT(context.FullySubstitute(var1, /*free_to_dyn=*/false),
+              testing::Optional(env_var));
+  EXPECT_THAT(context.Generalize(ListType(&arena, var1), {env_var}),
+              testing::Optional(list_env_var));
+}
+
 }  // namespace
 }  // namespace cel::checker_internal

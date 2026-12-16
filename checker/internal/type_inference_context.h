@@ -441,12 +441,14 @@ class TypeInferenceContext {
   Type Substitute(const Type& type, const SubstitutionMap& substitutions) const;
 
   // Fully substitutes `type`, replacing each remaining free type variable
-  // with the result of `replace_free_var(var_name)`.
+  // with the result of `replace_free_var(var_name)` if it returns a type
+  // (leaving the variable unchanged if it returns nullopt).
   //
   // Returns nullopt if the result exceeds the type complexity limit.
   std::optional<Type> SubstituteFreeVars(
       const Type& type,
-      absl::FunctionRef<Type(absl::string_view)> replace_free_var) const;
+      absl::FunctionRef<std::optional<Type>(absl::string_view)>
+          replace_free_var) const;
 
   // Result of joining one type into another. See `JoinTypes`.
   struct JoinResult {
