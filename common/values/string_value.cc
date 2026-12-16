@@ -122,6 +122,7 @@ template <typename Needle>
 absl::optional<int64_t> CordIndexOf(const absl::Cord& lhs, const Needle& needle,
                                     int64_t pos) {
   absl::Cord::CharIterator it = lhs.char_begin();
+  const absl::Cord::CharIterator end = lhs.char_end();
   size_t remaining = lhs.size();
   const size_t needle_size = needle.size();
   int64_t code_points = 0;
@@ -132,7 +133,8 @@ absl::optional<int64_t> CordIndexOf(const absl::Cord& lhs, const Needle& needle,
     if (remaining == needle_size) {
       break;
     }
-    size_t code_units = cel::internal::Utf8Decode(it, /*code_point=*/nullptr);
+    size_t code_units =
+        cel::internal::Utf8Decode(it, end, /*code_point=*/nullptr);
     absl::Cord::Advance(&it, code_units);
     remaining -= code_units;
     ++code_points;
@@ -144,6 +146,7 @@ template <typename Needle>
 absl::optional<int64_t> CordLastIndexOf(const absl::Cord& lhs,
                                         const Needle& needle, int64_t max_pos) {
   absl::Cord::CharIterator it = lhs.char_begin();
+  const absl::Cord::CharIterator end = lhs.char_end();
   size_t remaining = lhs.size();
   const size_t needle_size = needle.size();
   int64_t last_index = -1;
@@ -155,7 +158,8 @@ absl::optional<int64_t> CordLastIndexOf(const absl::Cord& lhs,
     if (code_points >= max_pos || remaining == needle_size) {
       break;
     }
-    size_t code_units = cel::internal::Utf8Decode(it, /*code_point=*/nullptr);
+    size_t code_units =
+        cel::internal::Utf8Decode(it, end, /*code_point=*/nullptr);
     absl::Cord::Advance(&it, code_units);
     remaining -= code_units;
     ++code_points;
@@ -609,7 +613,8 @@ absl::StatusOr<size_t> SubstringImpl(const absl::Cord& cord, uint64_t start) {
   while (char_begin != char_end) {
     char32_t code_point;
     size_t code_units;
-    std::tie(code_point, code_units) = cel::internal::Utf8Decode(char_begin);
+    std::tie(code_point, code_units) =
+        cel::internal::Utf8Decode(char_begin, char_end);
     if (size_code_points == start) {
       return size_code_units;
     }
@@ -736,7 +741,8 @@ absl::StatusOr<std::pair<size_t, size_t>> SubstringImpl(const absl::Cord& cord,
     }
     char32_t code_point;
     size_t code_units;
-    std::tie(code_point, code_units) = cel::internal::Utf8Decode(char_begin);
+    std::tie(code_point, code_units) =
+        cel::internal::Utf8Decode(char_begin, char_end);
     absl::Cord::Advance(&char_begin, code_units);
     ++size_code_points;
     size_code_units += code_units;
@@ -1038,7 +1044,7 @@ std::pair<size_t, size_t> TrimImpl(const absl::Cord& cord) {
     while (begin != end) {
       char32_t c;
       size_t char_len;
-      std::tie(c, char_len) = cel::internal::Utf8Decode(begin);
+      std::tie(c, char_len) = cel::internal::Utf8Decode(begin, end);
       if (!IsUnicodeWhitespace(c)) {
         break;
       }
@@ -1062,7 +1068,7 @@ std::pair<size_t, size_t> TrimImpl(const absl::Cord& cord) {
     while (begin != end) {
       char32_t c;
       size_t char_len;
-      std::tie(c, char_len) = cel::internal::Utf8Decode(begin);
+      std::tie(c, char_len) = cel::internal::Utf8Decode(begin, end);
       if (!IsUnicodeWhitespace(c)) {
         last_non_ws_end_bytes = current_pos_bytes + char_len;
       }
@@ -1151,13 +1157,14 @@ StringValue StringValue::Quote(google::protobuf::Arena* absl_nonnull arena) cons
       },
       [&](const absl::Cord& rep) -> StringValue {
         absl::Cord::CharIterator begin = rep.char_begin();
-        absl::Cord::CharIterator end = rep.char_end();
+        const absl::Cord::CharIterator end = rep.char_end();
         std::string result;
         result.push_back('\"');
         while (begin != end) {
           char32_t code_point;
           size_t code_units;
-          std::tie(code_point, code_units) = cel::internal::Utf8Decode(begin);
+          std::tie(code_point, code_units) =
+              cel::internal::Utf8Decode(begin, end);
           AppendQuoteCodePoint(code_point, result);
           absl::Cord::Advance(&begin, code_units);
         }
@@ -1193,11 +1200,11 @@ StringValue StringValue::Reverse(google::protobuf::Arena* absl_nonnull arena) co
         }
         std::vector<char32_t> code_points;
         absl::Cord::CharIterator char_begin = cord.char_begin();
-        absl::Cord::CharIterator char_end = cord.char_end();
+        const absl::Cord::CharIterator char_end = cord.char_end();
         while (char_begin != char_end) {
           char32_t code_point;
           size_t code_units =
-              cel::internal::Utf8Decode(char_begin, &code_point);
+              cel::internal::Utf8Decode(char_begin, char_end, &code_point);
           code_points.push_back(code_point);
           absl::Cord::Advance(&char_begin, code_units);
         }
@@ -1326,8 +1333,9 @@ absl::Status StringValue::Split(const StringValue& delimiter, int64_t limit,
         },
         [&](const absl::Cord& s) {
           absl::Cord::CharIterator it = s.char_begin();
+          const absl::Cord::CharIterator end = s.char_end();
           while (pos < len && limit > 1) {
-            size_t char_len = cel::internal::Utf8Decode(it, nullptr);
+            size_t char_len = cel::internal::Utf8Decode(it, end, nullptr);
             splits.push_back({pos, pos + char_len});
             absl::Cord::Advance(&it, char_len);
             pos += char_len;
@@ -1449,9 +1457,10 @@ absl::Status StringValue::Replace(const StringValue& needle,
         },
         [&](const absl::Cord& s) {
           absl::Cord::CharIterator it = s.char_begin();
+          const absl::Cord::CharIterator end = s.char_end();
           while (pos < len && limit > 0) {
             replacement.AppendToString(&res_str);
-            size_t char_len = cel::internal::Utf8Decode(it, nullptr);
+            size_t char_len = cel::internal::Utf8Decode(it, end, nullptr);
             AppendCordBytes(&it, char_len, &res_str);
             pos += char_len;
             --limit;
@@ -1525,7 +1534,7 @@ Value StringValue::CharAt(int64_t pos,
                             arena);
   }
   return value_.Visit(absl::Overload(
-      [this, pos, arena](absl::string_view rep) mutable -> Value {
+      [pos, arena](absl::string_view rep) mutable -> Value {
         while (!rep.empty()) {
           char32_t code_point;
           size_t code_units;
@@ -1558,7 +1567,8 @@ Value StringValue::CharAt(int64_t pos,
         while (begin != end) {
           char32_t code_point;
           size_t code_units;
-          std::tie(code_point, code_units) = cel::internal::Utf8Decode(begin);
+          std::tie(code_point, code_units) =
+              cel::internal::Utf8Decode(begin, end);
           if (pos == 0) {
             StringValue result;
             result.value_.rep_.header.kind =

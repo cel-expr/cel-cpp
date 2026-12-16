@@ -418,9 +418,10 @@ size_t Utf8Decode(absl::string_view str, char32_t* absl_nullable code_point) {
 }
 
 size_t Utf8Decode(const absl::Cord::CharIterator& it,
+                  const absl::Cord::CharIterator& end,
                   char32_t* absl_nullable code_point) {
+  ABSL_DCHECK_NE(it, end);
   absl::string_view str = absl::Cord::ChunkRemaining(it);
-  ABSL_DCHECK(!str.empty());
   const auto b = static_cast<uint8_t>(str.front());
   if (b < kUtf8RuneSelf) {
     if (code_point != nullptr) {
@@ -443,16 +444,16 @@ size_t Utf8Decode(const absl::Cord::CharIterator& it,
   }
   absl::Cord::CharIterator current = it;
   absl::Cord::Advance(&current, 1);
+  if (static_cast<size_t>(absl::Cord::Distance(current, end)) < size) {
+    if (code_point != nullptr) {
+      *code_point = kUnicodeReplacementCharacter;
+    }
+    return 1;
+  }
   char buffer[3];
   size_t buffer_len = 0;
   while (buffer_len < size) {
     str = absl::Cord::ChunkRemaining(current);
-    if (ABSL_PREDICT_FALSE(str.empty())) {
-      if (code_point != nullptr) {
-        *code_point = kUnicodeReplacementCharacter;
-      }
-      return 1;
-    }
     size_t to_copy = std::min(size_t{3} - buffer_len, str.size());
     std::memcpy(buffer + buffer_len, str.data(), to_copy);
     buffer_len += to_copy;

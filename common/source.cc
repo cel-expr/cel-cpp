@@ -307,6 +307,11 @@ struct SourceTextTraits<absl::string_view> {
 
   static iterator_type Begin(absl::string_view text) { return text; }
 
+  static iterator_type End(absl::string_view text) {
+    // Not used.
+    return text.substr(text.size());
+  }
+
   static void Advance(iterator_type& it, size_t n) { it.remove_prefix(n); }
 
   static void AppendTo(std::vector<uint8_t>& out, absl::string_view text,
@@ -321,6 +326,11 @@ struct SourceTextTraits<absl::string_view> {
     out.insert(out.end(), in.begin(), in.end());
     return out;
   }
+
+  static std::pair<char32_t, size_t> Utf8Decode(iterator_type begin,
+                                                iterator_type) {
+    return internal::Utf8Decode(begin);
+  }
 };
 
 template <>
@@ -330,6 +340,8 @@ struct SourceTextTraits<absl::Cord> {
   static iterator_type Begin(const absl::Cord& text) {
     return text.char_begin();
   }
+
+  static iterator_type End(const absl::Cord& text) { return text.char_end(); }
 
   static void Advance(iterator_type& it, size_t n) {
     absl::Cord::Advance(&it, n);
@@ -356,6 +368,11 @@ struct SourceTextTraits<absl::Cord> {
     }
     return out;
   }
+
+  static std::pair<char32_t, size_t> Utf8Decode(const iterator_type& begin,
+                                                const iterator_type& end) {
+    return internal::Utf8Decode(begin, end);
+  }
 };
 
 template <typename T>
@@ -375,6 +392,7 @@ absl::StatusOr<SourcePtr> NewSourceImpl(std::string description, const T& text,
   using Traits = SourceTextTraits<T>;
   size_t index = 0;
   typename Traits::iterator_type it = Traits::Begin(text);
+  const typename Traits::iterator_type end = Traits::End(text);
   SourcePosition offset = 0;
   char32_t code_point;
   size_t code_units;
@@ -388,7 +406,7 @@ absl::StatusOr<SourcePtr> NewSourceImpl(std::string description, const T& text,
       return absl::InvalidArgumentError(absl::StrCat(
           "expression is larger than codepoint limit ", max_codepoints));
     }
-    std::tie(code_point, code_units) = cel::internal::Utf8Decode(it);
+    std::tie(code_point, code_units) = Traits::Utf8Decode(it, end);
     if (ABSL_PREDICT_FALSE(code_point ==
                                cel::internal::kUnicodeReplacementCharacter &&
                            code_units == 1)) {
@@ -444,7 +462,7 @@ latin1:
       return absl::InvalidArgumentError(absl::StrCat(
           "expression is larger than codepoint limit ", max_codepoints));
     }
-    std::tie(code_point, code_units) = internal::Utf8Decode(it);
+    std::tie(code_point, code_units) = Traits::Utf8Decode(it, end);
     if (ABSL_PREDICT_FALSE(code_point ==
                                internal::kUnicodeReplacementCharacter &&
                            code_units == 1)) {
@@ -498,7 +516,7 @@ basic:
       return absl::InvalidArgumentError(absl::StrCat(
           "expression is larger than codepoint limit ", max_codepoints));
     }
-    std::tie(code_point, code_units) = internal::Utf8Decode(it);
+    std::tie(code_point, code_units) = Traits::Utf8Decode(it, end);
     if (ABSL_PREDICT_FALSE(code_point ==
                                internal::kUnicodeReplacementCharacter &&
                            code_units == 1)) {
@@ -540,7 +558,7 @@ supplemental:
       return absl::InvalidArgumentError(absl::StrCat(
           "expression is larger than codepoint limit ", max_codepoints));
     }
-    std::tie(code_point, code_units) = internal::Utf8Decode(it);
+    std::tie(code_point, code_units) = Traits::Utf8Decode(it, end);
     if (ABSL_PREDICT_FALSE(code_point ==
                                internal::kUnicodeReplacementCharacter &&
                            code_units == 1)) {

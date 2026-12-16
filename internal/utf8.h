@@ -54,6 +54,7 @@ std::pair<size_t, bool> Utf8Validate(const absl::Cord& str);
 // be used to differentiate valid input from malformed input.
 size_t Utf8Decode(absl::string_view str, char32_t* absl_nullable code_point);
 size_t Utf8Decode(const absl::Cord::CharIterator& it,
+                  const absl::Cord::CharIterator& end,
                   char32_t* absl_nullable code_point);
 inline std::pair<char32_t, size_t> Utf8Decode(absl::string_view str) {
   char32_t code_point;
@@ -61,9 +62,9 @@ inline std::pair<char32_t, size_t> Utf8Decode(absl::string_view str) {
   return std::pair{code_point, code_units};
 }
 inline std::pair<char32_t, size_t> Utf8Decode(
-    const absl::Cord::CharIterator& it) {
+    const absl::Cord::CharIterator& it, const absl::Cord::CharIterator& end) {
   char32_t code_point;
-  size_t code_units = Utf8Decode(it, &code_point);
+  size_t code_units = Utf8Decode(it, end, &code_point);
   return std::pair{code_point, code_units};
 }
 

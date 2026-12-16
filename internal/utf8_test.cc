@@ -318,7 +318,8 @@ TEST_P(Utf8DecodeTest, Cord) {
   const Utf8DecodeTestCase& test_case = GetParam();
   auto cord = absl::Cord(test_case.code_units);
   auto it = cord.char_begin();
-  auto [code_point, code_units] = Utf8Decode(it);
+  auto end = cord.char_end();
+  auto [code_point, code_units] = Utf8Decode(it, end);
   absl::Cord::Advance(&it, code_units);
   EXPECT_EQ(it, cord.char_end());
   EXPECT_EQ(code_units, test_case.code_units.size())
@@ -326,7 +327,8 @@ TEST_P(Utf8DecodeTest, Cord) {
   EXPECT_EQ(code_point, test_case.code_point)
       << absl::CHexEscape(test_case.code_units);
   it = cord.char_begin();
-  EXPECT_EQ(Utf8Decode(it, nullptr), test_case.code_units.size());
+  end = cord.char_end();
+  EXPECT_EQ(Utf8Decode(it, end, nullptr), test_case.code_units.size());
 }
 
 std::vector<std::string> FragmentString(absl::string_view text) {
@@ -342,7 +344,8 @@ TEST_P(Utf8DecodeTest, CordFragmented) {
   const Utf8DecodeTestCase& test_case = GetParam();
   auto cord = absl::MakeFragmentedCord(FragmentString(test_case.code_units));
   auto it = cord.char_begin();
-  auto [code_point, code_units] = Utf8Decode(it);
+  auto end = cord.char_end();
+  auto [code_point, code_units] = Utf8Decode(it, end);
   absl::Cord::Advance(&it, code_units);
   EXPECT_EQ(it, cord.char_end());
   EXPECT_EQ(code_units, test_case.code_units.size())
@@ -350,7 +353,8 @@ TEST_P(Utf8DecodeTest, CordFragmented) {
   EXPECT_EQ(code_point, test_case.code_point)
       << absl::CHexEscape(test_case.code_units);
   it = cord.char_begin();
-  EXPECT_EQ(Utf8Decode(it, nullptr), test_case.code_units.size());
+  end = cord.char_end();
+  EXPECT_EQ(Utf8Decode(it, end, nullptr), test_case.code_units.size());
 }
 
 INSTANTIATE_TEST_SUITE_P(Utf8DecodeTest, Utf8DecodeTest,
