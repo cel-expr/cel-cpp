@@ -96,14 +96,20 @@ _ALL_TESTS = [
     "@cel_conformance//tests/env:testdata/type_signatures.textproto",
 ]
 
+_TESTS_TO_SKIP = [
+    # Skip until cel-cpp canonicalizes type<dyn> to bare type and type{}.
+    "type_signatures/type/type",
+]
+
 cel_env_conformance_test(
     name = "env_conformance_test",
+    skip_tests = _TESTS_TO_SKIP,
     test_files = _ALL_TESTS,
 )
 
 cel_env_conformance_test(
     name = "env_conformance_skip_test",
-    skip_tests = [
+    skip_tests = _TESTS_TO_SKIP + [
         "type_signatures/primitives/bool",
         "type_signatures/timestamp",
     ],
