@@ -20,6 +20,7 @@
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
@@ -42,8 +43,9 @@
 namespace cel {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
-using ::testing::HasSubstr;
 using ::testing::Matcher;
 using ::testing::Truly;
 
@@ -114,7 +116,7 @@ struct TestCase {
 
   std::string function;
   ArgumentFactory arguments;
-  absl::StatusOr<Matcher<Value>> result_matcher;
+  Matcher<absl::StatusOr<Value>> result_matcher;
 };
 
 class LogicalFunctionsTest : public testing::TestWithParam<TestCase> {
@@ -135,16 +137,7 @@ TEST_P(LogicalFunctionsTest, Runner) {
       cel::internal::GetTestingDescriptorPool(),
       cel::internal::GetTestingMessageFactory(), &arena_);
 
-  EXPECT_EQ(result.ok(), test_case.result_matcher.ok());
-
-  if (!test_case.result_matcher.ok()) {
-    EXPECT_EQ(result.status().code(), test_case.result_matcher.status().code());
-    EXPECT_THAT(result.status().message(),
-                HasSubstr(test_case.result_matcher.status().message()));
-  } else {
-    ASSERT_TRUE(result.ok()) << "unexpected error" << result.status();
-    EXPECT_THAT(*result, *test_case.result_matcher);
-  }
+  EXPECT_THAT(result, test_case.result_matcher);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -152,35 +145,35 @@ INSTANTIATE_TEST_SUITE_P(
     testing::ValuesIn(std::vector<TestCase>{
         TestCase{builtin::kNot,
                  []() -> std::vector<Value> { return {BoolValue(true)}; },
-                 IsBool(false)},
+                 IsOkAndHolds(IsBool(false))},
         TestCase{builtin::kNot,
                  []() -> std::vector<Value> { return {BoolValue(false)}; },
-                 IsBool(true)},
+                 IsOkAndHolds(IsBool(true))},
         TestCase{builtin::kNot,
                  []() -> std::vector<Value> {
                    return {BoolValue(true), BoolValue(false)};
                  },
-                 absl::InvalidArgumentError("")},
+                 StatusIs(absl::StatusCode::kInvalidArgument)},
         TestCase{builtin::kNotStrictlyFalse,
                  []() -> std::vector<Value> { return {BoolValue(true)}; },
-                 IsBool(true)},
+                 IsOkAndHolds(IsBool(true))},
         TestCase{builtin::kNotStrictlyFalse,
                  []() -> std::vector<Value> { return {BoolValue(false)}; },
-                 IsBool(false)},
+                 IsOkAndHolds(IsBool(false))},
         TestCase{builtin::kNotStrictlyFalse,
                  []() -> std::vector<Value> { return {ErrorValue()}; },
-                 IsBool(true)},
+                 IsOkAndHolds(IsBool(true))},
         TestCase{builtin::kNotStrictlyFalse,
                  []() -> std::vector<Value> { return {UnknownValue()}; },
-                 IsBool(true)},
+                 IsOkAndHolds(IsBool(true))},
         TestCase{builtin::kNotStrictlyFalse,
                  []() -> std::vector<Value> { return {IntValue(42)}; },
-                 Truly([](const Value& v) {
+                 IsOkAndHolds(Truly([](const Value& v) {
                    return v->Is<ErrorValue>() &&
                           absl::StrContains(
                               v.GetError().NativeValue().message(),
                               "No matching overloads");
-                 })},
+                 }))},
     }));
 
 }  // namespace
