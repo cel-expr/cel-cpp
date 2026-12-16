@@ -16,10 +16,8 @@
 // IWYU pragma: friend "common/value.h"
 
 // `CustomListValue` represents values of the primitive `list` type.
-// `CustomListValueView` is a non-owning view of `CustomListValue`.
 // `CustomListValueInterface` is the abstract base class of implementations.
-// `CustomListValue` and `CustomListValueView` act as smart pointers to
-// `CustomListValueInterface`.
+// `CustomListValue` acts as a handle to `CustomListValueInterface`.
 
 #ifndef THIRD_PARTY_CEL_CPP_COMMON_VALUES_PARSED_LIST_VALUE_H_
 #define THIRD_PARTY_CEL_CPP_COMMON_VALUES_PARSED_LIST_VALUE_H_

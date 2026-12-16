@@ -16,10 +16,8 @@
 // IWYU pragma: friend "common/value.h"
 
 // `CustomMapValue` represents values of the primitive `map` type.
-// `CustomMapValueView` is a non-owning view of `CustomMapValue`.
 // `CustomMapValueInterface` is the abstract base class of implementations.
-// `CustomMapValue` and `CustomMapValueView` act as smart pointers to
-// `CustomMapValueInterface`.
+// `CustomMapValue` acts as a handle to `CustomMapValueInterface`.
 
 #ifndef THIRD_PARTY_CEL_CPP_COMMON_VALUES_PARSED_MAP_VALUE_H_
 #define THIRD_PARTY_CEL_CPP_COMMON_VALUES_PARSED_MAP_VALUE_H_

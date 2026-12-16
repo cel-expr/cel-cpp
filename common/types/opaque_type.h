@@ -41,11 +41,25 @@ namespace common_internal {
 struct OpaqueTypeData;
 }  // namespace common_internal
 
+// `OpaqueType` represents a user-defined custom CEL type identified by a name
+// and optional type parameters (for example, `optional_type(T)`).
+//
+// To use an opaque type in CEL expressions:
+// - Use the `OpaqueType` in variable and function declarations on the type
+//   checker. Registering a `type(T)` variable or custom `TypeIntrospector` is
+//   not strictly required unless the type name needs to be referenceable in
+//   expressions (e.g. `type(x) == my_type`) or
+//   `CheckerOptions::enable_opaque_type_validation` is enabled.
+// - Provide matching runtime values using `cel::OpaqueValue` and register any
+//   extension functions operating on those values. If expressions reference
+//   the type name at runtime (e.g. `type(x) == my_type`), also register the
+//   `OpaqueType` via `RuntimeBuilder::type_registry().RegisterType(...)`.
 class OpaqueType final {
  public:
   static constexpr TypeKind kKind = TypeKind::kOpaque;
 
-  // `name` must outlive the instance.
+  // Allocates internal storage for the type on `arena`. Both `arena` and the
+  // backing storage of `name` must outlive the `OpaqueType` and any copies.
   OpaqueType(google::protobuf::Arena* absl_nonnull arena, absl::string_view name,
              absl::Span<const Type> parameters);
 

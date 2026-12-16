@@ -16,10 +16,11 @@
 // IWYU pragma: friend "common/value.h"
 // IWYU pragma: friend "common/values/optional_value.h"
 
-// `OpaqueValue` represents values of the `opaque` type. `OpaqueValueView`
-// is a non-owning view of `OpaqueValue`. `OpaqueValueInterface` is the abstract
-// base class of implementations. `OpaqueValue` and `OpaqueValueView` act as
-// smart pointers to `OpaqueValueInterface`.
+// `OpaqueValue` represents values of an `OpaqueType` (custom extension types
+// in CEL). `OpaqueValueInterface` is the abstract base class for arena-owned
+// implementations, while `OpaqueValueDispatcher` supports inline/manual
+// dispatch tables via `UnsafeOpaqueValue`. `OpaqueValue` acts as a lightweight
+// handle to the underlying implementation.
 
 #ifndef THIRD_PARTY_CEL_CPP_COMMON_VALUES_OPAQUE_VALUE_H_
 #define THIRD_PARTY_CEL_CPP_COMMON_VALUES_OPAQUE_VALUE_H_
@@ -55,6 +56,12 @@ class OpaqueValue;
 
 using OpaqueValueContent = CustomValueContent;
 
+// Manual dispatch table for `OpaqueValue`.
+//
+// Prefer implementing `OpaqueValueInterface` unless you specifically need
+// inline `OpaqueValueContent` storage without a virtual table or heap/arena
+// allocation for the underlying implementation. See `UnsafeOpaqueValue()`
+// below.
 struct OpaqueValueDispatcher {
   using GetTypeId =
       NativeTypeId (*)(const OpaqueValueDispatcher* absl_nonnull dispatcher,
@@ -102,6 +109,19 @@ struct OpaqueValueDispatcher {
   absl_nonnull Clone clone;
 };
 
+// Abstract base class for user-defined `OpaqueValue` implementations.
+//
+// Typical usage for extension authors:
+// 1. Subclass `OpaqueValueInterface`, allocate instances on a `google::protobuf::Arena`,
+//    and wrap them in `OpaqueValue(interface, arena)`.
+// 2. Implement `GetNativeTypeId()` returning `cel::TypeId<MyOpaqueValue>()`.
+//    Extension functions can then unwrap safely by first checking
+//    `val.interface() != nullptr`, then checking
+//    `val.GetTypeId() == cel::TypeId<MyOpaqueValue>()` before casting
+//    `val.interface()`.
+// 3. Implement `Clone(arena)` to allocate a copy on the target `arena`; this
+//    is used during constant folding and when transferring values across
+//    arenas.
 class OpaqueValueInterface {
  public:
   OpaqueValueInterface() = default;
@@ -116,20 +136,28 @@ class OpaqueValueInterface {
  private:
   friend class OpaqueValue;
 
+  // Returns a human-readable debug representation of this value.
   virtual std::string DebugString() const = 0;
 
+  // Returns the CEL type name matching the corresponding `OpaqueType::name()`.
   virtual absl::string_view GetTypeName() const = 0;
 
+  // Returns the runtime `OpaqueType` (including type parameters, if any).
   virtual OpaqueType GetRuntimeType() const = 0;
 
+  // Implements CEL equality (`==`). Cross-type comparisons should yield
+  // `BoolValue(false)` in `*result`.
   virtual absl::Status Equal(
       const OpaqueValue& other,
       const google::protobuf::DescriptorPool* absl_nonnull descriptor_pool,
       google::protobuf::MessageFactory* absl_nonnull message_factory,
       google::protobuf::Arena* absl_nonnull arena, Value* absl_nonnull result) const = 0;
 
+  // Allocates an independent copy of this value on `arena`.
   virtual OpaqueValue Clone(google::protobuf::Arena* absl_nonnull arena) const = 0;
 
+  // Returns `cel::TypeId<Derived>()` to identify the concrete subclass for
+  // safe downcasting from `OpaqueValue::interface()`.
   virtual NativeTypeId GetNativeTypeId() const = 0;
 
   struct Content {
@@ -139,7 +167,7 @@ class OpaqueValueInterface {
 };
 
 // Creates an opaque value from a manual dispatch table `dispatcher` and
-// opaque data `content` whose format is only know to functions in the manual
+// opaque data `content` whose format is only known to functions in the manual
 // dispatch table. The dispatch table should probably be valid for the lifetime
 // of the process, but at a minimum must outlive all instances of the resulting
 // value.
@@ -151,6 +179,9 @@ OpaqueValue UnsafeOpaqueValue(const OpaqueValueDispatcher* absl_nonnull
                               dispatcher ABSL_ATTRIBUTE_LIFETIME_BOUND,
                               OpaqueValueContent content);
 
+// Lightweight, copyable handle to an opaque CEL value backed by an
+// `OpaqueValueInterface` (whose arena must outlive the handle and copies) or an
+// `OpaqueValueDispatcher`.
 class OpaqueValue : private common_internal::OpaqueValueMixin<OpaqueValue> {
  public:
   static constexpr ValueKind kKind = ValueKind::kOpaque;
@@ -254,7 +285,7 @@ class OpaqueValue : private common_internal::OpaqueValueMixin<OpaqueValue> {
   OptionalValue GetOptional() const&&;
 
   // Convenience method for use with template metaprogramming. See
-  // `Optional()`.
+  // `GetOptional()`.
   template <typename T>
       std::enable_if_t<std::is_same_v<OptionalValue, T>, const OptionalValue&>
       Get() & ABSL_ATTRIBUTE_LIFETIME_BOUND;
