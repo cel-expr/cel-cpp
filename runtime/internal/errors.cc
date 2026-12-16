@@ -13,12 +13,21 @@
 // limitations under the License.
 #include "runtime/internal/errors.h"
 
+#include <cstddef>
+
 #include "absl/status/status.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "internal/strings.h"
 
 namespace cel::runtime_internal {
+
+namespace {
+
+constexpr size_t kMaxErrorKeyBytes = 128;
+
+}  // namespace
 
 const absl::Status* DurationOverflowError() {
   static const auto* const kDurationOverflow = new absl::Status(
@@ -27,6 +36,11 @@ const absl::Status* DurationOverflowError() {
 }
 
 absl::Status CreateNoSuchKeyError(absl::string_view key) {
+  if (key.size() > kMaxErrorKeyBytes) {
+    return absl::NotFoundError(absl::StrCat(
+        kErrNoSuchKey, " : ",
+        internal::TruncateUtf8Prefix(key, kMaxErrorKeyBytes), "..."));
+  }
   return absl::NotFoundError(absl::StrCat(kErrNoSuchKey, " : ", key));
 }
 

@@ -52,8 +52,7 @@ using ::google::api::expr::runtime::CelList;
 using ::google::api::expr::runtime::CelValue;
 
 absl::Status NoSuchKeyError(const Value& key) {
-  return absl::NotFoundError(
-      absl::StrCat("Key not found in map : ", key.DebugString()));
+  return common_internal::MakeNoSuchKeyError(key);
 }
 
 absl::Status InvalidMapKeyTypeError(ValueKind kind) {
