@@ -313,5 +313,50 @@ TEST(TypeIsAssignable, Complex) {
                                 OptionalType(&arena, StringType{})));
 }
 
+TEST(TypeIsAssignable, TypeType) {
+  google::protobuf::Arena arena;
+  EXPECT_TRUE(TypeIsAssignable(TypeType(), TypeType()));
+  EXPECT_TRUE(TypeIsAssignable(TypeType(), TypeType(&arena, DynType())));
+  EXPECT_TRUE(TypeIsAssignable(TypeType(), TypeType(&arena, IntType())));
+  EXPECT_TRUE(TypeIsAssignable(TypeType(&arena, DynType()), TypeType()));
+  EXPECT_TRUE(TypeIsAssignable(TypeType(&arena, DynType()),
+                               TypeType(&arena, IntType())));
+  EXPECT_FALSE(TypeIsAssignable(TypeType(&arena, IntType()), TypeType()));
+  EXPECT_FALSE(TypeIsAssignable(TypeType(&arena, IntType()),
+                                TypeType(&arena, DynType())));
+  EXPECT_FALSE(TypeIsAssignable(TypeType(&arena, IntType()),
+                                TypeType(&arena, StringType())));
+  EXPECT_TRUE(TypeIsAssignable(TypeType(&arena, TypeType()),
+                               TypeType(&arena, TypeType(&arena, IntType()))));
+}
+
+TEST(FunctionDecl, ParameterlessTypeOverloadAndCollisions) {
+  google::protobuf::Arena arena;
+  ASSERT_OK_AND_ASSIGN(
+      auto function_decl,
+      MakeFunctionDecl("hello", MakeOverloadDecl(IntType(), TypeType())));
+  EXPECT_THAT(function_decl.overloads(),
+              ElementsAre(Property(&OverloadDecl::id, "hello(type)")));
+
+  EXPECT_THAT(function_decl.AddOverload(
+                  MakeOverloadDecl("ovl_bare", IntType(), TypeType())),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(function_decl.AddOverload(MakeOverloadDecl(
+                  "ovl_dyn", IntType(), TypeType(&arena, DynType()))),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(function_decl.AddOverload(MakeOverloadDecl(
+                  "ovl_int", IntType(), TypeType(&arena, IntType()))),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto disjoint_decl,
+      MakeFunctionDecl(
+          "hello", MakeOverloadDecl(IntType(), TypeType(&arena, IntType())),
+          MakeOverloadDecl(IntType(), TypeType(&arena, StringType()))));
+  EXPECT_THAT(disjoint_decl.overloads(),
+              ElementsAre(Property(&OverloadDecl::id, "hello(type<int>)"),
+                          Property(&OverloadDecl::id, "hello(type<string>)")));
+}
+
 }  // namespace
 }  // namespace cel
