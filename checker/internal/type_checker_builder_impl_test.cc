@@ -35,6 +35,7 @@
 #include "checker/type_checker_builder.h"
 #include "checker/validation_result.h"
 #include "common/ast.h"
+#include "common/container.h"
 #include "common/decl.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
@@ -2053,6 +2054,41 @@ INSTANTIATE_TEST_SUITE_P(
     testing::ValuesIn(OpaqueTypeValidationToBuilderTestCases()),
     [](const testing::TestParamInfo<OpaqueTypeValidationToBuilderTestCase>&
            info) { return info.param.name; });
+
+TEST(TypeCheckerBuilderImplTest, ExpressionContainerGetterAndToBuilder) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  EXPECT_EQ(builder.expression_container().container(), "");
+  EXPECT_TRUE(builder.expression_container().ListAliases().empty());
+
+  builder.set_container("cel.expr.conformance.proto2");
+  EXPECT_EQ(builder.expression_container().container(),
+            "cel.expr.conformance.proto2");
+
+  ASSERT_OK_AND_ASSIGN(ExpressionContainer container,
+                       MakeExpressionContainer("cel.expr.conformance.proto3",
+                                               "google.protobuf.Timestamp"));
+  ASSERT_THAT(
+      container.AddAlias("SpecMsg", "cel.expr.conformance.proto3.TestAllTypes"),
+      IsOk());
+  builder.SetExpressionContainer(std::move(container));
+
+  EXPECT_EQ(builder.expression_container().container(),
+            "cel.expr.conformance.proto3");
+  EXPECT_EQ(builder.expression_container().FindAlias("Timestamp"),
+            "google.protobuf.Timestamp");
+  EXPECT_EQ(builder.expression_container().FindAlias("SpecMsg"),
+            "cel.expr.conformance.proto3.TestAllTypes");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TypeChecker> checker, builder.Build());
+  std::unique_ptr<TypeCheckerBuilder> ext_builder = checker->ToBuilder();
+  EXPECT_EQ(ext_builder->expression_container().container(),
+            "cel.expr.conformance.proto3");
+  EXPECT_EQ(ext_builder->expression_container().FindAlias("Timestamp"),
+            "google.protobuf.Timestamp");
+  EXPECT_EQ(ext_builder->expression_container().FindAlias("SpecMsg"),
+            "cel.expr.conformance.proto3.TestAllTypes");
+}
 
 }  // namespace
 }  // namespace cel::checker_internal

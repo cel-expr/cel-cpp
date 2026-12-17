@@ -94,6 +94,11 @@ class TypeCheckerBuilderImpl : public TypeCheckerBuilder {
   void SetExpressionContainer(
       ExpressionContainer expression_container) override;
 
+  const ExpressionContainer& expression_container() const override {
+    return expression_container_.has_value() ? *expression_container_
+                                             : template_env_.container();
+  }
+
   const CheckerOptions& options() const override { return options_; }
   CheckerOptions& mutable_options() override { return options_; }
 

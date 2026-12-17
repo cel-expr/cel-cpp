@@ -173,6 +173,9 @@ class TypeCheckerBuilder {
   virtual void SetExpressionContainer(
       ExpressionContainer expression_container) = 0;
 
+  // Returns the current expression container for the TypeChecker being built.
+  virtual const ExpressionContainer& expression_container() const = 0;
+
   // The current options for the TypeChecker being built.
   virtual const CheckerOptions& options() const = 0;
 

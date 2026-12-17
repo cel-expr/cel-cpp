@@ -28,6 +28,7 @@
 #include "absl/strings/string_view.h"
 #include "common/ast.h"
 #include "common/ast_proto.h"
+#include "common/container.h"
 #include "common/decl.h"
 #include "common/expr.h"
 #include "common/navigable_ast.h"
@@ -1856,6 +1857,108 @@ rule:
                                                IntValueIs(120)),
                           cel::internal::GetTestingDescriptorPool(),
                           cel::internal::GetTestingMessageFactory(), &arena)));
+}
+
+TEST(CompilerTest, PreservesBaseContainerName) {
+  ASSERT_OK_AND_ASSIGN(
+      auto builder,
+      NewCompilerBuilder(internal::GetSharedTestingDescriptorPool()));
+  ASSERT_THAT(builder->AddLibrary(StandardCompilerLibrary()), IsOk());
+  ASSERT_THAT(builder->AddLibrary(extensions::BindingsCompilerLibrary()),
+              IsOk());
+  const google::protobuf::Descriptor* descriptor =
+      internal::GetSharedTestingDescriptorPool()->FindMessageTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes");
+  ASSERT_NE(descriptor, nullptr);
+  ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(
+                  MakeVariableDecl("spec", MessageType(descriptor))),
+              IsOk());
+  builder->GetCheckerBuilder().set_container("cel.expr.conformance.proto3");
+  ASSERT_OK_AND_ASSIGN(auto compiler, std::move(*builder).Build());
+
+  absl::string_view yaml = R"yaml(
+name: container_policy
+rule:
+  match:
+    - condition: 'spec == TestAllTypes{single_int32: 10}'
+      output: '"matched"'
+    - output: '"default"'
+)yaml";
+  ASSERT_OK_AND_ASSIGN(auto policy, ParsePolicyFromYaml(yaml));
+  ASSERT_OK_AND_ASSIGN(auto result, CompilePolicy(*compiler, *policy));
+  ASSERT_TRUE(result.IsValid()) << result.FormatIssues();
+}
+
+TEST(CompilerTest, PreservesBaseContainerAbbreviationsAndAliasesWithImports) {
+  ASSERT_OK_AND_ASSIGN(
+      auto builder,
+      NewCompilerBuilder(internal::GetSharedTestingDescriptorPool()));
+  ASSERT_THAT(builder->AddLibrary(StandardCompilerLibrary()), IsOk());
+  ASSERT_THAT(builder->AddLibrary(extensions::BindingsCompilerLibrary()),
+              IsOk());
+  const google::protobuf::Descriptor* descriptor =
+      internal::GetSharedTestingDescriptorPool()->FindMessageTypeByName(
+          "cel.expr.conformance.proto3.TestAllTypes");
+  ASSERT_NE(descriptor, nullptr);
+  ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(
+                  MakeVariableDecl("spec", MessageType(descriptor))),
+              IsOk());
+
+  ExpressionContainer container;
+  ASSERT_THAT(container.SetContainer("cel.expr.conformance"), IsOk());
+  ASSERT_THAT(
+      container.AddAbbreviation("cel.expr.conformance.proto3.TestAllTypes"),
+      IsOk());
+  ASSERT_THAT(container.AddAlias(
+                  "NestedMsg",
+                  "cel.expr.conformance.proto3.TestAllTypes.NestedMessage"),
+              IsOk());
+  builder->GetCheckerBuilder().SetExpressionContainer(std::move(container));
+  ASSERT_OK_AND_ASSIGN(auto compiler, std::move(*builder).Build());
+
+  absl::string_view yaml = R"yaml(
+name: container_aliases_policy
+imports:
+  - name: google.protobuf.Timestamp
+rule:
+  match:
+    - condition: 'spec == TestAllTypes{single_int32: 10} && proto3.TestAllTypes{}.single_int32 == 0'
+      output: 'NestedMsg{bb: 1}.bb + int(Timestamp{seconds: 2}.getSeconds())'
+    - output: '0'
+)yaml";
+  ASSERT_OK_AND_ASSIGN(auto policy, ParsePolicyFromYaml(yaml));
+  ASSERT_OK_AND_ASSIGN(auto result, CompilePolicy(*compiler, *policy));
+  ASSERT_TRUE(result.IsValid()) << result.FormatIssues();
+}
+
+TEST(CompilerTest, PolicyImportConflictingWithBaseContainerReportsError) {
+  ASSERT_OK_AND_ASSIGN(
+      auto builder,
+      NewCompilerBuilder(internal::GetSharedTestingDescriptorPool()));
+  ASSERT_THAT(builder->AddLibrary(StandardCompilerLibrary()), IsOk());
+  ASSERT_THAT(builder->AddLibrary(extensions::BindingsCompilerLibrary()),
+              IsOk());
+
+  ExpressionContainer container;
+  ASSERT_THAT(
+      container.AddAbbreviation("cel.expr.conformance.proto3.TestAllTypes"),
+      IsOk());
+  builder->GetCheckerBuilder().SetExpressionContainer(std::move(container));
+  ASSERT_OK_AND_ASSIGN(auto compiler, std::move(*builder).Build());
+
+  absl::string_view yaml = R"yaml(
+name: conflicting_import_policy
+imports:
+  - name: cel.expr.conformance.proto2.TestAllTypes
+rule:
+  match:
+    - output: 'true'
+)yaml";
+  ASSERT_OK_AND_ASSIGN(auto policy, ParsePolicyFromYaml(yaml));
+  ASSERT_OK_AND_ASSIGN(auto result, CompilePolicy(*compiler, *policy));
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(result.FormatIssues(),
+              testing::HasSubstr("cel.expr.conformance.proto2.TestAllTypes"));
 }
 
 }  // namespace

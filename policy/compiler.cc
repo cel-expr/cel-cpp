@@ -1218,7 +1218,8 @@ absl::StatusOr<CelPolicyValidationResult> CompilePolicy(
   // Preserve polymorphic bind behavior so variables act the same as though they
   // were directly in the expression.
   builder->GetCheckerBuilder().mutable_options().use_polymorphic_bind = true;
-  ExpressionContainer cont;
+  ExpressionContainer cont =
+      builder->GetCheckerBuilder().expression_container();
   for (const auto& import : policy.imports()) {
     auto status = cont.AddAbbreviation(import.name().value());
     if (!status.ok()) {
@@ -1228,7 +1229,7 @@ absl::StatusOr<CelPolicyValidationResult> CompilePolicy(
     }
   }
 
-  builder->GetCheckerBuilder().SetExpressionContainer(cont);
+  builder->GetCheckerBuilder().SetExpressionContainer(std::move(cont));
   CEL_ASSIGN_OR_RETURN(auto base_compiler, builder->Build());
 
   PolicyCompiler policy_compiler(arena, &issues, std::move(base_compiler));

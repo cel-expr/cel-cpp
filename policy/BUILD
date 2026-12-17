@@ -194,6 +194,7 @@ cc_test(
         ":yaml_policy_parser",
         "//common:ast",
         "//common:ast_proto",
+        "//common:container",
         "//common:decl",
         "//common:expr",
         "//common:navigable_ast",

@@ -230,6 +230,7 @@ cc_test(
         "//checker:type_checker_builder",
         "//checker:validation_result",
         "//common:ast",
+        "//common:container",
         "//common:decl",
         "//common:type",
         "//internal:testing",
