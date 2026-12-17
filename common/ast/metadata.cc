@@ -132,7 +132,7 @@ TypeSpecKind CopyImpl(const TypeSpecKind& other) {
       absl::Overload(
           [](const std::unique_ptr<TypeSpec>& other) -> TypeSpecKind {
             if (other == nullptr) {
-              return std::make_unique<TypeSpec>();
+              return std::unique_ptr<TypeSpec>();
             }
             return std::make_unique<TypeSpec>(*other);
           },
