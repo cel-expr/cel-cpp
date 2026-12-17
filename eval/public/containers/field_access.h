@@ -34,18 +34,6 @@ absl::Status CreateValueFromRepeatedField(const google::protobuf::Message* msg,
                                           google::protobuf::Arena* arena, int index,
                                           CelValue* result);
 
-// Creates CelValue from map message field.
-// Returns status of the operation.
-// msg Message containing the field.
-// desc Descriptor of the field to access.
-// value_ref pointer to map value.
-// arena Arena object to allocate result on, if needed.
-// result pointer to CelValue to store the result in.
-absl::Status CreateValueFromMapValue(const google::protobuf::Message* msg,
-                                     const google::protobuf::FieldDescriptor* desc,
-                                     const google::protobuf::MapValueConstRef* value_ref,
-                                     google::protobuf::Arena* arena, CelValue* result);
-
 // Assigns content of CelValue to singular message field.
 // Returns status of the operation.
 // msg Message containing the field.

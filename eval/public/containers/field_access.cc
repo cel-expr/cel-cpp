@@ -19,13 +19,11 @@
 #include "eval/public/structs/field_access_impl.h"
 #include "internal/status_macros.h"
 #include "google/protobuf/arena.h"
-#include "google/protobuf/map_field.h"
 
 namespace google::api::expr::runtime {
 
 using ::google::protobuf::Arena;
 using ::google::protobuf::FieldDescriptor;
-using ::google::protobuf::MapValueConstRef;
 using ::google::protobuf::Message;
 
 absl::Status CreateValueFromSingleField(const google::protobuf::Message* msg,
@@ -56,17 +54,6 @@ absl::Status CreateValueFromRepeatedField(const google::protobuf::Message* msg,
       *result,
       internal::CreateValueFromRepeatedField(
           msg, desc, index, &CelProtoWrapper::InternalWrapMessage, arena));
-  return absl::OkStatus();
-}
-
-absl::Status CreateValueFromMapValue(const google::protobuf::Message* msg,
-                                     const FieldDescriptor* desc,
-                                     const MapValueConstRef* value_ref,
-                                     google::protobuf::Arena* arena, CelValue* result) {
-  CEL_ASSIGN_OR_RETURN(
-      *result,
-      internal::CreateValueFromMapValue(
-          msg, desc, value_ref, &CelProtoWrapper::InternalWrapMessage, arena));
   return absl::OkStatus();
 }
 
