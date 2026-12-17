@@ -25,7 +25,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/match.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "common/ast.h"
 #include "common/type.h"
@@ -38,6 +38,33 @@ namespace cel {
 
 // Signature generator helper functions.
 namespace {
+
+constexpr std::string_view kSignatureWhitespace = " \t\n\r";
+
+bool IsSignatureWhitespace(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+bool ContainsSignatureWhitespace(std::string_view str) {
+  return str.find_first_of(kSignatureWhitespace) != std::string_view::npos;
+}
+
+bool IsEscapableSignatureChar(char c) {
+  switch (c) {
+    case '\\':
+    case '(':
+    case ')':
+    case '<':
+    case '>':
+    case '"':
+    case ',':
+    case '~':
+    case '.':
+      return true;
+    default:
+      return false;
+  }
+}
 
 void AppendEscaped(std::string* result, std::string_view str, bool escape_dot) {
   for (char c : str) {
@@ -234,6 +261,9 @@ absl::StatusOr<std::string> MakeOverloadSignature(
 absl::StatusOr<std::string> MakeOverloadSignature(
     std::string_view function_name, const std::vector<TypeSpec>& args,
     bool is_member) {
+  if (ContainsSignatureWhitespace(function_name)) {
+    return absl::InvalidArgumentError("Invalid function signature");
+  }
   std::string result;
   if (is_member) {
     if (!args.empty()) {
@@ -259,27 +289,101 @@ absl::StatusOr<std::string> MakeOverloadSignature(
 // Signature parser helper functions.
 namespace {
 
-std::string StripUnescapedWhitespace(std::string_view str) {
-  std::string result;
-  result.reserve(str.size());
+std::string_view TrimUnescapedWhitespace(std::string_view str) {
+  size_t start = 0;
+  while (start < str.size() && IsSignatureWhitespace(str[start])) {
+    ++start;
+  }
+  size_t end = str.size();
+  while (end > start && IsSignatureWhitespace(str[end - 1])) {
+    size_t backslashes = 0;
+    for (size_t i = end - 1; i > start && str[i - 1] == '\\'; --i) {
+      ++backslashes;
+    }
+    if (backslashes % 2 == 1) {
+      break;
+    }
+    --end;
+  }
+  return str.substr(start, end - start);
+}
+
+bool IsValidTypeIdentifier(std::string_view name) {
+  if (name.empty()) {
+    return false;
+  }
+  bool seg_start = true;
+  for (char c : name) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (c == '.') {
+      if (seg_start) {
+        return false;
+      }
+      seg_start = true;
+      continue;
+    }
+    if (seg_start) {
+      if (!absl::ascii_isalpha(uc) && c != '_') {
+        return false;
+      }
+      seg_start = false;
+    } else if (!absl::ascii_isalnum(uc) && c != '_') {
+      return false;
+    }
+  }
+  return !seg_start;
+}
+
+bool IsValidTypeParamRaw(std::string_view raw) {
+  if (raw.empty()) {
+    return false;
+  }
+  if (!absl::ascii_isalpha(static_cast<unsigned char>(raw[0])) &&
+      raw[0] != '_') {
+    return false;
+  }
+  for (size_t i = 1; i < raw.size(); ++i) {
+    char c = raw[i];
+    if (c == '\\') {
+      if (i + 1 == raw.size()) {
+        return true;
+      }
+      ++i;
+      if (!IsEscapableSignatureChar(raw[i])) {
+        return false;
+      }
+      continue;
+    }
+    if (!absl::ascii_isalnum(static_cast<unsigned char>(c)) && c != '_') {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t FindMatchingClosingParen(std::string_view input, size_t open_idx) {
+  int depth = 1;
   bool escaped = false;
-  for (char c : str) {
+  for (size_t i = open_idx + 1; i < input.size(); ++i) {
+    char c = input[i];
     if (escaped) {
-      result.push_back(c);
       escaped = false;
       continue;
     }
     if (c == '\\') {
-      result.push_back(c);
       escaped = true;
       continue;
     }
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-      continue;
+    if (c == '(') {
+      ++depth;
+    } else if (c == ')') {
+      --depth;
+      if (depth == 0) {
+        return i;
+      }
     }
-    result.push_back(c);
   }
-  return result;
+  return std::string_view::npos;
 }
 
 std::optional<TypeSpec> ParseBuiltinOrWrapper(std::string_view name_str) {
@@ -541,7 +645,7 @@ absl::StatusOr<TypeSpec> BuildTypeSpec(std::string name_str,
         FunctionTypeSpec(std::move(result_type), std::move(arg_types)));
   }
 
-  if (name_str.empty() || absl::StrContains(name_str, "..")) {
+  if (!IsValidTypeIdentifier(name_str)) {
     return absl::InvalidArgumentError(
         "Invalid type signature: invalid identifier");
   }
@@ -566,6 +670,7 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
     if (remaining_depth <= 0) {
       return absl::InvalidArgumentError(kNestingDepthExceededError);
     }
+    current_sig = TrimUnescapedWhitespace(current_sig);
     if (current_sig.empty()) {
       return absl::InvalidArgumentError("Empty type signature");
     }
@@ -584,7 +689,8 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
                            SignatureScanner(param_name)
                                .FindTopLevelChar(',', /*find_last=*/false));
       if (less_idx != std::string_view::npos ||
-          comma_idx != std::string_view::npos) {
+          comma_idx != std::string_view::npos ||
+          !IsValidTypeParamRaw(param_name)) {
         return absl::InvalidArgumentError(
             "Invalid type signature: invalid type parameter name");
       }
@@ -601,14 +707,16 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
               "Invalid type signature: missing closing >");
         }
         std::string_view params_str =
-            current_sig.substr(less_idx + 1, current_sig.size() - less_idx - 2);
+            TrimUnescapedWhitespace(current_sig.substr(
+                less_idx + 1, current_sig.size() - less_idx - 2));
         if (params_str.empty()) {
           return absl::InvalidArgumentError(
               "Invalid type signature: empty type parameter list");
         }
         CEL_ASSIGN_OR_RETURN(auto param_list, SplitTypeList(params_str));
         ParseFrame frame;
-        frame.name_str = Unescape(current_sig.substr(0, less_idx));
+        frame.name_str = std::string(
+            TrimUnescapedWhitespace(current_sig.substr(0, less_idx)));
         frame.param_list = std::move(param_list);
         frame.params.reserve(frame.param_list.size());
         frame.next_param = 1;
@@ -618,8 +726,8 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
         stack.push_back(std::move(frame));
         continue;
       }
-      CEL_ASSIGN_OR_RETURN(
-          completed, BuildTypeSpec(Unescape(current_sig), {}, remaining_depth));
+      CEL_ASSIGN_OR_RETURN(completed, BuildTypeSpec(std::string(current_sig),
+                                                    {}, remaining_depth));
     }
 
     while (true) {
@@ -645,24 +753,24 @@ absl::StatusOr<TypeSpec> ParseTypeSignature(std::string_view signature) {
 
 absl::StatusOr<ParsedFunctionOverload> ParseFunctionSignature(
     std::string_view signature) {
-  std::string stripped_sig = StripUnescapedWhitespace(signature);
-  if (stripped_sig.empty()) {
+  std::string_view trimmed = TrimUnescapedWhitespace(signature);
+  if (trimmed.empty()) {
     return absl::InvalidArgumentError("Empty function signature");
   }
 
-  CEL_ASSIGN_OR_RETURN(
-      size_t paren_idx,
-      SignatureScanner(stripped_sig, "Invalid function signature")
-          .FindTopLevelChar('(', /*find_last=*/false));
+  CEL_ASSIGN_OR_RETURN(size_t paren_idx,
+                       SignatureScanner(trimmed, "Invalid function signature")
+                           .FindTopLevelChar('(', /*find_last=*/false));
 
-  if (paren_idx == std::string_view::npos || stripped_sig.back() != ')') {
+  if (paren_idx == std::string_view::npos ||
+      FindMatchingClosingParen(trimmed, paren_idx) != trimmed.size() - 1) {
     return absl::InvalidArgumentError("Invalid function signature");
   }
 
-  std::string_view prefix = std::string_view(stripped_sig).substr(0, paren_idx);
-  std::string_view args_str =
-      std::string_view(stripped_sig)
-          .substr(paren_idx + 1, stripped_sig.size() - paren_idx - 2);
+  std::string_view prefix =
+      TrimUnescapedWhitespace(trimmed.substr(0, paren_idx));
+  std::string_view args_str = TrimUnescapedWhitespace(
+      trimmed.substr(paren_idx + 1, trimmed.size() - paren_idx - 2));
 
   std::vector<TypeSpec> arg_types;
   ParsedFunctionOverload out;
@@ -674,6 +782,9 @@ absl::StatusOr<ParsedFunctionOverload> ParseFunctionSignature(
   if (dot_idx != std::string_view::npos) {
     out.is_member = true;
     std::string_view receiver_str = prefix.substr(0, dot_idx);
+    if (!receiver_str.empty() && IsSignatureWhitespace(receiver_str.back())) {
+      return absl::InvalidArgumentError("Invalid function signature");
+    }
     std::string_view func_str = prefix.substr(dot_idx + 1);
 
     CEL_ASSIGN_OR_RETURN(auto receiver_param, ParseTypeSignature(receiver_str));
@@ -687,6 +798,9 @@ absl::StatusOr<ParsedFunctionOverload> ParseFunctionSignature(
   if (out.function_name.empty()) {
     return absl::InvalidArgumentError(
         "Invalid function signature: empty function name");
+  }
+  if (ContainsSignatureWhitespace(out.function_name)) {
+    return absl::InvalidArgumentError("Invalid function signature");
   }
 
   if (!args_str.empty()) {
@@ -705,8 +819,7 @@ absl::StatusOr<ParsedFunctionOverload> ParseFunctionSignature(
 }
 
 absl::StatusOr<TypeSpec> ParseTypeSpec(std::string_view signature) {
-  std::string stripped_sig = StripUnescapedWhitespace(signature);
-  return ParseTypeSignature(stripped_sig);
+  return ParseTypeSignature(signature);
 }
 
 absl::StatusOr<Type> ParseType(std::string_view signature, google::protobuf::Arena* arena,
