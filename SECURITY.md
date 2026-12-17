@@ -57,7 +57,7 @@ If an issue relates to something listed under **Outside of Threat Model
         *   Keep `enable_comprehension_list_append` and
             `enable_comprehension_mutable_map` disabled unless evaluating
             trusted, type-checked ASTs.
-    *   **Canonical Extensions (`extensions/`):** Only enable the extensions
+    *   **Canonical Extensions (`cel-cpp/extensions/`):** Only enable the extensions
         and extension versions required by the application, and tighten
         extension-specific limits when registering **runtime** functions for
         untrusted expressions:
@@ -74,7 +74,7 @@ If an issue relates to something listed under **Outside of Threat Model
             `version`).
         *   Set `RuntimeOptions::regex_max_program_size` when registering
             `cel::extensions::RegisterRegexExtensionFunctions`.
-    *   **AST Validators (`validator/`):**
+    *   **AST Validators (`cel-cpp/validator/`):**
         *   Use `cel::ComprehensionNestingLimitValidator`,
             `cel::BindNestingLimitValidator`, and `cel::AstDepthValidator` to
             bound expression complexity and prevent CPU/memory amplification
@@ -286,9 +286,9 @@ expressions:
     length) and keep `comprehension_max_iterations` and
     `cel::ComprehensionNestingLimitValidator` enabled.
 
-### AST Optimizers (`optimizer/`)
+### AST Optimizers (`cel-cpp/optimizer/`)
 
-Standalone AST transformation and normalization utilities under `optimizer/`
+Standalone AST transformation and normalization utilities under `cel-cpp/optimizer/`
 (such as DNF normalization and AST mutation helpers) should only be used with
 trusted ASTs. Configured optimizer limits bound pipeline output rather than
 protecting against maliciously constructed ASTs, and these utilities are not
@@ -299,7 +299,7 @@ blowup).
 
 ## Outside of Threat Model (Best-Effort Hardened)
 
-### YAML Environment Parsing and CEL Policies (`env/`, `policy/`)
+### YAML Environment Parsing and CEL Policies (`cel-cpp/env/`, `cel-cpp/policy/`)
 
 Parsing CEL environment configurations (`cel::EnvConfigFromYaml`) and parsing or
 compiling CEL policies (`cel::YamlPolicyParser`, `cel::CompilePolicy`) assume
