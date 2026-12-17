@@ -4272,6 +4272,32 @@ TEST(TypeCheckerImplTest, BoundTypeVarInOptionalContainerLiteral) {
   }
 }
 
+TEST(TypeCheckerImplTest, ChainedBlockBindingsResolveInOrder) {
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+
+  google::protobuf::Arena arena;
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+
+  MacroRegistry registry;
+  ASSERT_THAT(cel::test::RegisterTestMacros(registry), IsOk());
+
+  TypeCheckerImpl impl(std::move(env));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> ast,
+                       MakeTestParsedAstWithMacros(
+                           "cel.block([1, cel.index(0) + 2, cel.index(1) + 3, "
+                           "cel.index(2) > 5, cel.index(3) ? 10 : 20, "
+                           "cel.index(4) + 1], cel.index(5) == 11)",
+                           registry));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+
+  ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  EXPECT_THAT(result.GetIssues(), IsEmpty());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Ast> checked_ast, result.ReleaseAst());
+  EXPECT_EQ(
+      checked_ast->type_map().at(checked_ast->root_expr().id()).primitive(),
+      PrimitiveType::kBool);
+}
+
 }  // namespace
 }  // namespace checker_internal
 }  // namespace cel
