@@ -11,237 +11,40 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Regenerate with //experimental/cel/cpp_cmake_util:generate_oss_forwarding
+# (--oss_workspace_dir, --g3_workspace_dir, --output_dir); manual edits are
+# fine for incremental changes.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//bazel:compat.bzl", "cel_compat_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-cc_library(
+cel_compat_cc_library(
     name = "cel_policy",
-    srcs = [
-        "cel_policy.cc",
-    ],
-    hdrs = [
-        "cel_policy.h",
-    ],
-    deps = [
-        "//common:source",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/strings",
-    ],
+    deprecation = "Moved to //cel-cpp/policy:cel_policy. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/policy:cel_policy",
 )
 
-cc_test(
-    name = "cel_policy_test",
-    srcs = ["cel_policy_test.cc"],
-    deps = [
-        ":cel_policy",
-        "//common:source",
-        "//internal:testing",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "cel_policy_parser",
-    srcs = [
-        "cel_policy_parse_context.cc",
-        "cel_policy_parse_result.cc",
-    ],
-    hdrs = [
-        "cel_policy_parse_context.h",
-        "cel_policy_parse_result.h",
-        "cel_policy_parser.h",
-    ],
-    deps = [
-        ":cel_policy",
-        "//common:source",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_absl//absl/types:span",
-    ],
+    deprecation = "Moved to //cel-cpp/policy:cel_policy_parser. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/policy:cel_policy_parser",
 )
 
-cc_library(
-    name = "yaml_policy_parser",
-    srcs = [
-        "yaml_policy_parser.cc",
-    ],
-    hdrs = ["yaml_policy_parser.h"],
-    copts = ["-fexceptions"],
-    features = ["-use_header_modules"],
-    deps = [
-        ":cel_policy",
-        ":cel_policy_parser",
-        "//common:source",
-        "//internal:status_macros",
-        "//policy/internal:yaml_string_element_scanner",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@yaml-cpp",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "cel_policy_validation_result",
-    srcs = [
-        "cel_policy_validation_result.cc",
-    ],
-    hdrs = [
-        "cel_policy_validation_result.h",
-    ],
-    deps = [
-        ":cel_policy",
-        ":cel_policy_parser",
-        "//common:ast",
-        "//common:decl",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-    ],
+    deprecation = "Moved to //cel-cpp/policy:cel_policy_validation_result. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/policy:cel_policy_validation_result",
 )
 
-cc_library(
+cel_compat_cc_library(
     name = "compiler",
-    srcs = ["compiler.cc"],
-    hdrs = ["compiler.h"],
-    deps = [
-        ":cel_policy",
-        ":cel_policy_parser",
-        ":cel_policy_validation_result",
-        "//checker:type_check_issue",
-        "//checker:type_checker",
-        "//checker:validation_result",
-        "//common:ast",
-        "//common:ast_rewrite",
-        "//common:constant",
-        "//common:container",
-        "//common:decl",
-        "//common:expr",
-        "//common:format_type_name",
-        "//common:navigable_ast",
-        "//common:source",
-        "//common:type",
-        "//common:type_kind",
-        "//compiler",
-        "//internal:status_macros",
-        "//optimizer:optimizer_expr_factory",
-        "//policy/internal:issue_reporter",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-        "@com_google_protobuf//:protobuf",
-    ],
+    deprecation = "Moved to //cel-cpp/policy:compiler. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/policy:compiler",
 )
 
-cc_test(
-    name = "yaml_policy_parser_test",
-    srcs = [
-        "test_custom_yaml_policy_parser.cc",
-        "yaml_policy_parser_test.cc",
-    ],
-    data = [
-        "//policy/testdata:policy_testdata",
-    ],
-    deps = [
-        ":cel_policy",
-        ":cel_policy_parser",
-        ":yaml_policy_parser",
-        "//common:source",
-        "//internal:runfiles",
-        "//internal:status_macros",
-        "//internal:testing",
-        "@com_google_absl//absl/log:absl_log",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@yaml-cpp",
-    ],
-)
-
-cc_test(
-    name = "compiler_test",
-    srcs = ["compiler_test.cc"],
-    data = [
-        "//policy/testdata:policy_testdata",
-    ],
-    deps = [
-        ":cel_policy",
-        ":cel_policy_parser",
-        ":cel_policy_validation_result",
-        ":compiler",
-        ":yaml_policy_parser",
-        "//common:ast",
-        "//common:ast_proto",
-        "//common:container",
-        "//common:decl",
-        "//common:expr",
-        "//common:navigable_ast",
-        "//common:source",
-        "//common:type",
-        "//common:value",
-        "//common:value_testing",
-        "//compiler",
-        "//compiler:compiler_factory",
-        "//compiler:optional",
-        "//compiler:standard_library",
-        "//extensions:bindings_ext",
-        "//internal:runfiles",
-        "//internal:status_macros",
-        "//internal:testing",
-        "//internal:testing_descriptor_pool",
-        "//internal:testing_message_factory",
-        "//runtime",
-        "//runtime:activation",
-        "//runtime:optional_types",
-        "//runtime:runtime_builder",
-        "//runtime:runtime_options",
-        "//runtime:standard_runtime_builder_factory",
-        "//tools:cel_unparser",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_protobuf//:protobuf",
-    ],
-)
-
-cc_library(
-    name = "test_util",
-    srcs = ["test_util.cc"],
-    hdrs = ["test_util.h"],
-    copts = ["-fexceptions"],
-    features = ["-use_header_modules"],
-    deps = [
-        "//internal:status_macros",
-        "@cel_conformance//proto/cel/expr/conformance/test:suite_cc_proto",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_cel_spec//proto/cel/expr:value_cc_proto",
-        "@com_google_protobuf//:struct_cc_proto",
-        "@yaml-cpp",
-    ],
+cel_compat_cc_library(
+    name = "yaml_policy_parser",
+    deprecation = "Moved to //cel-cpp/policy:yaml_policy_parser. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/policy:yaml_policy_parser",
 )

@@ -44,15 +44,22 @@ bazel build //codelab:all
 
 ## Architecture & API Guide
 
-New integrations should use the modern `cel` APIs (`compiler/` for parsing and
-type-checking, `runtime/` for `cel::RuntimeBuilder` and `cel::Runtime`, and
-`common/value.h` for `cel::Value`):
+New integrations should use the modern `cel` APIs (`cel-cpp/compiler/` for
+parsing and type-checking, `cel-cpp/runtime/` for `cel::RuntimeBuilder` and
+`cel::Runtime`, and `cel-cpp/common/value.h` for `cel::Value`):
 
-- Compiler entrypoints: [`compiler/`](compiler/) (`Compiler`, `CompilerBuilder`)
-- Runtime and evaluation guide: [`eval/README.md`](eval/README.md) (covers
-  `cel::Runtime`, `cel::Value`, `cel::Activation`, `BindProtoToActivation`,
-  `FunctionAdapter`, and migration from legacy `google::api::expr::runtime`
-  APIs)
+- Compiler entrypoints: [`cel-cpp/compiler/`](cel-cpp/compiler/) (`Compiler`,
+  `CompilerBuilder`)
+- Runtime and evaluation guide: [`cel-cpp/eval/README.md`](cel-cpp/eval/README.md)
+  (covers `cel::Runtime`, `cel::Value`, `cel::Activation`,
+  `BindProtoToActivation`, `FunctionAdapter`, and migration from legacy
+  `google::api::expr::runtime` APIs)
+
+## Source Tree Layout & Migration
+
+Core library packages live under `/cel-cpp/<pkg>/`. See
+[MIGRATION.md](MIGRATION.md) for the new label/`#include` mapping, CMake
+guidance, and temporary Bazel forwarding shims.
 
 ## Security
 

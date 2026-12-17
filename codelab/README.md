@@ -114,18 +114,18 @@ cc_binary(
     name = "my_cel_app",
     srcs = ["main.cc"],
     deps = [
-        "@cel-cpp//checker:validation_result",
-        "@cel-cpp//common:ast",
-        "@cel-cpp//common:minimal_descriptor_pool",
-        "@cel-cpp//common:value",
-        "@cel-cpp//compiler",
-        "@cel-cpp//compiler:compiler_factory",
-        "@cel-cpp//compiler:standard_library",
-        "@cel-cpp//runtime",
-        "@cel-cpp//runtime:activation",
-        "@cel-cpp//runtime:runtime_builder",
-        "@cel-cpp//runtime:runtime_options",
-        "@cel-cpp//runtime:standard_runtime_builder_factory",
+        "@cel-cpp//cel-cpp/checker:validation_result",
+        "@cel-cpp//cel-cpp/common:ast",
+        "@cel-cpp//cel-cpp/common:minimal_descriptor_pool",
+        "@cel-cpp//cel-cpp/common:value",
+        "@cel-cpp//cel-cpp/compiler",
+        "@cel-cpp//cel-cpp/compiler:compiler_factory",
+        "@cel-cpp//cel-cpp/compiler:standard_library",
+        "@cel-cpp//cel-cpp/runtime",
+        "@cel-cpp//cel-cpp/runtime:activation",
+        "@cel-cpp//cel-cpp/runtime:runtime_builder",
+        "@cel-cpp//cel-cpp/runtime:runtime_options",
+        "@cel-cpp//cel-cpp/runtime:standard_runtime_builder_factory",
     ],
 )
 ```
@@ -226,11 +226,11 @@ A `CompilerBuilder` configures the compilation environment, while a
 `RuntimeBuilder` configures the execution environment:
 
 ```c++
-#include "compiler/compiler_factory.h"
-#include "compiler/standard_library.h"
-#include "runtime/runtime_builder.h"
-#include "runtime/runtime_options.h"
-#include "runtime/standard_runtime_builder_factory.h"
+#include "cel-cpp/compiler/compiler_factory.h"
+#include "cel-cpp/compiler/standard_library.h"
+#include "cel-cpp/runtime/runtime_builder.h"
+#include "cel-cpp/runtime/runtime_options.h"
+#include "cel-cpp/runtime/standard_runtime_builder_factory.h"
 ...
 // Create a compiler configured with the standard CEL library.
 CEL_ASSIGN_OR_RETURN(
@@ -257,7 +257,7 @@ After the compiler is configured, you can compile source expressions into a
 checked `cel::Ast`:
 
 ```c++
-#include "checker/validation_result.h"
+#include "cel-cpp/checker/validation_result.h"
 // ...
 CEL_ASSIGN_OR_RETURN(cel::ValidationResult validation_result,
                      compiler->Compile(cel_expr));
@@ -284,8 +284,8 @@ executable `cel::Program`. The program is then evaluated against a
 functions in the environment:
 
 ```c++
-#include "common/ast.h"
-#include "runtime/activation.h"
+#include "cel-cpp/common/ast.h"
+#include "cel-cpp/runtime/activation.h"
 #include "third_party/protobuf/arena.h"
 ...
 // Build the executable program from the compiled AST.
@@ -348,10 +348,10 @@ The second overload uses a protocol buffer message (`AttributeContext`) to
 represent the environment variables. For this use case,
 `cel::BindProtoToActivation` automatically binds fields from a top-level message
 into the activation (`#include
-"runtime/bind_proto_to_activation.h"`):
+"cel-cpp/runtime/bind_proto_to_activation.h"`):
 
 ```c++
-#include "runtime/bind_proto_to_activation.h"
+#include "cel-cpp/runtime/bind_proto_to_activation.h"
 // ...
 absl::StatusOr<bool> CompileAndEvaluateWithContext(
     absl::string_view cel_expr, const AttributeContext& context) {

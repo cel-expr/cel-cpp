@@ -17,7 +17,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "codelab/exercise2.h"
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 
 namespace cel_codelab {
 namespace {
