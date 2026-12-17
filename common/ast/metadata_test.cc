@@ -108,6 +108,10 @@ TEST(AstTest, TypeComparatorTest) {
   EXPECT_FALSE(type == TypeSpec(std::unique_ptr<TypeSpec>()));
   EXPECT_FALSE(type ==
                TypeSpec(std::make_unique<TypeSpec>(PrimitiveType::kInt64)));
+  EXPECT_TRUE(TypeSpec(std::unique_ptr<TypeSpec>()) ==
+              TypeSpec(std::make_unique<TypeSpec>()));
+  EXPECT_FALSE(TypeSpec(std::unique_ptr<TypeSpec>()) ==
+               TypeSpec(std::make_unique<TypeSpec>(DynTypeSpec())));
 }
 
 TEST(AstTest, ExprMutableConstruction) {
@@ -173,6 +177,11 @@ TEST(AstTest, TypeCopyable) {
   type = TypeSpec(AbstractType("optional", {TypeSpec(PrimitiveType::kBool)}));
   type2 = type;
   EXPECT_TRUE(type2.has_abstract_type());
+  EXPECT_EQ(type2, type);
+
+  type = TypeSpec(std::unique_ptr<TypeSpec>());
+  type2 = type;
+  EXPECT_TRUE(type2.has_type());
   EXPECT_EQ(type2, type);
 }
 

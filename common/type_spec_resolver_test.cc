@@ -226,6 +226,40 @@ TEST(TypeSpecResolverTest, TypeTypeConversion) {
   EXPECT_EQ(spec2, spec);
 }
 
+TEST(TypeSpecResolverTest, ParameterlessAndDynTypeTypeCanonicalization) {
+  TypeSpec bare_spec(std::unique_ptr<TypeSpec>{});
+  TypeSpec unset_spec(std::make_unique<TypeSpec>());
+  TypeSpec dyn_spec(std::make_unique<TypeSpec>(DynTypeSpec()));
+  TypeSpec value_spec(
+      std::make_unique<TypeSpec>(AbstractType("google.protobuf.Value", {})));
+
+  for (const TypeSpec& spec : {bare_spec, unset_spec, dyn_spec, value_spec}) {
+    ASSERT_OK_AND_ASSIGN(
+        Type t, ConvertTypeSpecToType(spec, *GetTestingDescriptorPool(),
+                                      GetTestArena()));
+    EXPECT_TRUE(t.IsType());
+    EXPECT_TRUE(t.GetType().GetParameters().empty());
+    EXPECT_EQ(t, Type(TypeType()));
+  }
+
+  EXPECT_THAT(ConvertTypeToTypeSpec(Type(TypeType())), IsOkAndHolds(bare_spec));
+  EXPECT_THAT(ConvertTypeToTypeSpec(Type(TypeType(GetTestArena(), DynType()))),
+              IsOkAndHolds(bare_spec));
+
+  TypeSpec nested_bare(
+      std::make_unique<TypeSpec>(TypeSpec(std::unique_ptr<TypeSpec>{})));
+  ASSERT_OK_AND_ASSIGN(
+      Type nested_t,
+      ConvertTypeSpecToType(nested_bare, *GetTestingDescriptorPool(),
+                            GetTestArena()));
+  EXPECT_TRUE(nested_t.IsType());
+  ASSERT_THAT(nested_t.GetType().GetParameters(), SizeIs(1));
+  EXPECT_TRUE(nested_t.GetType().GetParameters()[0].IsType());
+  EXPECT_TRUE(
+      nested_t.GetType().GetParameters()[0].GetType().GetParameters().empty());
+  EXPECT_THAT(ConvertTypeToTypeSpec(nested_t), IsOkAndHolds(nested_bare));
+}
+
 TEST(TypeSpecResolverTest, ErrorTypeConversion) {
   TypeSpec spec(ErrorTypeSpec::kValue);
   auto t =
