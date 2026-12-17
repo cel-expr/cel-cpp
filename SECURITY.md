@@ -36,40 +36,61 @@ If an issue relates to something listed under **Outside of Threat Model
         them for untrusted input (`max_recursion_depth = 32`,
         `expression_size_codepoint_limit = 100000`,
         `expression_node_limit = 100000`, `error_recovery_limit = 12`,
-        `error_recovery_token_lookahead_limit = 512`).
+        `error_recovery_token_lookahead_limit = 512`). On threads or fibers with
+        small stack sizes (for example, `< 256 KB`), lower `max_recursion_depth`
+        accordingly. Note that once `expression_node_limit` is exceeded, the
+        parser records an error and halts further macro expansion, but continues
+        parsing non-macro nodes to report additional syntax errors.
     *   **Type Checker (`cel::CheckerOptions`):** Keep
         `max_expression_node_count` (default `100000`), `max_error_issues`
         (default `20`), `max_type_decl_nesting` (default `13`), and
-        `max_type_complexity` (default `64`) bounded. If
-        type declarations themselves are not fully trusted, lower
-        `max_type_decl_nesting` (for example, to `3`) to prevent compounding
-        type nesting.
+        `max_type_complexity` (default `64`) bounded. If type declarations
+        themselves are not fully trusted, lower `max_type_decl_nesting` (for
+        example, to `3`) to prevent compounding type nesting.
     *   **Runtime (`cel::RuntimeOptions`):**
         *   Keep `comprehension_max_iterations` bounded (default `10000`; `0`
             disables the limit).
         *   **Set `regex_max_program_size` to a non-zero value** if untrusted
             expressions or inputs can supply regular expressions. By default,
-            `regex_max_program_size` is `0` (unbounded).
+            `regex_max_program_size` is `0` (unbounded). This limit applies to
+            both standard `matches()` and the `regex` extension functions.
         *   Keep `enable_comprehension_list_append` and
             `enable_comprehension_mutable_map` disabled unless evaluating
             trusted, type-checked ASTs.
     *   **Canonical Extensions (`extensions/`):** Only enable the extensions
         and extension versions required by the application, and tighten
-        extension-specific limits for untrusted expressions—for example, lower
-        `cel::extensions::ListsExtensionOptions::max_range_size` (default
-        `1000000`), bound
-        `cel::extensions::StringsExtensionOptions::max_precision` (default
-        `1000`), and set `RuntimeOptions::regex_max_program_size` when enabling
-        the regex extension.
-    *   **AST Validators (`validator/`):** Use
-        `ComprehensionNestingLimitValidator`, `BindNestingLimitValidator`,
-        `AstDepthValidator`, and `RegexValidator` to bound expression complexity
-        and prevent CPU/memory amplification before evaluation.
-    *   **Input and environment bounds:** Bound the size and nesting of values
-        passed in `cel::Activation` (strings, bytes, lists, maps, and Protobuf
-        messages). `cel-cpp` does not enforce a global memory cap or runtime
-        cost budget on string/list concatenation (`+`), `cel.bind` chaining, or
-        comprehension output growth.
+        extension-specific limits when registering **runtime** functions for
+        untrusted expressions:
+        *   Pass tightened
+            `cel::extensions::ListsExtensionOptions::max_range_size` (default
+            `1000000`; values in `(0, 1000000)` tighten the limit, while `<= 0`
+            or `> 1000000` falls back to `1000000`) to
+            `cel::extensions::RegisterListsFunctions`, and
+            `cel::extensions::StringsExtensionOptions::max_precision` (default
+            `1000`; clamped to `[0, 1000]`) to
+            `cel::extensions::RegisterStringsFunctions`. Passing these limit
+            fields only to `ListsCompilerLibrary` or `StringsCompilerLibrary`
+            has no effect at runtime (compiler libraries only inspect
+            `version`).
+        *   Set `RuntimeOptions::regex_max_program_size` when registering
+            `cel::extensions::RegisterRegexExtensionFunctions`.
+    *   **AST Validators (`validator/`):**
+        *   Use `cel::ComprehensionNestingLimitValidator`,
+            `cel::BindNestingLimitValidator`, and `cel::AstDepthValidator` to
+            bound expression complexity and prevent CPU/memory amplification
+            before evaluation.
+        *   Use `cel::MatchesValidator()`, `cel::RegexPatternValidator(...)`,
+            and `cel::extensions::RegexExtValidator()` to reject syntactically
+            invalid RE2 literal patterns before evaluation. These validators
+            check syntax only (`RE2::ok()`) and do **not** enforce
+            `regex_max_program_size` or bound regex execution cost.
+    *   **Input and environment bounds:** Bound both the size and nesting depth
+        of values passed in `cel::Activation` (strings, bytes, lists, maps, and
+        Protobuf messages). `cel-cpp` does not enforce a global memory cap or
+        runtime cost budget on string/list concatenation (`+`), `cel.bind`
+        chaining, or comprehension output growth, and value-level operations on
+        deeply nested collections (such as `Value::Equal` on lists/maps,
+        `lists.flatten`, and `strings.format`) recurse on the C++ call stack.
 *   **Treat YAML configurations as code:** Environment YAML
     (`cel::EnvConfigFromYaml`) and policy YAML (`cel::YamlPolicyParser`) should
     only be loaded from trusted or vetted sources, similarly to source code or
@@ -100,7 +121,7 @@ our threat model divides surfaces into three tiers:
 ### Proactively Hardened
 
 These surfaces are actively hardened against adversarial inputs with structural
-defenses and continuous fuzzing.
+defenses and internal continuous fuzzing.
 
 *   Security vulnerabilities identified in these paths are treated with high
     priority and are actively fixed.
@@ -125,9 +146,10 @@ compared to proactively hardened surfaces.
 These surfaces are expected to be used with trusted inputs or are inherently
 sensitive to caller configuration.
 
-*   We maintain reasonable levels of defensive hardening where feasible so that
-    sensible inputs do not crash, and we welcome bug reports and pull requests
-    via [public GitHub issues](https://github.com/cel-expr/cel-cpp/issues).
+*   We maintain best-effort defensive hardening where feasible so that
+    well-formed, trusted inputs do not crash, and we welcome bug reports and
+    pull requests via
+    [public GitHub issues](https://github.com/cel-expr/cel-cpp/issues).
 *   However, crashes, `CHECK` failures, or resource exhaustion (DoS) reachable
     only through malicious inputs on these surfaces are not treated as security
     vulnerabilities.
@@ -138,39 +160,57 @@ sensitive to caller configuration.
 
 ### Parsing and Type Checking Single Expressions (Standard Library)
 
-Parsing (`cel::Parser`) and type checking (`cel::TypeChecker`) single CEL
+Parsing (`cel::Parser`, `google::api::expr::parser::Parse`), type checking
+(`cel::TypeChecker`), and unified compilation (`cel::Compiler`) of single CEL
 expressions configured with the standard library are designed to handle
 arbitrary, untrusted expression text, assuming defensive limits
-(`cel::ParserOptions` and `cel::CheckerOptions`) are applied.
+(`cel::ParserOptions` and `cel::CheckerOptions`) are applied and the host
+provides a standard thread stack size.
 
-*   **Structural defenses:** The parser enforces recursion depth, codepoint
-    length, AST node count, and error recovery limits. The type checker uses
-    iterative AST traversal and enforces expression node count, error count,
-    type nesting, and type complexity limits.
-*   **Fuzzing:** Lexing, parsing, and type checking are continuously fuzzed.
+*   **Structural defenses:** The ANTLR parser enforces recursion depth (via
+    `Expr` rule nesting), codepoint length, macro-expansion AST node count, and
+    error recovery limits. The type checker uses iterative AST traversal and
+    enforces expression node count, error count, type nesting, and type
+    complexity limits.
+*   **Fuzzing:** The ANTLR parser (including lexing via parser inputs) and the
+    type checker (over `ParsedExpr` inputs) are continuously fuzzed internally
+    using Google's FuzzTest infrastructure.
 *   **Scope:** Memory safety bugs (such as out-of-bounds reads/writes,
-    use-after-free, or uncontrolled stack recursion) and crashes on arbitrary
-    expression text with default limits are in scope for security reports.
+    use-after-free, or uncontrolled stack recursion under standard thread stack
+    sizes) and crashes on arbitrary expression text with default limits are in
+    scope for security reports.
 
 ### Runtime Evaluation of Trusted Checked ASTs (Standard Library)
 
-Planning and evaluating ASTs that have been parsed and type-checked by a trusted
+Planning and evaluating ASTs via the standard runtime
+(`cel::CreateStandardRuntimeBuilder`, as well as the legacy
+`google::api::expr::runtime::CelExpressionBuilder` APIs when configured with
+equivalent options) that have been parsed and type-checked by a trusted
 compilation pipeline (`cel-cpp`, `cel-go`, or `cel-java`) using the standard
-library is proactively hardened against memory corruption and uncontrolled stack
-recursion.
+library is proactively hardened against memory corruption and uncontrolled
+AST-driven stack recursion.
 
 *   **Structural defenses:** Both AST traversal during planning and program
-    evaluation use iterative heap-based execution. The runtime is continuously
-    fuzzed.
-*   **Caveat on stored ASTs:** Because we cannot guarantee the absence of
-    historical bugs in any compiler implementation, any pipeline that persists
-    and reuses `CheckedExpr` ASTs should maintain a mechanism to recompile
-    expressions from source.
+    evaluation use iterative heap-based execution. Note that recursive
+    value-level operations (such as `Value::Equal` on deeply nested lists or
+    maps provided in `cel::Activation`) still recurse on the C++ stack, so
+    callers must bound input value nesting depth.
+*   **Fuzzing:** The standard runtime (`CreateStandardRuntimeBuilder`, with and
+    without constant folding) is continuously fuzzed internally via Google's
+    FuzzTest infrastructure.
+*   **Caveat on stored and cross-implementation ASTs:** Memory safety is
+    proactively hardened for well-formed checked ASTs from trusted `cel-cpp`,
+    `cel-go`, or `cel-java` pipelines, but complete semantic equivalence across
+    implementations or versions is not guaranteed (see
+    [Differential Parsing and Evaluation](#differential-parsing-and-evaluation)).
+    Because we cannot guarantee the absence of historical bugs in any compiler
+    implementation, pipelines that persist and reuse `CheckedExpr` ASTs should
+    maintain a mechanism to recompile expressions from source.
 *   **Caveat on predictable runtime / DoS:** Type checking guarantees type
     soundness, not bounded CPU or memory usage. Achieving predictable runtime
     guarantees requires careful environment design and caller-configured limits
-    (see [Resource Consumption and Denial of
-    Service](#resource-consumption-and-denial-of-service)).
+    (see
+    [Resource Consumption and Denial of Service](#resource-consumption-and-denial-of-service)).
 
 --------------------------------------------------------------------------------
 
@@ -178,10 +218,12 @@ recursion.
 
 ### Runtime Evaluation of Unchecked or Arbitrary ASTs
 
-The runtime is somewhat hardened against arbitrary or unchecked ASTs (for
-example, parse-only ASTs or `ParsedExpr`/`CheckedExpr` Protobufs deserialized
-from untrusted sources), but it is **not safe against maliciously constructed
-ASTs**:
+Evaluating arbitrary or unchecked ASTs (for example, parse-only ASTs or
+`ParsedExpr`/`CheckedExpr` Protobufs deserialized from untrusted sources) is
+only reactively hardened: memory corruption bugs (such as out-of-bounds access
+or use-after-free) reachable on unchecked ASTs with default `RuntimeOptions`
+are prioritized for fixing, but the runtime is **not safe against maliciously
+constructed ASTs** in general:
 
 *   **Optimization invariants:** `cel::CreateOptimizedRuntimeBuilder` (and
     `cel::RuntimeOptions::enable_comprehension_list_append` /
@@ -191,63 +233,79 @@ ASTs**:
 *   **Comprehension vulnerability check:**
     `cel::EnableComprehensionVulnerabiltyCheck` provides partial
     defense-in-depth for custom or hand-written comprehension ASTs, but it is
-    opt-in, non-exhaustive, and not intended for deeply nested ASTs.
-*   **Unbounded AST shapes:** Externally deserialized ASTs bypass parser depth
-    and node limits; deeply nested arbitrary ASTs may cause stack overflow
-    during C++ object destruction or excessive resource usage during planning.
+    opt-in, non-exhaustive, and is not safe for deeply nested ASTs.
+*   **Unbounded AST shapes and type maps:** Externally deserialized ASTs bypass
+    parser depth and node limits. Deeply nested arbitrary ASTs can cause stack
+    overflow during C++ `Expr` destruction or excessive resource usage during
+    planning, and deeply nested `Type` messages in `CheckedExpr::type_map` can
+    cause stack recursion during `CreateAstFromCheckedExpr`
+    (`ConvertProtoTypeToNative`).
 
 Applications that must accept serialized ASTs from untrusted sources should
 recompile from CEL source text instead, or validate and sandbox evaluation.
 
-### CEL Policies (Trusted / Semi-Trusted Authors)
-
-The CEL Policy compiler (`policy/`) composes multiple CEL expressions and
-variables into a single program. While individual expressions are parsed and
-type-checked, policy YAML parsing and multi-rule composition are not hardened
-against adversarial policy authors.
-
 ### Canonical CEL Extensions
 
 The canonical CEL extensions (such as `lists`, `strings`, `regex`, `sets`,
-`bindings`, `encoders`, `math`, `protos`, `optional`, and
+`bindings`, `encoders`, `math`, `network`, `protos`, `optional`, and
 `two-var-comprehensions`) offer more complex functions and macros than the
 standard library, making them inherently more expensive to evaluate and more
 susceptible to resource exhaustion. Enable only the extensions and versions
-needed, and apply extension-specific limits and AST validation for untrusted
+needed, and apply runtime extension limits and AST validation for untrusted
 expressions:
 
-*   **Lists (`cel::extensions::ListsCompilerLibrary`):** Lower
-    `ListsExtensionOptions::max_range_size` from its default of `1000000` (for
-    example, to `100`) to prevent `lists.range(n)` from allocating large lists,
-    and bound input list sizes before operations such as `flatten`, `distinct`,
-    `sort`, and `sortBy`.
-*   **Strings (`cel::extensions::StringsCompilerLibrary`):** Configure
-    `StringsExtensionOptions::max_precision` (default `1000`) for `format()`,
-    and bound input sizes for `replace`, `split`, and `join` to limit memory
-    amplification.
-*   **Regex (`cel::extensions::RegexExtCompilerLibrary`):** Set
-    `RuntimeOptions::regex_max_program_size` to a non-zero value and validate
-    static patterns with `RegexValidator`. Be aware that `regex.replace` (with
-    capture-group backreferences) and `regex.extractAll` can amplify output size
-    relative to the input string.
+*   **Lists (`cel::extensions::RegisterListsFunctions` /
+    `ListsCompilerLibrary`):** Lower `ListsExtensionOptions::max_range_size`
+    from its default of `1000000` (for example, to `100`) when calling
+    `RegisterListsFunctions` to prevent `lists.range(n)` from allocating large
+    lists, and bound input list sizes and nesting depth before operations such
+    as `flatten` (which recurses on nested lists), `distinct` (O(n^2) on
+    unhashable or heterogeneous lists), `sort`, and `sortBy`.
+*   **Strings (`cel::extensions::RegisterStringsFunctions` /
+    `StringsCompilerLibrary`):** Configure
+    `StringsExtensionOptions::max_precision` (default `1000`, clamped to
+    `[0, 1000]`) when calling `RegisterStringsFunctions` for `format()`, and
+    bound input sizes and collection nesting depth for `format` (which recurses
+    on nested lists/maps), `replace`, `split`, and `join` to limit memory
+    amplification and stack depth.
+*   **Regex (`cel::extensions::RegisterRegexExtensionFunctions` /
+    `RegexExtCompilerLibrary`):** Set `RuntimeOptions::regex_max_program_size`
+    to a non-zero value and optionally validate static literal pattern syntax
+    with `cel::extensions::RegexExtValidator()` (and `cel::MatchesValidator()`
+    for standard `matches()`). Note that these validators check RE2 syntax only,
+    and `regex.replace` (with capture-group backreferences) and
+    `regex.extractAll` can amplify output size relative to the input string.
 *   **Bindings (`cel::extensions::BindingsCompilerLibrary`):** Chained
     `cel.bind` expressions combined with concatenation (`+`) can produce
     exponential string or list growth in linear AST size (for example, repeated
-    doubling). Use `BindNestingLimitValidator` (and `AstDepthValidator`) to
-    restrict nesting when exposing `cel.bind` to untrusted expressions.
+    doubling). Use `cel::BindNestingLimitValidator` (and
+    `cel::AstDepthValidator`) to restrict nesting when exposing `cel.bind` to
+    untrusted expressions.
 *   **Sets and Two-Variable Comprehensions (`sets`, `two-var-comprehensions`):**
     Bound input collection sizes (set operations can be quadratic in list
     length) and keep `comprehension_max_iterations` and
-    `ComprehensionNestingLimitValidator` enabled.
+    `cel::ComprehensionNestingLimitValidator` enabled.
+
+### AST Optimizers (`optimizer/`)
+
+Standalone AST transformation and normalization utilities under `optimizer/`
+(such as DNF normalization and AST mutation helpers) should only be used with
+trusted ASTs. Configured optimizer limits bound pipeline output rather than
+protecting against maliciously constructed ASTs, and these utilities are not
+hardened against adversarial AST inputs or combinatorial expansion (such as DNF
+blowup).
 
 --------------------------------------------------------------------------------
 
 ## Outside of Threat Model (Best-Effort Hardened)
 
-### YAML Environment and Policy Parsing
+### YAML Environment Parsing and CEL Policies (`env/`, `policy/`)
 
-Parsing CEL environment configurations (`cel::EnvConfigFromYaml`) and CEL
-policies (`cel::YamlPolicyParser`) assumes trusted (or vetted, semi-trusted)
+Parsing CEL environment configurations (`cel::EnvConfigFromYaml`) and parsing or
+compiling CEL policies (`cel::YamlPolicyParser`, `cel::CompilePolicy`) assume
+trusted (or vetted, semi-trusted) authors. While individual rule expressions in
+a policy are parsed and type-checked by the standard compiler pipeline, YAML
+parsing and multi-rule policy composition are not hardened against adversarial
 authors:
 
 *   **Underlying parser:** `cel-cpp` delegates YAML parsing to `yaml-cpp`, a
@@ -267,6 +325,10 @@ authors:
     configurations authored for `cel-go` or `cel-java` should set
     `EnvConfigFromYamlOptions::strict = true` (or inspect `warnings`) to avoid
     silently ignoring safety limits.
+*   **Policy composition depth:** Multi-rule policies can produce deeply nested
+    composed ASTs; callers serializing composed policy ASTs to Protobuf should
+    configure `cel::CompilePolicyOptions::unnesting_height_limit` (default `0`,
+    disabled).
 
 ### Untrusted Declarations and Protobuf Descriptors
 
@@ -299,7 +361,7 @@ results, or runtime outcomes. For example, options such as
 `enable_empty_wrapper_null_unboxing`, `enable_cross_numeric_comparisons`,
 `enable_timestamp_duration_overflow_errors`, `use_json_field_names`, or
 differing standard library and extension versions intentionally change
-evaluation semantics.
+compilation or evaluation semantics.
 
 This risk also applies to stored `CheckedExpr` ASTs. Compiling an expression
 once avoids parser and type-checker skew, but evaluating the same stored AST
@@ -368,17 +430,17 @@ vulnerabilities when they stem from:
 
 *   **Unconfigured optional limits:** For example, leaving
     `RuntimeOptions::regex_max_program_size = 0` (unbounded), leaving
-    `ListsExtensionOptions::max_range_size` at its high default, disabling
-    `comprehension_max_iterations`, or omitting
-    `ComprehensionNestingLimitValidator`, `BindNestingLimitValidator`, or
-    `AstDepthValidator` when evaluating untrusted expressions.
-*   **Unbounded input or output growth:** Combining large `Activation` inputs
-    with string concatenation (`+`), list concatenation (`+`), `cel.bind`
-    chaining, or nested comprehensions without application-level input-size
-    bounds or AST validators.
+    `ListsExtensionOptions::max_range_size` at its high default when registering
+    `RegisterListsFunctions`, disabling `comprehension_max_iterations`, or
+    omitting `ComprehensionNestingLimitValidator`, `BindNestingLimitValidator`,
+    or `AstDepthValidator` when evaluating untrusted expressions.
+*   **Unbounded input or output growth:** Combining large or deeply nested
+    `Activation` inputs with string concatenation (`+`), list concatenation
+    (`+`), `cel.bind` chaining, or nested comprehensions without
+    application-level input-size/nesting bounds or AST validators.
 *   **Expensive custom functions or environments:** Custom functions,
     overloads, or extensions registered by the host application.
 
 For latency- or memory-sensitive multi-tenant services evaluating untrusted
 expressions, always combine `cel-cpp`'s parser, checker, runtime, and extension
-limits with AST validators and application-level input-size caps.
+limits with AST validators and application-level input-size and nesting caps.
