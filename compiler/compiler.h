@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_CEL_CPP_COMPILER_COMPILER_INTERFACE_H_
-#define THIRD_PARTY_CEL_CPP_COMPILER_COMPILER_INTERFACE_H_
+#ifndef THIRD_PARTY_CEL_CPP_COMPILER_COMPILER_H_
+#define THIRD_PARTY_CEL_CPP_COMPILER_COMPILER_H_
 
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -32,6 +33,7 @@
 #include "parser/parser_interface.h"
 #include "validator/validator.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
 
 namespace cel {
 
@@ -102,41 +104,62 @@ struct CompilerOptions {
   bool adapt_parser_errors = false;
 };
 
-// Interface for CEL CompilerBuilder objects.
+// Builder for CEL Compiler objects.
 //
-// Builder implementations do not provide any synchronization themselves,
-// but create thread-compatible Compiler instances.
-class CompilerBuilder {
+// Builders do not provide any synchronization themselves, but create
+// thread-compatible Compiler instances.
+class CompilerBuilder final {
  public:
-  virtual ~CompilerBuilder() = default;
+  CompilerBuilder(const CompilerBuilder&) = delete;
+  CompilerBuilder& operator=(const CompilerBuilder&) = delete;
+  CompilerBuilder(CompilerBuilder&&) = default;
+  CompilerBuilder& operator=(CompilerBuilder&&) = default;
+  ~CompilerBuilder() = default;
 
-  virtual absl::Status AddLibrary(CompilerLibrary library) = 0;
-  virtual absl::Status AddLibrarySubset(CompilerLibrarySubset subset) = 0;
+  absl::Status AddLibrary(CompilerLibrary library);
+  absl::Status AddLibrarySubset(CompilerLibrarySubset subset);
 
-  virtual TypeCheckerBuilder& GetCheckerBuilder() = 0;
-  virtual ParserBuilder& GetParserBuilder() = 0;
-  virtual Validator& GetValidator() = 0;
+  TypeCheckerBuilder& GetCheckerBuilder() { return *type_checker_builder_; }
+  ParserBuilder& GetParserBuilder() { return *parser_builder_; }
+  Validator& GetValidator() { return validator_; }
 
-  virtual absl::StatusOr<std::unique_ptr<Compiler>> Build() = 0;
+  absl::StatusOr<std::unique_ptr<Compiler>> Build();
+
+ private:
+  friend class Compiler;
+  friend absl::StatusOr<std::unique_ptr<CompilerBuilder>> NewCompilerBuilder(
+      std::shared_ptr<const google::protobuf::DescriptorPool> descriptor_pool,
+      CompilerOptions options);
+
+  CompilerBuilder(std::unique_ptr<TypeCheckerBuilder> type_checker_builder,
+                  std::unique_ptr<ParserBuilder> parser_builder,
+                  Validator validator, CompilerOptions options);
+
+  std::unique_ptr<TypeCheckerBuilder> type_checker_builder_;
+  std::unique_ptr<ParserBuilder> parser_builder_;
+  Validator validator_;
+  CompilerOptions options_;
+
+  absl::flat_hash_set<std::string> library_ids_;
+  absl::flat_hash_set<std::string> subsets_;
 };
 
-// Interface for CEL Compiler objects.
-//
-// For CEL, compilation is the process of bundling the parse and type-check
-// passes.
+// Compiles CEL expressions by bundling parsing, type checking, and validation.
 //
 // Compiler instances should be thread-compatible.
-class Compiler {
+class Compiler final {
  public:
-  virtual ~Compiler() = default;
+  Compiler(const Compiler&) = delete;
+  Compiler& operator=(const Compiler&) = delete;
+  Compiler(Compiler&&) = default;
+  Compiler& operator=(Compiler&&) = default;
+  ~Compiler() = default;
 
   absl::StatusOr<ValidationResult> Compile(
-      const Source& source, google::protobuf::Arena* absl_nullable arena) const {
-    return CompileImpl(source, arena);
-  }
+      const Source& source, google::protobuf::Arena* absl_nullable arena) const;
 
   absl::StatusOr<ValidationResult> Compile(const Source& source) const {
-    return CompileImpl(source, nullptr);
+    return Compile(source, nullptr);
   }
 
   absl::StatusOr<ValidationResult> Compile(
@@ -153,13 +176,13 @@ class Compiler {
   }
 
   // Accessor for the underlying type checker.
-  virtual const TypeChecker& GetTypeChecker() const = 0;
+  const TypeChecker& GetTypeChecker() const { return *type_checker_; }
 
   // Accessor for the underlying parser.
-  virtual const Parser& GetParser() const = 0;
+  const Parser& GetParser() const { return *parser_; }
 
   // Accessor for the underlying validator.
-  virtual const Validator& GetValidator() const = 0;
+  const Validator& GetValidator() const { return validator_; }
 
   // Returns a builder initialized with the configuration of this compiler.
   //
@@ -168,28 +191,21 @@ class Compiler {
   //
   // The returned builder does not share state with the compiler and may be
   // modified independently.
-  virtual std::unique_ptr<CompilerBuilder> ToBuilder() const = 0;
+  std::unique_ptr<CompilerBuilder> ToBuilder() const;
 
- protected:
-  virtual absl::StatusOr<ValidationResult> CompileImpl(
-      const Source& source, google::protobuf::Arena* absl_nullable arena) const = 0;
+ private:
+  friend class CompilerBuilder;
+
+  Compiler(std::unique_ptr<TypeChecker> type_checker,
+           std::unique_ptr<Parser> parser, Validator validator,
+           CompilerOptions options);
+
+  std::unique_ptr<TypeChecker> type_checker_;
+  std::unique_ptr<Parser> parser_;
+  Validator validator_;
+  CompilerOptions options_;
 };
-
-inline absl::StatusOr<ValidationResult> Compiler::Compile(
-    absl::string_view source, absl::string_view description,
-    google::protobuf::Arena* absl_nullable arena) const {
-  absl::StatusOr<std::unique_ptr<Source>> source_obj =
-      GetParser().PrepareSource(source, description);
-  if (!source_obj.ok()) {
-    return source_obj.status();
-  }
-  absl::StatusOr<ValidationResult> result = CompileImpl(**source_obj, arena);
-  if (result.ok()) {
-    result->SetSource(std::move(*source_obj));
-  }
-  return result;
-}
 
 }  // namespace cel
 
-#endif  // THIRD_PARTY_CEL_CPP_COMPILER_COMPILER_INTERFACE_H_
+#endif  // THIRD_PARTY_CEL_CPP_COMPILER_COMPILER_H_
