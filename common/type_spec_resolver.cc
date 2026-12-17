@@ -227,9 +227,15 @@ absl::StatusOr<Type> ConvertTypeSpecToType(
   }
 
   if (type_spec.has_type()) {
+    if (!type_spec.type().is_specified()) {
+      return Type(TypeType());
+    }
     CEL_ASSIGN_OR_RETURN(
         auto contained_type,
         ConvertTypeSpecToType(type_spec.type(), type_introspectors, arena));
+    if (contained_type.IsDyn()) {
+      return Type(TypeType());
+    }
     return Type(TypeType(arena, contained_type));
   }
 
@@ -343,8 +349,12 @@ absl::StatusOr<TypeSpec> ConvertTypeToTypeSpec(const Type& type) {
           AbstractType(std::string(opaque_type.name()), std::move(params)));
     }
     case TypeKind::kType: {
-      CEL_ASSIGN_OR_RETURN(auto nested_type,
-                           ConvertTypeToTypeSpec(type.GetType().GetType()));
+      TypeType type_type = type.GetType();
+      TypeParameters params = type_type.GetParameters();
+      if (params.empty() || params[0].IsDyn()) {
+        return TypeSpec(std::unique_ptr<TypeSpec>());
+      }
+      CEL_ASSIGN_OR_RETURN(auto nested_type, ConvertTypeToTypeSpec(params[0]));
       return TypeSpec(std::make_unique<TypeSpec>(std::move(nested_type)));
     }
     case TypeKind::kError:

@@ -200,6 +200,23 @@ std::vector<TypeSignatureTestCase> GetTypeSignatureTestCases() {
           .expected_signature = "type<int>",
       },
       {
+          .type = TypeSpec(std::unique_ptr<TypeSpec>()),
+          .expected_signature = "type",
+      },
+      {
+          .type = TypeSpec(std::make_unique<TypeSpec>()),
+          .expected_signature = "type",
+      },
+      {
+          .type = TypeSpec(std::make_unique<TypeSpec>(DynTypeSpec())),
+          .expected_signature = "type",
+      },
+      {
+          .type = TypeSpec(std::make_unique<TypeSpec>(
+              TypeSpec(std::unique_ptr<TypeSpec>()))),
+          .expected_signature = "type<type>",
+      },
+      {
           .type = TypeSpec(WellKnownTypeSpec::kAny),
           .expected_signature = "any",
       },
@@ -429,9 +446,14 @@ std::vector<OverloadSignatureTestCase> GetOverloadSignatureTestCases() {
       },
       {
           .function_name = "inspect",
-          .args = {TypeSpec(
-              std::make_unique<TypeSpec>(PrimitiveType::kString))},
+          .args = {
+              TypeSpec(std::make_unique<TypeSpec>(PrimitiveType::kString))},
           .expected_signature = "inspect(type<string>)",
+      },
+      {
+          .function_name = "inspect",
+          .args = {TypeSpec(std::unique_ptr<TypeSpec>())},
+          .expected_signature = "inspect(type)",
       },
       {
           .function_name = R"(h.(e),l<l>\o)",
@@ -580,6 +602,30 @@ TEST(ParseSignatureTest, ProtoParsing) {
   EXPECT_THAT(ParseTypeSpec("optional_type<int>"),
               IsOkAndHolds(TypeSpec(AbstractType(
                   "optional_type", {TypeSpec(PrimitiveType::kInt64)}))));
+
+  EXPECT_THAT(ParseTypeSpec("type"),
+              IsOkAndHolds(TypeSpec(std::unique_ptr<TypeSpec>())));
+  EXPECT_THAT(ParseTypeSpec("type<dyn>"),
+              IsOkAndHolds(TypeSpec(std::unique_ptr<TypeSpec>())));
+  EXPECT_THAT(ParseTypeSpec("type<google.protobuf.Value>"),
+              IsOkAndHolds(TypeSpec(std::unique_ptr<TypeSpec>())));
+  EXPECT_THAT(ParseTypeSpec("type<type<dyn>>"),
+              IsOkAndHolds(TypeSpec(std::make_unique<TypeSpec>(
+                  TypeSpec(std::unique_ptr<TypeSpec>())))));
+  EXPECT_THAT(MakeTypeSpecSignature(TypeSpec(std::make_unique<TypeSpec>(
+                  TypeSpec(std::make_unique<TypeSpec>(DynTypeSpec()))))),
+              IsOkAndHolds("type<type>"));
+
+  ASSERT_OK_AND_ASSIGN(auto bare_type, ParseType("type", GetTestArena(),
+                                                 *GetTestingDescriptorPool()));
+  EXPECT_TRUE(bare_type.IsType());
+  EXPECT_TRUE(bare_type.GetType().GetParameters().empty());
+
+  ASSERT_OK_AND_ASSIGN(auto dyn_type, ParseType("type<dyn>", GetTestArena(),
+                                                *GetTestingDescriptorPool()));
+  EXPECT_TRUE(dyn_type.IsType());
+  EXPECT_TRUE(dyn_type.GetType().GetParameters().empty());
+  EXPECT_EQ(bare_type, dyn_type);
 
   // Legal whitespace handling tests
   ASSERT_OK_AND_ASSIGN(auto ws_type1,
@@ -740,6 +786,98 @@ TEST(ParseSignatureTest, ParsingErrors) {
       ParseType("int<int>", GetTestArena(), *GetTestingDescriptorPool()),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("cannot have type parameters")));
+
+  // Backslashes in type names must be rejected rather than unescaped.
+  EXPECT_THAT(ParseTypeSpec(R"(\int)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec(R"(ma\p<int,string>)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec(R"(google\.protobuf\.Timestamp)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseFunctionSignature(R"(a\b.c())"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+
+  // Whitespace inside identifiers and missing commas must be rejected.
+  EXPECT_THAT(ParseTypeSpec("int bool"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("map<string int>"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("google. protobuf.Timestamp"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseFunctionSignature("hello(int string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+
+  // Invalid type identifiers.
+  EXPECT_THAT(ParseTypeSpec(".foo"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("foo."),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("a..b"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("1type"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("foo.1bar"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("int-type"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+
+  // Invalid type parameter names.
+  EXPECT_THAT(ParseTypeSpec("~1"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseTypeSpec("~ T"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseTypeSpec("~a b"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseTypeSpec(R"(~abc\ )"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseFunctionSignature(R"(f(~abc\ ))"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+
+  // Invalid whitespace and paren structure in overload signatures.
+  EXPECT_THAT(ParseFunctionSignature("string .contains(string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("string. contains(string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("string . contains(string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("hello world()"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature(R"(hello\ ())"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature(R"(string.hello\ ())"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("foo()bar()"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(
+      MakeOverloadSignature("hello world", std::vector<TypeSpec>{}, false),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Invalid function signature")));
 }
 
 TEST(ParseSignatureTest, MessageTypeWithParamsError) {
@@ -871,9 +1009,33 @@ TEST_P(ParseSignatureShorthandDepthTest, RejectsExceedingMaxDepth) {
 
 INSTANTIATE_TEST_SUITE_P(ParseSignatureShorthandDepthTest,
                          ParseSignatureShorthandDepthTest,
-                         Values("list", "map", "type", "function",
+                         Values("list", "map", "function",
                                 "google.protobuf.ListValue",
                                 "google.protobuf.Struct"));
+
+TEST(ParseSignatureTest, BareTypeAndTypeDynNestingDepth) {
+  std::string ok_bare = WrapList("type", 127);
+  ASSERT_OK_AND_ASSIGN(TypeSpec bare_spec, ParseTypeSpec(ok_bare));
+  ASSERT_OK_AND_ASSIGN(std::string bare_roundtrip,
+                       MakeTypeSpecSignature(bare_spec));
+  EXPECT_EQ(bare_roundtrip, ok_bare);
+  EXPECT_THAT(ParseTypeSpec(bare_roundtrip), IsOk());
+
+  EXPECT_THAT(ParseTypeSpec(WrapList("type", 128)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
+
+  std::string ok_type_dyn = WrapList("type<dyn>", 126);
+  ASSERT_OK_AND_ASSIGN(TypeSpec type_dyn_spec, ParseTypeSpec(ok_type_dyn));
+  ASSERT_OK_AND_ASSIGN(std::string type_dyn_roundtrip,
+                       MakeTypeSpecSignature(type_dyn_spec));
+  EXPECT_EQ(type_dyn_roundtrip, WrapList("type", 126));
+  EXPECT_THAT(ParseTypeSpec(type_dyn_roundtrip), IsOk());
+
+  EXPECT_THAT(ParseTypeSpec(WrapList("type<dyn>", 127)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("nesting depth exceeds maximum")));
+}
 
 }  // namespace
 }  // namespace cel
