@@ -1246,10 +1246,12 @@ absl::Status StringValue::Join(
       absl::optional<Value> element,
       iterator->Next1(descriptor_pool, message_factory, arena));
   if (element) {
-    if (auto string_element = element->AsString(); string_element) {
+    if (auto string_element = element->AsString(); string_element.has_value()) {
       string_element->AppendToString(&joined);
+    } else if (element->Is<ErrorValue>()) {
+      *result = std::move(*element);
+      return absl::OkStatus();
     } else {
-      ABSL_DCHECK(!element->Is<ErrorValue>());
       *result = ErrorValue::From(
           runtime_internal::CreateNoMatchingOverloadError("join"), arena);
       return absl::OkStatus();
@@ -1260,11 +1262,14 @@ absl::Status StringValue::Join(
       if (!element) {
         break;
       }
-      AppendToString(&joined);
-      if (auto string_element = element->AsString(); string_element) {
+      if (auto string_element = element->AsString();
+          string_element.has_value()) {
+        AppendToString(&joined);
         string_element->AppendToString(&joined);
+      } else if (element->Is<ErrorValue>()) {
+        *result = std::move(*element);
+        return absl::OkStatus();
       } else {
-        ABSL_DCHECK(!element->Is<ErrorValue>());
         *result = ErrorValue::From(
             runtime_internal::CreateNoMatchingOverloadError("join"), arena);
         return absl::OkStatus();

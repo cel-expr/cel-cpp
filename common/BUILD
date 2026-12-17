@@ -873,6 +873,7 @@ cc_test(
         "@com_google_protobuf//:protobuf",
         "@com_google_protobuf//:struct_cc_proto",
         "@com_google_protobuf//:type_cc_proto",
+        "@com_google_protobuf//:wrappers_cc_proto",
         "@com_google_protobuf//src/google/protobuf/io",
     ],
 )

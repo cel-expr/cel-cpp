@@ -20,9 +20,12 @@
 #include <vector>
 
 #include "cel/expr/syntax.pb.h"
+#include "google/protobuf/wrappers.pb.h"
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/string_view.h"
+#include "cel/expr/conformance/proto3/test_all_types.pb.h"
 #include "checker/standard_library.h"
 #include "checker/type_check_issue.h"
 #include "checker/type_checker_builder.h"
@@ -37,6 +40,7 @@
 #include "extensions/protobuf/runtime_adapter.h"
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
+#include "internal/testing_message_factory.h"
 #include "parser/options.h"
 #include "parser/parser.h"
 #include "runtime/activation.h"
@@ -469,6 +473,83 @@ CreateStringsExtensionVersionParams() {
 INSTANTIATE_TEST_SUITE_P(StringsExtensionVersionTest,
                          StringsExtensionVersionTest,
                          ValuesIn(CreateStringsExtensionVersionParams()));
+
+TEST(StringsExtTest, JoinRepeatedAnyUnpackError) {
+  ASSERT_OK_AND_ASSIGN(
+      auto compiler_builder,
+      NewCompilerBuilder(internal::GetTestingDescriptorPool()));
+  ASSERT_THAT(compiler_builder->AddLibrary(StandardCompilerLibrary()), IsOk());
+  ASSERT_THAT(compiler_builder->AddLibrary(StringsCompilerLibrary()), IsOk());
+  ASSERT_THAT(
+      compiler_builder->GetCheckerBuilder().AddVariable(MakeVariableDecl(
+          "msg",
+          MessageType(
+              cel::expr::conformance::proto3::TestAllTypes::descriptor()))),
+      IsOk());
+  ASSERT_OK_AND_ASSIGN(auto compiler, std::move(*compiler_builder).Build());
+
+  RuntimeOptions opts;
+  ASSERT_OK_AND_ASSIGN(
+      auto runtime_builder,
+      CreateStandardRuntimeBuilder(internal::GetTestingDescriptorPool(), opts));
+  ASSERT_THAT(
+      RegisterStringsFunctions(runtime_builder.function_registry(), opts),
+      IsOk());
+  ASSERT_OK_AND_ASSIGN(auto runtime, std::move(runtime_builder).Build());
+
+  for (const absl::string_view expr :
+       {"msg.repeated_any.join()", "msg.repeated_any.join(',')"}) {
+    ASSERT_OK_AND_ASSIGN(ValidationResult result, compiler->Compile(expr));
+    ASSERT_TRUE(result.IsValid());
+    ASSERT_OK_AND_ASSIGN(auto ast, result.ReleaseAst());
+    ASSERT_OK_AND_ASSIGN(auto program, runtime->CreateProgram(std::move(ast)));
+
+    // First element fails to unpack.
+    {
+      cel::expr::conformance::proto3::TestAllTypes msg;
+      msg.add_repeated_any()->set_type_url(
+          "type.googleapis.com/example.UnknownType");
+      google::protobuf::Arena arena;
+      cel::Activation activation;
+      Value msg_val =
+          Value::WrapMessage(&msg, internal::GetTestingDescriptorPool(),
+                             internal::GetTestingMessageFactory(), &arena);
+      activation.InsertOrAssignValue("msg", std::move(msg_val));
+
+      ASSERT_OK_AND_ASSIGN(auto value, program->Evaluate(&arena, activation));
+      ASSERT_TRUE(value.Is<ErrorValue>());
+      if (value.Is<ErrorValue>()) {
+        EXPECT_THAT(value.GetError().ToStatus(),
+                    StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("unable to find descriptor")));
+      }
+    }
+
+    // Second element fails to unpack after a valid packed string.
+    {
+      cel::expr::conformance::proto3::TestAllTypes msg;
+      google::protobuf::StringValue packed_string;
+      packed_string.set_value("hello");
+      ASSERT_TRUE(msg.add_repeated_any()->PackFrom(packed_string));
+      msg.add_repeated_any()->set_type_url(
+          "type.googleapis.com/example.UnknownType");
+      google::protobuf::Arena arena;
+      cel::Activation activation;
+      Value msg_val =
+          Value::WrapMessage(&msg, internal::GetTestingDescriptorPool(),
+                             internal::GetTestingMessageFactory(), &arena);
+      activation.InsertOrAssignValue("msg", std::move(msg_val));
+
+      ASSERT_OK_AND_ASSIGN(auto value, program->Evaluate(&arena, activation));
+      ASSERT_TRUE(value.Is<ErrorValue>());
+      if (value.Is<ErrorValue>()) {
+        EXPECT_THAT(value.GetError().ToStatus(),
+                    StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("unable to find descriptor")));
+      }
+    }
+  }
+}
 
 }  // namespace
 }  // namespace cel::extensions

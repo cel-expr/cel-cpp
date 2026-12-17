@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "google/protobuf/wrappers.pb.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -26,6 +27,7 @@
 #include "absl/strings/cord_test_helpers.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
+#include "cel/expr/conformance/proto3/test_all_types.pb.h"
 #include "common/native_type.h"
 #include "common/value.h"
 #include "common/value_testing.h"
@@ -38,8 +40,11 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::cel::expr::conformance::proto3::TestAllTypes;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::Optional;
 
 using StringValueTest = common_internal::ValueTest<>;
@@ -553,6 +558,52 @@ TEST_F(StringValueTest, Join) {
                              arena(), &result),
               IsOk());
   EXPECT_THAT(result, ErrorValueIs(CreateNoMatchingOverloadError("join")));
+}
+
+TEST_F(StringValueTest, JoinRepeatedAnyUnpackError) {
+  using ::cel::test::ErrorValueIs;
+
+  StringValue separator = StringValue::WrapUnsafe(",");
+  const auto* repeated_any_field =
+      TestAllTypes::descriptor()->FindFieldByName("repeated_any");
+  ASSERT_NE(repeated_any_field, nullptr);
+
+  {
+    TestAllTypes message;
+    message.add_repeated_any()->set_type_url(
+        "type.googleapis.com/example.UnknownType");
+    Value list =
+        ParsedRepeatedFieldValue(&message, repeated_any_field, arena());
+    ASSERT_TRUE(list.IsList());
+
+    Value result;
+    ASSERT_THAT(separator.Join(list.GetList(), descriptor_pool(),
+                               message_factory(), arena(), &result),
+                IsOk());
+    EXPECT_THAT(result,
+                ErrorValueIs(StatusIs(absl::StatusCode::kInvalidArgument,
+                                      HasSubstr("unable to find descriptor"))));
+  }
+
+  {
+    TestAllTypes message;
+    google::protobuf::StringValue packed_string;
+    packed_string.set_value("hello");
+    ASSERT_TRUE(message.add_repeated_any()->PackFrom(packed_string));
+    message.add_repeated_any()->set_type_url(
+        "type.googleapis.com/example.UnknownType");
+    Value list =
+        ParsedRepeatedFieldValue(&message, repeated_any_field, arena());
+    ASSERT_TRUE(list.IsList());
+
+    Value result;
+    ASSERT_THAT(separator.Join(list.GetList(), descriptor_pool(),
+                               message_factory(), arena(), &result),
+                IsOk());
+    EXPECT_THAT(result,
+                ErrorValueIs(StatusIs(absl::StatusCode::kInvalidArgument,
+                                      HasSubstr("unable to find descriptor"))));
+  }
 }
 
 TEST_F(StringValueTest, Reverse) {

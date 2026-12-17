@@ -644,6 +644,7 @@ cc_test(
         "//extensions/protobuf:runtime_adapter",
         "//internal:testing",
         "//internal:testing_descriptor_pool",
+        "//internal:testing_message_factory",
         "//parser",
         "//parser:options",
         "//runtime",
@@ -652,11 +653,14 @@ cc_test(
         "//runtime:runtime_options",
         "//runtime:standard_runtime_builder_factory",
         "//testutil:baseline_tests",
+        "@cel_conformance//proto/cel/expr/conformance/proto3:test_all_types_cc_proto",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
         "@com_google_protobuf//:protobuf",
+        "@com_google_protobuf//:wrappers_cc_proto",
     ],
 )
 
