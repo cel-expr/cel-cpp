@@ -46,10 +46,6 @@
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 #include "google/protobuf/message.h"
 
-// TODO(uncreated-issue/82): Improve test coverage for struct value builder
-
-// TODO(uncreated-issue/76): improve test coverage for JSON/Any
-
 namespace cel::common_internal {
 
 namespace {

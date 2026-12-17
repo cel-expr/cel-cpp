@@ -63,8 +63,6 @@
 #include "google/protobuf/message.h"
 #include "google/protobuf/message_lite.h"
 
-// TODO(uncreated-issue/76): improve coverage for JSON/Any handling
-
 namespace cel {
 
 namespace {

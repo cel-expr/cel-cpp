@@ -32,6 +32,8 @@
 #include "eval/public/structs/proto_message_type_adapter.h"
 #include "internal/testing.h"
 #include "runtime/runtime_options.h"
+#include "google/protobuf/descriptor.h"
+#include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 
 namespace cel {
 namespace {
@@ -624,6 +626,128 @@ TEST_F(LegacyStructValueTest, ToLegacyValueParsedJsonMap) {
       common_internal::UnsafeLegacyValue(val, /*stable=*/false, arena());
   ASSERT_TRUE(unsafe_cel_val.IsMap());
   EXPECT_EQ(unsafe_cel_val.MapOrDie()->size(), 1);
+}
+
+TEST_F(LegacyStructValueTest, LegacyListValueJsonAndSerializeTo) {
+  google::protobuf::ListValue list_proto;
+  list_proto.add_values()->set_string_value("item1");
+  list_proto.add_values()->set_number_value(42);
+
+  Value val = ParsedJsonListValue(&list_proto, arena());
+  interop_internal::WrapLegacyFieldAccessResult(arena(), &val);
+  auto legacy_list = common_internal::AsLegacyListValue(val);
+  ASSERT_TRUE(legacy_list.has_value());
+
+  google::protobuf::Value json_value;
+  ASSERT_THAT(legacy_list->ConvertToJson(descriptor_pool(), message_factory(),
+                                         &json_value),
+              IsOk());
+  EXPECT_EQ(json_value.list_value().values_size(), 2);
+  EXPECT_EQ(json_value.list_value().values(0).string_value(), "item1");
+  EXPECT_EQ(json_value.list_value().values(1).number_value(), 42);
+
+  google::protobuf::ListValue json_array;
+  ASSERT_THAT(legacy_list->ConvertToJsonArray(descriptor_pool(),
+                                              message_factory(), &json_array),
+              IsOk());
+  EXPECT_EQ(json_array.values_size(), 2);
+
+  std::string serialized;
+  google::protobuf::io::StringOutputStream out(&serialized);
+  ASSERT_THAT(
+      legacy_list->SerializeTo(descriptor_pool(), message_factory(), &out),
+      IsOk());
+  google::protobuf::ListValue parsed;
+  ASSERT_TRUE(parsed.ParseFromString(serialized));
+  EXPECT_EQ(parsed.values_size(), 2);
+
+  // Missing google.protobuf.ListValue descriptor in an empty pool fails
+  // cleanly.
+  google::protobuf::DescriptorPool empty_pool;
+  std::string empty_serialized;
+  google::protobuf::io::StringOutputStream empty_out(&empty_serialized);
+  EXPECT_THAT(
+      legacy_list->SerializeTo(&empty_pool, message_factory(), &empty_out),
+      StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_F(LegacyStructValueTest, LegacyMapValueJsonAndSerializeTo) {
+  TestAllTypes message;
+  (*message.mutable_map_string_string())["k1"] = "v1";
+
+  const auto* field_desc =
+      message.GetDescriptor()->FindFieldByName("map_string_string");
+  Value val = ParsedMapFieldValue(&message, field_desc, arena());
+  interop_internal::WrapLegacyFieldAccessResult(arena(), &val);
+  auto legacy_map = common_internal::AsLegacyMapValue(val);
+  ASSERT_TRUE(legacy_map.has_value());
+
+  google::protobuf::Value json_value;
+  ASSERT_THAT(legacy_map->ConvertToJson(descriptor_pool(), message_factory(),
+                                        &json_value),
+              IsOk());
+  EXPECT_EQ(json_value.struct_value().fields().at("k1").string_value(), "v1");
+
+  google::protobuf::Struct json_struct;
+  ASSERT_THAT(legacy_map->ConvertToJsonObject(descriptor_pool(),
+                                              message_factory(), &json_struct),
+              IsOk());
+  EXPECT_EQ(json_struct.fields().at("k1").string_value(), "v1");
+
+  std::string serialized;
+  google::protobuf::io::StringOutputStream out(&serialized);
+  ASSERT_THAT(
+      legacy_map->SerializeTo(descriptor_pool(), message_factory(), &out),
+      IsOk());
+  google::protobuf::Struct parsed;
+  ASSERT_TRUE(parsed.ParseFromString(serialized));
+  EXPECT_EQ(parsed.fields().at("k1").string_value(), "v1");
+
+  google::protobuf::DescriptorPool empty_pool;
+  std::string empty_serialized;
+  google::protobuf::io::StringOutputStream empty_out(&empty_serialized);
+  EXPECT_THAT(
+      legacy_map->SerializeTo(&empty_pool, message_factory(), &empty_out),
+      StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_F(LegacyStructValueTest, LegacyStructValueJsonAndSerializeTo) {
+  TestAllTypes message;
+  message.set_single_int32(7);
+  message.mutable_single_any()->PackFrom(google::protobuf::Struct());
+
+  common_internal::LegacyStructValue struct_value(
+      &message, &google::api::expr::runtime::GetGenericProtoTypeInfoInstance());
+
+  google::protobuf::Value json_value;
+  ASSERT_THAT(struct_value.ConvertToJson(descriptor_pool(), message_factory(),
+                                         &json_value),
+              IsOk());
+  EXPECT_EQ(json_value.struct_value().fields().at("singleInt32").number_value(),
+            7);
+
+  google::protobuf::Struct json_struct;
+  ASSERT_THAT(struct_value.ConvertToJsonObject(descriptor_pool(),
+                                               message_factory(), &json_struct),
+              IsOk());
+  EXPECT_EQ(json_struct.fields().at("singleInt32").number_value(), 7);
+
+  std::string serialized;
+  google::protobuf::io::StringOutputStream out(&serialized);
+  ASSERT_THAT(
+      struct_value.SerializeTo(descriptor_pool(), message_factory(), &out),
+      IsOk());
+  TestAllTypes reparsed;
+  ASSERT_TRUE(reparsed.ParseFromString(serialized));
+  EXPECT_EQ(reparsed.single_int32(), 7);
+}
+
+TEST_F(LegacyStructValueTest,
+       ToLegacyValueUnsupportedTypeReturnsInvalidArgument) {
+  EXPECT_THAT(interop_internal::ToLegacyValue(arena(), OptionalValue()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(LegacyValue(arena(), OptionalValue()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
