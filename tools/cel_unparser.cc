@@ -15,6 +15,7 @@
 #include "tools/cel_unparser.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -78,6 +79,24 @@ std::string FormatField(absl::string_view field) {
     return absl::StrCat(kBackQuote, field, kBackQuote);
   }
   return std::string(field);
+}
+
+// Formats a double constant as a CEL floating-point literal.
+//
+// absl::StrAppend formats doubles with six significant digits, so a finite
+// value with an exact integer value is emitted without a decimal point or an
+// exponent (e.g. 1.0 becomes "1"). A numeric literal with neither is lexed as
+// NUM_INT rather than NUM_FLOAT, so the result would re-parse as an int64
+// constant. Append a ".0" in that case to keep the literal a double.
+//
+// Non-finite values have no CEL literal; they are emitted as before.
+std::string FormatDoubleLiteral(double value) {
+  std::string formatted = absl::StrCat(value);
+  if (std::isfinite(value) &&
+      formatted.find_first_of(".eE") == std::string::npos) {
+    formatted.append(".0");
+  }
+  return formatted;
 }
 
 class Unparser {
@@ -200,7 +219,7 @@ absl::Status Unparser::VisitConst(const Constant& expr) {
       Print(expr.bool_value() ? "true" : "false");
       break;
     case Constant::kDoubleValue:
-      Print(expr.double_value());
+      Print(FormatDoubleLiteral(expr.double_value()));
       break;
     case Constant::kNullValue:
       Print("null");
