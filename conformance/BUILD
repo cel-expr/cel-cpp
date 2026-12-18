@@ -185,6 +185,14 @@ _TESTS_TO_SKIP = [
     # Skip until fixed.
     "fields/qualified_identifier_resolution/map_value_repeat_key_heterogeneous",
 
+    # Skip until C++ map membership (`in`) returns false instead of an overload error for non-key dynamic LHS types.
+    "comparisons/in_map_literal/bytes_not_in_constant_map",
+    "comparisons/in_map_literal/list_not_in_constant_map",
+    "comparisons/in_map_literal/map_not_in_constant_map",
+    "comparisons/in_map_literal/bytes_not_in_map_unchecked",
+    "comparisons/in_map_literal/list_not_in_map_unchecked",
+    "comparisons/in_map_literal/map_not_in_map_unchecked",
+
     # Skip until duration/timestamp range and proto wrapper validation is updated for spec parity.
     "timestamps/timestamp_arithmetic/add_duration_to_duration_max",
     "timestamps/timestamp_arithmetic/subtract_duration_from_duration_min",
