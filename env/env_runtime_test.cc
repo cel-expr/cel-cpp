@@ -148,7 +148,7 @@ std::vector<TestCase> GetEnvRuntimeTestCases() {
       TestCase{
           .config_yaml = R"yaml(
                 stdlib:
-                  disable: true
+                  disabled: true
               )yaml",
           .expr = "1 + 2 == 3",
           .expected_to_fail = true,
@@ -156,7 +156,7 @@ std::vector<TestCase> GetEnvRuntimeTestCases() {
       TestCase{
           .config_yaml = R"yaml(
                 stdlib:
-                  disable: true
+                  disabled: true
                 extensions:
                 - name: "encoders"
               )yaml",

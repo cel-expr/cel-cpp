@@ -214,7 +214,7 @@ constexpr absl::string_view kContainerFields[] = {"name", "abbreviations",
 constexpr absl::string_view kAliasFields[] = {"alias", "qualified_name"};
 constexpr absl::string_view kExtensionFields[] = {"name", "version"};
 constexpr absl::string_view kStandardLibraryFields[] = {
-    "disabled",       "disable",           "disable_macros",   "include_macros",
+    "disabled",       "disable_macros",    "include_macros",
     "exclude_macros", "include_functions", "exclude_functions"};
 constexpr absl::string_view kFunctionSelectorFields[] = {"name", "overloads"};
 constexpr absl::string_view kOverloadSelectorFields[] = {"id"};
@@ -512,7 +512,6 @@ absl::Status ParseStandardLibraryConfig(Config& config, absl::string_view yaml,
   reporter.Check(standard_library, "stdlib", kStandardLibraryFields);
   Config::StandardLibraryConfig standard_library_config;
 
-  // `disabled` is the key used by the other CEL implementations.
   const YAML::Node disabled = standard_library["disabled"];
   if (disabled.IsDefined()) {
     if (!disabled.IsScalar()) {
@@ -520,23 +519,6 @@ absl::Status ParseStandardLibraryConfig(Config& config, absl::string_view yaml,
     }
     CEL_ASSIGN_OR_RETURN(standard_library_config.disable,
                          GetBool(yaml, "disabled", disabled));
-  }
-
-  // TODO(b/585595756): `disable` is accepted temporarily so that existing
-  // configs keep working. Remove once they use `disabled`.
-  const YAML::Node legacy_disable = standard_library["disable"];
-  if (legacy_disable.IsDefined()) {
-    if (!legacy_disable.IsScalar()) {
-      return YamlError(yaml, legacy_disable, "Node 'disable' is not a boolean");
-    }
-    CEL_ASSIGN_OR_RETURN(bool legacy_value,
-                         GetBool(yaml, "disable", legacy_disable));
-    if (disabled.IsDefined() &&
-        legacy_value != standard_library_config.disable) {
-      return YamlError(yaml, legacy_disable,
-                       "Nodes 'disabled' and 'disable' have different values");
-    }
-    standard_library_config.disable = legacy_value;
   }
 
   const YAML::Node disable_macros = standard_library["disable_macros"];

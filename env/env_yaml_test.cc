@@ -180,25 +180,6 @@ TEST(EnvYamlTest, LegacyExtensionVersionOptions) {
             "    version: 2");
 }
 
-TEST(EnvYamlTest, ParseStdlibConfig_LegacyDisable) {
-  ASSERT_OK_AND_ASSIGN(Config config, EnvConfigFromYaml(R"yaml(
-                    stdlib:
-                      disable: true
-                  )yaml"));
-
-  EXPECT_TRUE(config.GetStandardLibraryConfig().disable);
-}
-
-TEST(EnvYamlTest, ParseStdlibConfig_DisabledAndLegacyDisableAgree) {
-  ASSERT_OK_AND_ASSIGN(Config config, EnvConfigFromYaml(R"yaml(
-                    stdlib:
-                      disabled: true
-                      disable: true
-                  )yaml"));
-
-  EXPECT_TRUE(config.GetStandardLibraryConfig().disable);
-}
-
 TEST(EnvYamlTest, ParseStdlibConfig_ExclusionStyle) {
   ASSERT_OK_AND_ASSIGN(Config config, EnvConfigFromYaml(R"yaml(
                     stdlib:
@@ -1285,31 +1266,11 @@ INSTANTIATE_TEST_SUITE_P(
         ParseTestCase{
             .yaml = R"yaml(
               stdlib:
-                disable: "error"
-            )yaml",
-            .expected_error = "3:26: Node 'disable' is not a boolean\n"
-                              "|                disable: \"error\"\n"
-                              "|                         ^",
-        },
-        ParseTestCase{
-            .yaml = R"yaml(
-              stdlib:
                 disabled: "error"
             )yaml",
             .expected_error = "3:27: Node 'disabled' is not a boolean\n"
                               "|                disabled: \"error\"\n"
                               "|                          ^",
-        },
-        ParseTestCase{
-            .yaml = R"yaml(
-              stdlib:
-                disabled: true
-                disable: false
-            )yaml",
-            .expected_error =
-                "4:26: Nodes 'disabled' and 'disable' have different values\n"
-                "|                disable: false\n"
-                "|                         ^",
         },
         ParseTestCase{
             .yaml = R"yaml(
@@ -2542,7 +2503,7 @@ TEST(EnvYamlTest, NoWarningsWhenAllFieldsAreHandled) {
   EXPECT_THAT(EnvConfigFromYaml("name: test\n"
                                 "description: a description\n"
                                 "stdlib:\n"
-                                "  disable: true\n",
+                                "  disabled: true\n",
                                 {.warnings = &warnings}),
               IsOk());
   EXPECT_THAT(warnings, IsEmpty());
@@ -2604,6 +2565,8 @@ INSTANTIATE_TEST_SUITE_P(
          "5:7: Unknown field 'name' in alias"},
         {"extensions:\n  - name: math\n    versions: 1\n",
          "3:5: Unknown field 'versions' in extension"},
+        {"stdlib:\n  disable: true\n",
+         "2:3: Unknown field 'disable' in stdlib"},
         {"stdlib:\n  disable_macro: true\n",
          "2:3: Unknown field 'disable_macro' in stdlib"},
         {"stdlib:\n  exclude_functions:\n    - name: matches\n"
@@ -2641,7 +2604,7 @@ TEST(EnvYamlTest, StrictAcceptsSupportedFields) {
   }
   EXPECT_THAT(EnvConfigFromYaml("description: a description\n"
                                 "stdlib:\n"
-                                "  disable: true\n",
+                                "  disabled: true\n",
                                 {.strict = true}),
               IsOk());
 }
