@@ -16,7 +16,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 
 namespace cel_codelab {
 namespace {

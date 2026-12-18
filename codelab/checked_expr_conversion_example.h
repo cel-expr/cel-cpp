@@ -19,9 +19,9 @@
 
 #include "cel/expr/checked.pb.h"
 #include "absl/status/statusor.h"
-#include "common/ast.h"
-#include "common/ast_proto.h"
-#include "internal/status_macros.h"
+#include "cel-cpp/common/ast.h"
+#include "cel-cpp/common/ast_proto.h"
+#include "cel-cpp/internal/status_macros.h"
 
 namespace cel_codelab {
 
@@ -35,7 +35,7 @@ namespace cel_codelab {
 //
 // However, when working with external services or storage layers that persist
 // or transmit serialized protobuf ASTs (`cel::expr::CheckedExpr`),
-// conversion functions in `common/ast_proto.h` can be used
+// conversion functions in `cel-cpp/common/ast_proto.h` can be used
 // to move between `cel::Ast` and `cel::expr::CheckedExpr`.
 
 // Example: Convert a runtime `cel::Ast` to a `cel::expr::CheckedExpr`

@@ -17,7 +17,7 @@
 #include <sstream>
 #include <string>
 
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 
 namespace cel {
 namespace {

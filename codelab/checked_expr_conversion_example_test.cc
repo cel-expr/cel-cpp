@@ -19,12 +19,12 @@
 
 #include "cel/expr/checked.pb.h"
 #include "absl/status/status_matchers.h"
-#include "checker/validation_result.h"
-#include "common/ast.h"
-#include "compiler/compiler.h"
-#include "compiler/compiler_factory.h"
-#include "compiler/standard_library.h"
-#include "internal/testing.h"
+#include "cel-cpp/checker/validation_result.h"
+#include "cel-cpp/common/ast.h"
+#include "cel-cpp/compiler/compiler.h"
+#include "cel-cpp/compiler/compiler_factory.h"
+#include "cel-cpp/compiler/standard_library.h"
+#include "cel-cpp/internal/testing.h"
 #include "google/protobuf/descriptor.h"
 
 namespace cel_codelab {

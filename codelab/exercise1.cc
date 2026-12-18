@@ -22,19 +22,19 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "checker/validation_result.h"  // IWYU pragma: keep, needed for codelab solution
-#include "common/ast.h"  // IWYU pragma: keep
-#include "common/minimal_descriptor_pool.h"  // IWYU pragma: keep
-#include "common/value.h"
-#include "compiler/compiler.h"          // IWYU pragma: keep
-#include "compiler/compiler_factory.h"  // IWYU pragma: keep
-#include "compiler/standard_library.h"  // IWYU pragma: keep
-#include "internal/status_macros.h"     // IWYU pragma: keep
-#include "runtime/activation.h"
-#include "runtime/runtime.h"          // IWYU pragma: keep
-#include "runtime/runtime_builder.h"  // IWYU pragma: keep
-#include "runtime/runtime_options.h"  // IWYU pragma: keep
-#include "runtime/standard_runtime_builder_factory.h"  // IWYU pragma: keep
+#include "cel-cpp/checker/validation_result.h"  // IWYU pragma: keep, needed for codelab solution
+#include "cel-cpp/common/ast.h"  // IWYU pragma: keep
+#include "cel-cpp/common/minimal_descriptor_pool.h"  // IWYU pragma: keep
+#include "cel-cpp/common/value.h"
+#include "cel-cpp/compiler/compiler.h"          // IWYU pragma: keep
+#include "cel-cpp/compiler/compiler_factory.h"  // IWYU pragma: keep
+#include "cel-cpp/compiler/standard_library.h"  // IWYU pragma: keep
+#include "cel-cpp/internal/status_macros.h"     // IWYU pragma: keep
+#include "cel-cpp/runtime/activation.h"
+#include "cel-cpp/runtime/runtime.h"          // IWYU pragma: keep
+#include "cel-cpp/runtime/runtime_builder.h"  // IWYU pragma: keep
+#include "cel-cpp/runtime/runtime_options.h"  // IWYU pragma: keep
+#include "cel-cpp/runtime/standard_runtime_builder_factory.h"  // IWYU pragma: keep
 #include "google/protobuf/arena.h"
 
 namespace cel_codelab {
