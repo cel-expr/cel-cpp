@@ -38,7 +38,7 @@ class MockValueProducer : public CelValueProducer {
 class ConstCelFunction : public CelFunction {
  public:
   explicit ConstCelFunction(absl::string_view name)
-      : CelFunction({std::string(name), false, {}}) {}
+      : CelFunction({name, false, {}}) {}
   explicit ConstCelFunction(const CelFunctionDescriptor& desc)
       : CelFunction(desc) {}
 

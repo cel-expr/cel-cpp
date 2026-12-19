@@ -54,7 +54,7 @@ enum class FunctionResponse { kUnknown, kTrue, kFalse };
 
 CelFunctionDescriptor CreateDescriptor(
     absl::string_view name, CelValue::Type type = CelValue::Type::kString) {
-  return CelFunctionDescriptor(std::string(name), false, {type});
+  return CelFunctionDescriptor(name, false, {type});
 }
 
 class FunctionImpl : public CelFunction {

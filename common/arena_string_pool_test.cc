@@ -43,7 +43,7 @@ TEST(ArenaStringPool, InternStringView) {
 TEST(ArenaStringPool, InternStringSmall) {
   google::protobuf::Arena arena;
   auto string_pool = NewArenaStringPool(&arena);
-  auto expected = string_pool->InternString(std::string("Hello World!"));
+  auto expected = string_pool->InternString("Hello World!");
   auto got = string_pool->InternString("Hello World!");
   EXPECT_EQ(expected.data(), got.data());
 }
@@ -52,7 +52,7 @@ TEST(ArenaStringPool, InternStringLarge) {
   google::protobuf::Arena arena;
   auto string_pool = NewArenaStringPool(&arena);
   auto expected = string_pool->InternString(
-      std::string("This string is larger than std::string itself!"));
+      "This string is larger than std::string itself!");
   auto got = string_pool->InternString(
       "This string is larger than std::string itself!");
   EXPECT_EQ(expected.data(), got.data());

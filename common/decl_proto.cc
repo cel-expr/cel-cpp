@@ -38,7 +38,7 @@ absl::StatusOr<VariableDecl> VariableDeclFromProto(
     google::protobuf::Arena* absl_nonnull arena) {
   CEL_ASSIGN_OR_RETURN(Type type,
                        TypeFromProto(variable.type(), descriptor_pool, arena));
-  return cel::MakeVariableDecl(std::string(name), type);
+  return cel::MakeVariableDecl(name, type);
 }
 
 absl::StatusOr<FunctionDecl> FunctionDeclFromProto(
