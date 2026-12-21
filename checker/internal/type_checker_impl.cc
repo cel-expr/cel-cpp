@@ -619,6 +619,7 @@ class ResolveVisitor : public AstVisitorBase {
   absl::flat_hash_map<const Expr*, std::vector<std::string>>
       maybe_namespaced_functions_;
   const Expr* block_init_list_ = nullptr;
+  size_t next_block_index_ = 0;
   // Select operations that need to be resolved outside of the traversal.
   // These are handled separately to disambiguate between namespaces and field
   // accesses
@@ -1539,19 +1540,13 @@ void ResolveVisitor::HandleBlockIndex(const Expr* expr) {
   ABSL_DCHECK(block_init_list_ != nullptr);
   ABSL_DCHECK(block_init_list_->has_list_expr());
   const auto& elements = block_init_list_->list_expr().elements();
-  int index = -1;
-  for (size_t i = 0; i < elements.size(); ++i) {
-    if (&elements[i].expr() == expr) {
-      index = i;
-      break;
-    }
-  }
-  if (index < 0) {
+  if (next_block_index_ >= elements.size() ||
+      &elements[next_block_index_].expr() != expr) {
     status_.Update(absl::InternalError(
         "could not resolve expression as a cel.@block subexpression"));
     return;
   }
-  std::string var_name = absl::StrCat("@index", index);
+  std::string var_name = absl::StrCat("@index", next_block_index_++);
 
   // Block is typically manually assembled from logically separate
   // expressions so fix the type instead of inferring any remaining free type
