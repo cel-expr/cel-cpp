@@ -1971,6 +1971,21 @@ std::vector<FunctionConfigTestCase> GetFunctionConfigTestCases() {
                             "'(collection(double))'",
           .type_configs = {MakeCollectionTypeConfig()},
       },
+      FunctionConfigTestCase{
+          .function_config = {
+              .name = "contains",
+              .description = "Adds an overload to a standard function.",
+              .overload_configs = {
+                  {
+                      .overload_id = "contains_bytes",
+                      .is_member_function = true,
+                      .parameters = {{.name = "bytes"}, {.name = "bytes"}},
+                      .return_type = {.name = "bool"},
+                  },
+              },
+          },
+          .expr = "b'abc'.contains(b'b') && 'abc'.contains('b')",
+      },
   }};
 }
 
