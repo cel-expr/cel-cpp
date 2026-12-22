@@ -14,13 +14,17 @@
  * limitations under the License.
  */
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "cel/expr/syntax.pb.h"
 #include "google/protobuf/field_mask.pb.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "base/ast.h"
 #include "common/source.h"
@@ -49,6 +53,8 @@
 #include "runtime/runtime_options.h"
 #include "testutil/test_macros.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
+#include "google/protobuf/message.h"
 #include "google/protobuf/text_format.h"
 
 namespace google::api::expr::runtime {
@@ -56,10 +62,16 @@ namespace google::api::expr::runtime {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::cel::runtime_internal::NewTestingRuntimeEnv;
+using ::cel::test::BoolValueIs;
+using ::cel::test::IntValueIs;
+using ::cel::test::ListValueElements;
+using ::cel::test::ListValueIs;
 using ::cel::expr::CheckedExpr;
 using ::cel::expr::ParsedExpr;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
 class CelExpressionBuilderFlatImplComprehensionsTest : public testing::Test {
@@ -747,6 +759,165 @@ TEST_F(CelExpressionBuilderFlatImplComprehensionsTest,
                                      EvaluationListener(), state));
   EXPECT_THAT(result, cel::test::BoolValueIs(true));
 }
+
+TEST_F(CelExpressionBuilderFlatImplComprehensionsTest,
+       BindEmitsLeadingClearSlotStep) {
+  std::unique_ptr<cel::ParserBuilder> parser_builder = cel::NewParserBuilder();
+  ASSERT_THAT(
+      parser_builder->AddLibrary(cel::extensions::BindingsParserLibrary()),
+      IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<cel::Parser> parser,
+                       parser_builder->Build());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<cel::Source> source,
+                       parser->PrepareSource("cel.bind(x, [a, 2], x + x)"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<cel::Ast> ast, parser->Parse(*source));
+
+  cel::RuntimeOptions options = GetRuntimeOptions();
+  std::shared_ptr<cel::runtime_internal::RuntimeEnv> env =
+      NewTestingRuntimeEnv();
+  CelExpressionBuilderFlatImpl builder(env, options);
+  ASSERT_THAT(RegisterBuiltinFunctions(builder.GetRegistry()), IsOk());
+
+  ASSERT_OK_AND_ASSIGN(
+      FlatExpression flat_expr,
+      builder.flat_expr_builder().CreateExpressionImpl(std::move(ast),
+                                                       /*issues=*/nullptr));
+  ASSERT_GE(flat_expr.subexpressions().size(), 2);
+  ExecutionPathView main_path = flat_expr.subexpressions()[0];
+  ASSERT_GE(main_path.size(), 2);
+  EXPECT_EQ(main_path.front().kind(), ExpressionStepKind::kClearSlots);
+  EXPECT_FALSE(main_path.front().comes_from_ast());
+  EXPECT_EQ(main_path.back().kind(), ExpressionStepKind::kClearSlots);
+  EXPECT_TRUE(main_path.back().comes_from_ast());
+
+  cel::Activation activation;
+  activation.InsertOrAssignValue("a", cel::IntValue(1));
+  google::protobuf::Arena arena;
+  FlatExpressionEvaluatorState state = flat_expr.MakeEvaluatorState(
+      env->descriptor_pool.get(), env->MutableMessageFactory(), &arena);
+  std::vector<int64_t> traced_ids;
+  ASSERT_OK_AND_ASSIGN(
+      cel::Value result,
+      flat_expr.EvaluateWithCallback(
+          activation, /*embedder_context=*/nullptr,
+          [&](int64_t id, const cel::Value&, const google::protobuf::DescriptorPool*,
+              google::protobuf::MessageFactory*, google::protobuf::Arena*) -> absl::Status {
+            traced_ids.push_back(id);
+            return absl::OkStatus();
+          },
+          state));
+  EXPECT_THAT(result, ListValueIs(ListValueElements(
+                          ElementsAre(IntValueIs(1), IntValueIs(2),
+                                      IntValueIs(1), IntValueIs(2)),
+                          env->descriptor_pool.get(),
+                          env->MutableMessageFactory(), &arena)));
+  EXPECT_FALSE(traced_ids.empty());
+}
+
+struct BindShortCircuitCase {
+  std::string test_name;
+  std::string expr;
+};
+
+class BindAfterShortCircuitedComprehensionTest
+    : public testing::TestWithParam<
+          std::tuple<BindShortCircuitCase, bool, bool>> {};
+
+TEST_P(BindAfterShortCircuitedComprehensionTest, EvaluatesBoundExpression) {
+  const auto& [test_case, short_circuiting, enable_subexpression_inlining] =
+      GetParam();
+  std::unique_ptr<cel::ParserBuilder> parser_builder = cel::NewParserBuilder();
+  ASSERT_THAT(
+      parser_builder->AddLibrary(cel::extensions::BindingsParserLibrary()),
+      IsOk());
+  ASSERT_THAT(parser_builder->AddLibrary(cel::test::TestMacrosParserLibrary()),
+              IsOk());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<cel::Parser> parser,
+                       parser_builder->Build());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<cel::Source> source,
+                       parser->PrepareSource(test_case.expr));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<cel::Ast> ast, parser->Parse(*source));
+
+  cel::RuntimeOptions options;
+  options.enable_comprehension_list_append = true;
+  options.short_circuiting = short_circuiting;
+  options.enable_subexpression_inlining = enable_subexpression_inlining;
+  std::shared_ptr<cel::runtime_internal::RuntimeEnv> env =
+      NewTestingRuntimeEnv();
+  CelExpressionBuilderFlatImpl builder(env, options);
+  ASSERT_THAT(RegisterBuiltinFunctions(builder.GetRegistry()), IsOk());
+
+  ASSERT_OK_AND_ASSIGN(
+      FlatExpression flat_expr,
+      builder.flat_expr_builder().CreateExpressionImpl(std::move(ast),
+                                                       /*issues=*/nullptr));
+
+  cel::Activation activation;
+  activation.InsertOrAssignValue("a", cel::IntValue(1));
+  google::protobuf::Arena arena;
+  FlatExpressionEvaluatorState state = flat_expr.MakeEvaluatorState(
+      env->descriptor_pool.get(), env->MutableMessageFactory(), &arena);
+  EXPECT_THAT(
+      flat_expr.EvaluateWithCallback(activation, /*embedder_context=*/nullptr,
+                                     EvaluationListener(), state),
+      IsOkAndHolds(BoolValueIs(true)))
+      << test_case.expr;
+  EXPECT_THAT(flat_expr.EvaluateWithCallback(
+                  activation, /*embedder_context=*/nullptr,
+                  [](int64_t, const cel::Value&, const google::protobuf::DescriptorPool*,
+                     google::protobuf::MessageFactory*, google::protobuf::Arena*) -> absl::Status {
+                    return absl::OkStatus();
+                  },
+                  state),
+              IsOkAndHolds(BoolValueIs(true)))
+      << test_case.expr;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BindAfterShortCircuitedComprehensionTests,
+    BindAfterShortCircuitedComprehensionTest,
+    testing::Combine(
+        testing::ValuesIn<BindShortCircuitCase>({
+            {"ExistsEarlyExit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? cel.bind(x, [a, 2], x + "
+             "x) == [1, 2, 1, 2] : false"},
+            {"ExistsLastItem",
+             "[[9, 8], [7]].exists(r, size(r) == 1) ? cel.bind(x, [a, 2], x + "
+             "x) == [1, 2, 1, 2] : false"},
+            {"AllEarlyExit",
+             "![[9, 8], [7]].all(r, size(r) != 2) ? cel.bind(x, [a, 2], x + "
+             "x) == [1, 2, 1, 2] : false"},
+            {"NestedBindAfterExistsEarlyExit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? cel.bind(x, [a, 2], "
+             "cel.bind(y, [a, 3], x + y)) == [1, 2, 1, 3] : false"},
+            {"BindInsideLoopAfterShortCircuit",
+             "[1, 2].map(v, [[9, 8], [7]].exists(r, size(r) == 2) ? "
+             "cel.bind(x, [v, 2], x + x) : []) == [[1, 2, 1, 2], [2, 2, 2, "
+             "2]]"},
+            {"InlinableConstantBindAfterExistsEarlyExit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? cel.bind(x, 42, x + x) "
+             "== 84 : false"},
+            {"InlinableIdentBindAfterExistsEarlyExit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? cel.bind(x, a, x + x) == "
+             "2 : false"},
+            {"BlockAfterExistsEarlyExit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? cel.block([[a, 2]], "
+             "cel.index(0) + cel.index(0)) == [1, 2, 1, 2] : false"},
+            {"BlockAfterAllEarlyExit",
+             "![[9, 8], [7]].all(r, size(r) != 2) ? cel.block([[a, 2]], "
+             "cel.index(0) + cel.index(0)) == [1, 2, 1, 2] : false"},
+        }),
+        /*short_circuiting=*/testing::Bool(),
+        /*enable_subexpression_inlining=*/testing::Bool()),
+    [](const testing::TestParamInfo<
+        BindAfterShortCircuitedComprehensionTest::ParamType>& info) {
+      return absl::StrCat(
+          std::get<0>(info.param).test_name,
+          std::get<1>(info.param) ? "ShortCircuit" : "Exhaustive",
+          std::get<2>(info.param) ? "Inlined" : "NoInline");
+    });
 
 }  // namespace
 

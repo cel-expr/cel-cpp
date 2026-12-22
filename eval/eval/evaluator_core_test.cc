@@ -15,6 +15,8 @@
 #include "common/value.h"
 #include "eval/compiler/cel_expression_builder_flat_impl.h"
 #include "eval/eval/cel_expression_flat_impl.h"
+#include "eval/eval/comprehension_slots.h"
+#include "eval/eval/comprehension_step.h"
 #include "eval/eval/create_list_step.h"
 #include "eval/eval/expression_step_logic.h"
 #include "eval/eval/function_step.h"
@@ -492,6 +494,107 @@ TEST(EvaluatorCoreTest, StepStackDelta) {
                 static_cast<int64_t>(std::numeric_limits<int16_t>::min()) - 1)
                 .StackDelta(),
             std::nullopt);
+}
+
+TEST(EvaluatorCoreTest, ComprehensionCondStep1ShortCircuitClearsIterSlot) {
+  ExecutionPath path;
+  google::protobuf::Arena arena;
+  cel::runtime_internal::RuntimeTypeProvider type_provider(
+      cel::internal::GetTestingDescriptorPool());
+
+  path.push_back(ExpressionStep::MakeConstant(cel::IntValue(1)));
+  path.push_back(ExpressionStep::MakeConstant(cel::IntValue(2)));
+  path.push_back(
+      ExpressionStep::MakeCreateSmallListStep(SmallListStepInfo{0, 2}));
+  path.push_back(ExpressionStep::MakeComprehensionInitStep(
+      /*first_slot=*/0, ComprehensionVersion::kV1));
+  auto* init_info = GetIfComprehensionInitStep(path.back());
+  ASSERT_NE(init_info, nullptr);
+  init_info->error_jump_offset = 8;
+  path.push_back(ExpressionStep::MakeConstant(cel::BoolValue(true)));
+  path.push_back(ExpressionStep::MakeComprehensionNextStep());
+  auto* next_info = GetIfComprehensionNextStep(path.back());
+  ASSERT_NE(next_info, nullptr);
+  next_info->jump_offset = 4;
+  path.push_back(ExpressionStep::MakeConstant(cel::BoolValue(false)));
+  path.push_back(ExpressionStep::MakeComprehensionCondStep());
+  auto* cond_info = GetIfComprehensionCondStep(path.back());
+  ASSERT_NE(cond_info, nullptr);
+  cond_info->jump_offset = 2;
+  path.push_back(ExpressionStep::MakeConstant(cel::BoolValue(false)));
+  path.push_back(ExpressionStep::MakeFixedJumpStep());
+  auto* jump_info = GetIfFixedJumpStep(path.back());
+  ASSERT_NE(jump_info, nullptr);
+  jump_info->set = true;
+  jump_info->offset = -5;
+  path.push_back(ExpressionStep::MakeReadSlotStep(/*slot_index=*/1));
+  path.push_back(ExpressionStep::MakeComprehensionFinishStep(/*accu_slot=*/1));
+
+  cel::RuntimeOptions options;
+  options.short_circuiting = true;
+  cel::Activation activation;
+  FlatExpressionEvaluatorState state(
+      path.size(), /*comprehension_slot_count=*/2, /*iterator_stack_size=*/1,
+      type_provider, cel::internal::GetTestingDescriptorPool(),
+      cel::internal::GetTestingMessageFactory(), &arena);
+  ExecutionFrame frame(path, activation, options, state);
+
+  ASSERT_OK_AND_ASSIGN(cel::Value result, frame.Evaluate());
+  ASSERT_TRUE(result.IsBool());
+  EXPECT_TRUE(result.GetBool().NativeValue());
+  EXPECT_FALSE(state.comprehension_slots().Get(0)->Has());
+  EXPECT_FALSE(state.comprehension_slots().Get(1)->Has());
+}
+
+TEST(EvaluatorCoreTest, ComprehensionCondStep2ShortCircuitClearsIterSlots) {
+  ExecutionPath path;
+  google::protobuf::Arena arena;
+  cel::runtime_internal::RuntimeTypeProvider type_provider(
+      cel::internal::GetTestingDescriptorPool());
+
+  path.push_back(ExpressionStep::MakeConstant(cel::IntValue(1)));
+  path.push_back(ExpressionStep::MakeConstant(cel::IntValue(2)));
+  path.push_back(
+      ExpressionStep::MakeCreateSmallListStep(SmallListStepInfo{0, 2}));
+  path.push_back(ExpressionStep::MakeComprehensionInitStep(
+      /*first_slot=*/0, ComprehensionVersion::kV2));
+  auto* init_info = GetIfComprehensionInitStep(path.back());
+  ASSERT_NE(init_info, nullptr);
+  init_info->error_jump_offset = 8;
+  path.push_back(ExpressionStep::MakeConstant(cel::BoolValue(true)));
+  path.push_back(ExpressionStep::MakeComprehensionNext2Step());
+  auto* next_info = GetIfComprehensionNextStep(path.back());
+  ASSERT_NE(next_info, nullptr);
+  next_info->jump_offset = 4;
+  path.push_back(ExpressionStep::MakeConstant(cel::BoolValue(false)));
+  path.push_back(ExpressionStep::MakeComprehensionCond2Step());
+  auto* cond_info = GetIfComprehensionCondStep(path.back());
+  ASSERT_NE(cond_info, nullptr);
+  cond_info->jump_offset = 2;
+  path.push_back(ExpressionStep::MakeConstant(cel::BoolValue(false)));
+  path.push_back(ExpressionStep::MakeFixedJumpStep());
+  auto* jump_info = GetIfFixedJumpStep(path.back());
+  ASSERT_NE(jump_info, nullptr);
+  jump_info->set = true;
+  jump_info->offset = -5;
+  path.push_back(ExpressionStep::MakeReadSlotStep(/*slot_index=*/2));
+  path.push_back(ExpressionStep::MakeComprehensionFinishStep(/*accu_slot=*/2));
+
+  cel::RuntimeOptions options;
+  options.short_circuiting = true;
+  cel::Activation activation;
+  FlatExpressionEvaluatorState state(
+      path.size(), /*comprehension_slot_count=*/3, /*iterator_stack_size=*/1,
+      type_provider, cel::internal::GetTestingDescriptorPool(),
+      cel::internal::GetTestingMessageFactory(), &arena);
+  ExecutionFrame frame(path, activation, options, state);
+
+  ASSERT_OK_AND_ASSIGN(cel::Value result, frame.Evaluate());
+  ASSERT_TRUE(result.IsBool());
+  EXPECT_TRUE(result.GetBool().NativeValue());
+  EXPECT_FALSE(state.comprehension_slots().Get(0)->Has());
+  EXPECT_FALSE(state.comprehension_slots().Get(1)->Has());
+  EXPECT_FALSE(state.comprehension_slots().Get(2)->Has());
 }
 
 }  // namespace google::api::expr::runtime

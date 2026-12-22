@@ -745,6 +745,7 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateComprehensionCondStep1(
   const bool short_circuiting = frame->options().short_circuiting;
   frame->value_stack().Pop(1);  // loop_condition
   if (!loop_condition && short_circuiting) {
+    frame->comprehension_slots().ClearSlot(entry.iter_slot);
     frame->JumpToOrAbort(step.jump_offset);
     return;
   }
@@ -796,6 +797,8 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateComprehensionCondStep2(
   const bool short_circuiting = frame->options().short_circuiting;
   frame->value_stack().Pop(1);  // loop_condition
   if (!loop_condition && short_circuiting) {
+    frame->comprehension_slots().ClearSlot(entry.iter_slot);
+    frame->comprehension_slots().ClearSlot(entry.iter2_slot);
     frame->JumpToOrAbort(step.jump_offset);
     return;
   }

@@ -210,6 +210,9 @@ TEST_P(OptionalTypesTest, Defaults) {
 
   google::protobuf::Arena arena;
   Activation activation;
+  activation.InsertOrAssignValue("a", IntValue(1));
+  activation.InsertOrAssignValue("opt",
+                                 OptionalValue::Of(IntValue(10), &arena));
 
   ASSERT_OK_AND_ASSIGN(Value result, program->Evaluate(&arena, activation));
 
@@ -421,6 +424,49 @@ TEST(OptionalTypesTest, CreateStruct_KeyTypeConversionError) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("type conversion error")));
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    OptionalMacroImplicitBindAfterShortCircuitTests, OptionalTypesTest,
+    testing::Combine(
+        testing::ValuesIn(std::vector<EvaluateResultTestCase>{
+            {"optMap_ident_target_after_exists_early_exit",
+             "[9, 8, 7].exists(r, r == 9) ? opt.optMap(x, x + x) : "
+             "optional.none()",
+             OptionalValueIs(IntValueIs(20))},
+            {"optMap_ident_target_after_all_early_exit",
+             "![9, 8, 7].all(r, r != 9) ? opt.optMap(x, x + x) : "
+             "optional.none()",
+             OptionalValueIs(IntValueIs(20))},
+            {"optMap_complex_target_after_exists_early_exit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? "
+             "optional.of([a, 2]).optMap(x, x + x) == optional.of([1, 2, 1, "
+             "2]) : false",
+             BoolValueIs(true)},
+            {"optMap_complex_target_after_all_early_exit",
+             "![[9, 8], [7]].all(r, size(r) != 2) ? "
+             "optional.of([a, 2]).optMap(x, x + x) == optional.of([1, 2, 1, "
+             "2]) : false",
+             BoolValueIs(true)},
+            {"optFlatMap_ident_target_after_exists_early_exit",
+             "[9, 8, 7].exists(r, r == 9) ? "
+             "opt.optFlatMap(x, optional.of(x + x)) : optional.none()",
+             OptionalValueIs(IntValueIs(20))},
+            {"optFlatMap_ident_target_after_all_early_exit",
+             "![9, 8, 7].all(r, r != 9) ? "
+             "opt.optFlatMap(x, optional.of(x + x)) : optional.none()",
+             OptionalValueIs(IntValueIs(20))},
+            {"optFlatMap_complex_target_after_exists_early_exit",
+             "[[9, 8], [7]].exists(r, size(r) == 2) ? "
+             "optional.of([a, 2]).optFlatMap(x, optional.of(x + x)) == "
+             "optional.of([1, 2, 1, 2]) : false",
+             BoolValueIs(true)},
+            {"optFlatMap_complex_target_after_all_early_exit",
+             "![[9, 8], [7]].all(r, size(r) != 2) ? "
+             "optional.of([a, 2]).optFlatMap(x, optional.of(x + x)) == "
+             "optional.of([1, 2, 1, 2]) : false",
+             BoolValueIs(true)},
+        }),
+        /*enable_short_circuiting=*/testing::Bool()));
 
 }  // namespace
 }  // namespace cel::extensions

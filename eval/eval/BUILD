@@ -480,6 +480,7 @@ cc_test(
     ],
     deps = [
         ":cel_expression_flat_impl",
+        ":comprehension_slots",
         ":evaluator_core",
         ":expression_step_logic",
         "//base:data",

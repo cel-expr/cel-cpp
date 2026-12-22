@@ -488,6 +488,28 @@ INSTANTIATE_TEST_SUITE_P(
                 .expression =
                     R"cel(['one', 'two'].transformMapEntry(k, v, {k + 1: 'is ' + v}) == {1: 'is one', 2: 'is two'})cel",
             },
+            // Two-variable short-circuit followed by cel.bind / optional
+            // macros.
+            {
+                .expression =
+                    R"cel(([[9, 8], [7]].exists(i, r, size(r) == 2) ? cel.bind(x, [1, 2], cel.bind(y, [3, 4], x + y)) : []) == [1, 2, 3, 4])cel",
+            },
+            {
+                .expression =
+                    R"cel((![[9, 8], [7]].all(i, r, size(r) != 2) ? cel.bind(x, [1, 2], cel.bind(y, [3, 4], x + y)) : []) == [1, 2, 3, 4])cel",
+            },
+            {
+                .expression =
+                    R"cel(({'a': [9, 8], 'b': [7, 6]}.exists(k, v, size(v) == 2) ? cel.bind(x, [1, 2], cel.bind(y, [3, 4], x + y)) : []) == [1, 2, 3, 4])cel",
+            },
+            {
+                .expression =
+                    R"cel(([[9, 8], [7]].exists(i, r, size(r) == 2) ? optional.of([1, 2]).optMap(x, x + x) : optional.none()) == optional.of([1, 2, 1, 2]))cel",
+            },
+            {
+                .expression =
+                    R"cel((![[9, 8], [7]].all(i, r, size(r) != 2) ? optional.of([1, 2]).optFlatMap(x, optional.of(x + x)) : optional.none()) == optional.of([1, 2, 1, 2]))cel",
+            },
         }),
         ::testing::ValuesIn<TestOptions>({
             {
