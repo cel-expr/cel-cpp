@@ -26,7 +26,6 @@
 #include <vector>
 
 #include "google/protobuf/any.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "absl/log/absl_check.h"
 #include "absl/strings/str_cat.h"

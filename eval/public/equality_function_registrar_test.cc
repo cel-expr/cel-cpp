@@ -25,7 +25,6 @@
 
 #include "cel/expr/syntax.pb.h"
 #include "google/protobuf/any.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -48,6 +47,7 @@
 #include "eval/public/structs/cel_proto_wrapper.h"
 #include "eval/public/structs/trivial_legacy_type_info.h"
 #include "eval/public/testing/matchers.h"
+#include "eval/testutil/test_extensions.pb.h"
 #include "eval/testutil/test_message.pb.h"  // IWYU pragma: keep
 #include "internal/benchmark.h"
 #include "internal/status_macros.h"
@@ -65,7 +65,6 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::cel::expr::ParsedExpr;
-using ::google::rpc::context::AttributeContext;
 using ::testing::_;
 using ::testing::Combine;
 using ::testing::HasSubstr;
@@ -612,7 +611,7 @@ TEST(RegisterEqualityFunctionsTest, InequalDefined) {
 
 TEST_P(EqualityFunctionTest, SmokeTest) {
   EqualityTestCase test_case = std::get<0>(GetParam());
-  google::protobuf::LinkMessageReflection<AttributeContext>();
+  google::protobuf::LinkMessageReflection<TestExtensions>();
 
   ASSERT_THAT(RegisterEqualityFunctions(&registry(), options_), IsOk());
   ASSERT_OK_AND_ASSIGN(auto result,
@@ -847,7 +846,7 @@ INSTANTIATE_TEST_SUITE_P(
                  false},
                 // Differently typed messages inequal.
                 {"google.api.expr.runtime.TestMessage{} == "
-                 "google.rpc.context.AttributeContext{}",
+                 "google.api.expr.runtime.TestExtensions{}",
                  false},
             }),
             // heterogeneous equality enabled

@@ -23,7 +23,6 @@
 
 #include "cel/expr/syntax.pb.h"
 #include "google/protobuf/struct.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/btree_map.h"
@@ -46,6 +45,7 @@
 #include "compiler/compiler_factory.h"
 #include "compiler/standard_library.h"
 #include "eval/tests/request_context.pb.h"
+#include "eval/testutil/test_message.pb.h"
 #include "extensions/comprehensions_v2_functions.h"
 #include "extensions/comprehensions_v2_macros.h"
 #include "extensions/protobuf/runtime_adapter.h"
@@ -80,7 +80,7 @@ using ::cel::expr::SourceInfo;
 using ::google::api::expr::parser::EnrichedParse;
 using ::google::api::expr::parser::Parse;
 using ::google::api::expr::runtime::RequestContext;
-using ::google::rpc::context::AttributeContext;
+using ::google::api::expr::runtime::TestMessage;
 using ::testing::UnorderedElementsAre;
 
 RuntimeOptions GetOptions() {
@@ -908,14 +908,14 @@ void BM_ProtoStructAccess(benchmark::State& state) {
       NewCompilerBuilder(google::protobuf::DescriptorPool::generated_pool()));
   ASSERT_THAT(builder->AddLibrary(StandardCompilerLibrary()), IsOk());
   ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(MakeVariableDecl(
-                  "request",
-                  cel::MessageType(AttributeContext::Request::descriptor()))),
+                  "request", cel::MessageType(TestMessage::descriptor()))),
               IsOk());
   ASSERT_OK_AND_ASSIGN(auto compiler, builder->Build());
 
   ASSERT_OK_AND_ASSIGN(ValidationResult validation_result,
                        compiler->Compile(R"cel(
-      has(request.auth.claims.iss) && request.auth.claims.iss == 'accounts.google.com'
+      has(request.message_value.struct_value.iss) &&
+      request.message_value.struct_value.iss == 'accounts.google.com'
    )cel"));
   ASSERT_TRUE(validation_result.IsValid());
   ASSERT_OK_AND_ASSIGN(auto ast, validation_result.ReleaseAst());
@@ -925,10 +925,11 @@ void BM_ProtoStructAccess(benchmark::State& state) {
   google::protobuf::Arena arena;
   Activation activation;
 
-  AttributeContext::Request request;
-  auto* auth = request.mutable_auth();
-  (*auth->mutable_claims()->mutable_fields())["iss"].set_string_value(
-      "accounts.google.com");
+  TestMessage request;
+  (*request.mutable_message_value()
+        ->mutable_struct_value()
+        ->mutable_fields())["iss"]
+      .set_string_value("accounts.google.com");
   activation.InsertOrAssignValue("request", WrapMessageOrDie(request, &arena));
 
   for (auto _ : state) {
@@ -951,14 +952,13 @@ void BM_ProtoListAccess(benchmark::State& state) {
       NewCompilerBuilder(google::protobuf::DescriptorPool::generated_pool()));
   ASSERT_THAT(builder->AddLibrary(StandardCompilerLibrary()), IsOk());
   ASSERT_THAT(builder->GetCheckerBuilder().AddVariable(MakeVariableDecl(
-                  "request",
-                  cel::MessageType(AttributeContext::Request::descriptor()))),
+                  "request", cel::MessageType(TestMessage::descriptor()))),
               IsOk());
   ASSERT_OK_AND_ASSIGN(auto compiler, builder->Build());
 
   ASSERT_OK_AND_ASSIGN(ValidationResult validation_result,
                        compiler->Compile(R"cel(
-      "//.../accessLevels/MY_LEVEL_4" in request.auth.access_levels
+      "//.../accessLevels/MY_LEVEL_4" in request.message_value.string_list
    )cel"));
   ASSERT_TRUE(validation_result.IsValid());
   ASSERT_OK_AND_ASSIGN(auto ast, validation_result.ReleaseAst());
@@ -968,13 +968,13 @@ void BM_ProtoListAccess(benchmark::State& state) {
   google::protobuf::Arena arena;
   Activation activation;
 
-  AttributeContext::Request request;
-  auto* auth = request.mutable_auth();
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_0");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_1");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_2");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_3");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_4");
+  TestMessage request;
+  auto* nested = request.mutable_message_value();
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_0");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_1");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_2");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_3");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_4");
   activation.InsertOrAssignValue("request", WrapMessageOrDie(request, &arena));
 
   for (auto _ : state) {

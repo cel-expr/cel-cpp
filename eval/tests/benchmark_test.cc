@@ -6,7 +6,6 @@
 
 #include "cel/expr/syntax.pb.h"
 #include "google/protobuf/struct.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "absl/base/attributes.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -31,6 +30,7 @@
 #include "eval/public/containers/container_backed_map_impl.h"
 #include "eval/public/structs/cel_proto_wrapper.h"
 #include "eval/tests/request_context.pb.h"
+#include "eval/testutil/test_message.pb.h"
 #include "internal/status_macros.h"
 #include "internal/testing.h"
 #include "parser/parser.h"
@@ -52,7 +52,6 @@ using ::absl_testing::IsOk;
 using ::cel::expr::Expr;
 using ::cel::expr::ParsedExpr;
 using ::cel::expr::SourceInfo;
-using ::google::rpc::context::AttributeContext;
 
 InterpreterOptions GetOptions(google::protobuf::Arena& arena) {
   InterpreterOptions options;
@@ -823,13 +822,13 @@ void BM_ProtoStructAccess(benchmark::State& state) {
               IsOk());
   ASSERT_THAT(
       compiler_builder->GetCheckerBuilder().AddVariable(cel::MakeVariableDecl(
-          "request",
-          cel::MessageType(AttributeContext::Request::descriptor()))),
+          "request", cel::MessageType(TestMessage::descriptor()))),
       IsOk());
   ASSERT_OK_AND_ASSIGN(auto compiler, compiler_builder->Build());
 
   ASSERT_OK_AND_ASSIGN(auto validation_result, compiler->Compile(R"cel(
-      has(request.auth.claims.iss) && request.auth.claims.iss == 'accounts.google.com'
+      has(request.message_value.struct_value.iss) &&
+      request.message_value.struct_value.iss == 'accounts.google.com'
    )cel"));
   ASSERT_TRUE(validation_result.IsValid());
   ASSERT_OK_AND_ASSIGN(auto ast, validation_result.ReleaseAst());
@@ -845,10 +844,11 @@ void BM_ProtoStructAccess(benchmark::State& state) {
   ASSERT_OK_AND_ASSIGN(auto cel_expr, builder->CreateExpression(&checked_expr));
 
   Activation activation;
-  AttributeContext::Request request;
-  auto* auth = request.mutable_auth();
-  (*auth->mutable_claims()->mutable_fields())["iss"].set_string_value(
-      "accounts.google.com");
+  TestMessage request;
+  (*request.mutable_message_value()
+        ->mutable_struct_value()
+        ->mutable_fields())["iss"]
+      .set_string_value("accounts.google.com");
   activation.InsertValue("request",
                          CelProtoWrapper::CreateMessage(&request, &arena));
 
@@ -871,13 +871,12 @@ void BM_ProtoListAccess(benchmark::State& state) {
               IsOk());
   ASSERT_THAT(
       compiler_builder->GetCheckerBuilder().AddVariable(cel::MakeVariableDecl(
-          "request",
-          cel::MessageType(AttributeContext::Request::descriptor()))),
+          "request", cel::MessageType(TestMessage::descriptor()))),
       IsOk());
   ASSERT_OK_AND_ASSIGN(auto compiler, compiler_builder->Build());
 
   ASSERT_OK_AND_ASSIGN(auto validation_result, compiler->Compile(R"cel(
-      "//.../accessLevels/MY_LEVEL_4" in request.auth.access_levels
+      "//.../accessLevels/MY_LEVEL_4" in request.message_value.string_list
    )cel"));
   ASSERT_TRUE(validation_result.IsValid());
   ASSERT_OK_AND_ASSIGN(auto ast, validation_result.ReleaseAst());
@@ -893,13 +892,13 @@ void BM_ProtoListAccess(benchmark::State& state) {
   ASSERT_OK_AND_ASSIGN(auto cel_expr, builder->CreateExpression(&checked_expr));
 
   Activation activation;
-  AttributeContext::Request request;
-  auto* auth = request.mutable_auth();
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_0");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_1");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_2");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_3");
-  auth->add_access_levels("//.../accessLevels/MY_LEVEL_4");
+  TestMessage request;
+  auto* nested = request.mutable_message_value();
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_0");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_1");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_2");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_3");
+  nested->add_string_list("//.../accessLevels/MY_LEVEL_4");
   activation.InsertValue("request",
                          CelProtoWrapper::CreateMessage(&request, &arena));
 

@@ -14,7 +14,6 @@
 #include <string>
 
 #include "cel/expr/syntax.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "absl/status/status.h"
 #include "absl/strings/substitute.h"
 #include "eval/public/activation.h"
@@ -23,6 +22,7 @@
 #include "eval/public/cel_expression.h"
 #include "eval/public/cel_value.h"
 #include "eval/tests/request_context.pb.h"
+#include "eval/testutil/test_message.pb.h"
 #include "internal/benchmark.h"
 #include "internal/testing.h"
 #include "parser/parser.h"
@@ -191,25 +191,29 @@ static void BM_AllocateMessage(benchmark::State& state) {
 BENCHMARK(BM_AllocateMessage);
 
 static void BM_AllocateLargeMessage(benchmark::State& state) {
-  // Make sure attribute context is loaded in the generated descriptor pool.
-  rpc::context::AttributeContext context;
-  static_cast<void>(context);
+  // Make sure TestMessage is loaded in the generated descriptor pool.
+  TestMessage message;
+  static_cast<void>(message);
 
   google::protobuf::Arena arena;
   std::string expr(R"(
-  google.rpc.context.AttributeContext{
-      source: google.rpc.context.AttributeContext.Peer{
-        ip: '192.168.0.1',
-        port: 1025,
-        labels: {"abc": "123", "def": "456"}
+  google.api.expr.runtime.TestMessage{
+      string_value: 'GET',
+      int64_value: 1025,
+      string_int32_map: {"abc": 123, "def": 456},
+      message_value: google.api.expr.runtime.TestMessage{
+        string_value: 'www.example.com',
+        string_list: ['192.168.0.1', 'root'],
+        string_int32_map: {"abc": 123, "def": 456}
       },
-      request: google.rpc.context.AttributeContext.Request{
-        method: 'GET',
-        path: 'root',
-        host: 'www.example.com'
-      },
-      resource: google.rpc.context.AttributeContext.Resource{
-        labels: {"abc": "123", "def": "456"},
+      string_message_map: {
+        "source": google.api.expr.runtime.TestMessage{
+          string_value: '192.168.0.1',
+          int64_value: 1025
+        },
+        "resource": google.api.expr.runtime.TestMessage{
+          string_int32_map: {"abc": 123, "def": 456}
+        }
       }
   })");
   auto builder = CreateCelExpressionBuilder();

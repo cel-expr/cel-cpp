@@ -351,7 +351,6 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-        "@com_google_googleapis//google/rpc/context:attribute_context_cc_proto",
         "@com_google_protobuf//:protobuf",
     ],
 )
@@ -395,6 +394,7 @@ cc_test(
         "//eval/public/structs:cel_proto_wrapper",
         "//eval/public/structs:trivial_legacy_type_info",
         "//eval/public/testing:matchers",
+        "//eval/testutil:test_extensions_cc_proto",
         "//eval/testutil:test_message_cc_proto",
         "//internal:benchmark",
         "//internal:status_macros",
@@ -408,7 +408,6 @@ cc_test(
         "@com_google_absl//absl/types:span",
         "@com_google_absl//absl/types:variant",
         "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-        "@com_google_googleapis//google/rpc/context:attribute_context_cc_proto",
         "@com_google_protobuf//:any_cc_proto",
         "@com_google_protobuf//:protobuf",
     ],

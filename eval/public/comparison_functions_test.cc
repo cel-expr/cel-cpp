@@ -18,7 +18,6 @@
 #include <tuple>
 
 #include "cel/expr/syntax.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -39,7 +38,6 @@ namespace google::api::expr::runtime {
 namespace {
 
 using ::cel::expr::ParsedExpr;
-using ::google::rpc::context::AttributeContext;
 using ::testing::Combine;
 using ::testing::ValuesIn;
 
@@ -93,7 +91,6 @@ class ComparisonFunctionTest
 
 TEST_P(ComparisonFunctionTest, SmokeTest) {
   ComparisonTestCase test_case = std::get<0>(GetParam());
-  google::protobuf::LinkMessageReflection<AttributeContext>();
 
   ASSERT_OK(RegisterComparisonFunctions(&registry(), options_));
   ASSERT_OK_AND_ASSIGN(auto result,

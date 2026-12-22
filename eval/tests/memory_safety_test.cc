@@ -19,7 +19,6 @@
 #include <utility>
 
 #include "cel/expr/syntax.pb.h"
-#include "google/rpc/context/attribute_context.pb.h"
 #include "absl/status/status.h"
 #include "absl/strings/match.h"
 #include "eval/public/activation.h"
@@ -29,6 +28,7 @@
 #include "eval/public/cel_function_adapter.h"
 #include "eval/public/cel_options.h"
 #include "eval/public/testing/matchers.h"
+#include "eval/testutil/test_message.pb.h"
 #include "internal/testing.h"
 #include "parser/parser.h"
 #include "testutil/util.h"
@@ -40,7 +40,6 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::cel::expr::ParsedExpr;
-using ::google::rpc::context::AttributeContext;
 using testutil::EqualsProto;
 
 struct TestCase {
@@ -83,11 +82,7 @@ std::string TestCaseName(const testing::TestParamInfo<ParamType>& param_info) {
 
 class EvaluatorMemorySafetyTest : public testing::TestWithParam<ParamType> {
  public:
-  EvaluatorMemorySafetyTest() {
-    google::protobuf::LinkMessageReflection<AttributeContext>();
-    google::protobuf::LinkMessageReflection<AttributeContext::Request>();
-    google::protobuf::LinkMessageReflection<AttributeContext::Peer>();
-  }
+  EvaluatorMemorySafetyTest() { google::protobuf::LinkMessageReflection<TestMessage>(); }
 
  protected:
   const TestCase& GetTestCase() { return std::get<0>(GetParam()); }
@@ -150,7 +145,7 @@ TEST_P(EvaluatorMemorySafetyTest, Basic) {
 
   std::unique_ptr<CelExpressionBuilder> builder =
       CreateCelExpressionBuilder(options);
-  builder->set_container("google.rpc.context");
+  builder->set_container("google.api.expr.runtime");
   ASSERT_OK(RegisterBuiltinFunctions(builder->GetRegistry(), options));
 
   absl::string_view function_name = "IsPrivate";
@@ -182,7 +177,7 @@ TEST_P(EvaluatorMemorySafetyTest, NoAstDependency) {
 
   std::unique_ptr<CelExpressionBuilder> builder =
       CreateCelExpressionBuilder(options);
-  builder->set_container("google.rpc.context");
+  builder->set_container("google.api.expr.runtime");
   ASSERT_OK(RegisterBuiltinFunctions(builder->GetRegistry(), options));
 
   absl::string_view function_name = "IsPrivate";
@@ -271,20 +266,18 @@ INSTANTIATE_TEST_SUITE_P(
             {
                 "struct_create",
                 R"(
-                  AttributeContext{
-                    request: AttributeContext.Request{
-                      method: 'GET',
-                      path: '/index'
-                    },
-                    origin: AttributeContext.Peer{
-                      ip: '10.0.0.1'
+                  TestMessage{
+                    string_value: 'GET',
+                    message_value: TestMessage{
+                      string_value: '/index',
+                      int64_value: 1025
                     }
                   }
                 )",
                 {},
                 test::IsCelMessage(EqualsProto(R"pb(
-                  request { method: "GET" path: "/index" }
-                  origin { ip: "10.0.0.1" }
+                  string_value: "GET"
+                  message_value { string_value: "/index" int64_value: 1025 }
                 )pb")),
             },
             {"extension_function",
