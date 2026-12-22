@@ -15,13 +15,9 @@
 #ifndef THIRD_PARTY_CEL_CPP_CONFORMANCE_UTILS_H_
 #define THIRD_PARTY_CEL_CPP_CONFORMANCE_UTILS_H_
 
-#include <cstdint>
 #include <string>
 
-#include "cel/expr/checked.pb.h"
 #include "cel/expr/eval.pb.h"
-#include "google/api/expr/v1alpha1/checked.pb.h"
-#include "google/api/expr/v1alpha1/syntax.pb.h"
 #include "cel/expr/value.pb.h"
 #include "absl/log/absl_check.h"
 #include "internal/testing.h"
@@ -72,44 +68,6 @@ MATCHER_P(MatchesConformanceValue, expected, "") {
   (*result_listener) << "got: " << DescribeMessage(got);
   (*result_listener) << "\n";
   (*result_listener) << "wanted: " << DescribeMessage(test_value);
-  return false;
-}
-
-MATCHER_P(ResultTypeMatches, expected, "") {
-  static auto* kDifferencer = []() {
-    auto* differencer = new google::protobuf::util::MessageDifferencer();
-    differencer->set_message_field_comparison(
-        google::protobuf::util::MessageDifferencer::EQUIVALENT);
-    return differencer;
-  }();
-
-  const cel::expr::Type& want = expected;
-  const google::api::expr::v1alpha1::CheckedExpr& checked_expr = arg;
-
-  int64_t root_id = checked_expr.expr().id();
-  auto it = checked_expr.type_map().find(root_id);
-
-  if (it == checked_expr.type_map().end()) {
-    (*result_listener) << "type map does not contain root id: " << root_id;
-    return false;
-  }
-
-  auto got_versioned = it->second;
-  std::string serialized;
-  cel::expr::Type got;
-  if (!got_versioned.SerializeToString(&serialized) ||
-      !got.ParseFromString(serialized)) {
-    (*result_listener) << "type cannot be converted from versioned type: "
-                       << DescribeMessage(got_versioned);
-    return false;
-  }
-
-  if (kDifferencer->Compare(got, want)) {
-    return true;
-  }
-  (*result_listener) << "got: " << DescribeMessage(got);
-  (*result_listener) << "\n";
-  (*result_listener) << "wanted: " << DescribeMessage(want);
   return false;
 }
 

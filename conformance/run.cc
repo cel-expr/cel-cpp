@@ -19,6 +19,7 @@
 // conformance tests; as well as integrating better with C++ testing
 // infrastructure.
 
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <ios>
@@ -54,6 +55,7 @@
 #include "google/protobuf/io/zero_copy_stream_impl.h"
 #include "google/protobuf/message.h"
 #include "google/protobuf/text_format.h"
+#include "google/protobuf/util/message_differencer.h"
 
 ABSL_FLAG(bool, opt, false, "Enable optimizations (constant folding)");
 ABSL_FLAG(
@@ -81,6 +83,44 @@ using google::api::expr::conformance::v1alpha1::EvalResponse;
 using google::api::expr::conformance::v1alpha1::ParseRequest;
 using google::api::expr::conformance::v1alpha1::ParseResponse;
 using ::testing::IsEmpty;
+
+MATCHER_P(ResultTypeMatches, expected, "") {
+  static auto* kDifferencer = []() {
+    auto* differencer = new google::protobuf::util::MessageDifferencer();
+    differencer->set_message_field_comparison(
+        google::protobuf::util::MessageDifferencer::EQUIVALENT);
+    return differencer;
+  }();
+
+  const cel::expr::Type& want = expected;
+  const google::api::expr::v1alpha1::CheckedExpr& checked_expr = arg;
+
+  int64_t root_id = checked_expr.expr().id();
+  auto it = checked_expr.type_map().find(root_id);
+
+  if (it == checked_expr.type_map().end()) {
+    (*result_listener) << "type map does not contain root id: " << root_id;
+    return false;
+  }
+
+  auto got_versioned = it->second;
+  std::string serialized;
+  cel::expr::Type got;
+  if (!got_versioned.SerializeToString(&serialized) ||
+      !got.ParseFromString(serialized)) {
+    (*result_listener) << "type cannot be converted from versioned type: "
+                       << cel_conformance::DescribeMessage(got_versioned);
+    return false;
+  }
+
+  if (kDifferencer->Compare(got, want)) {
+    return true;
+  }
+  (*result_listener) << "got: " << cel_conformance::DescribeMessage(got);
+  (*result_listener) << "\n";
+  (*result_listener) << "wanted: " << cel_conformance::DescribeMessage(want);
+  return false;
+}
 
 google::rpc::Code ToGrpcCode(absl::StatusCode code) {
   return static_cast<google::rpc::Code>(code);
@@ -166,8 +206,7 @@ class ConformanceTest : public testing::Test {
       ASSERT_TRUE(test_.has_typed_result())
           << "test must specify a typed result if check_only is set";
       EXPECT_THAT(eval_request.checked_expr(),
-                  cel_conformance::ResultTypeMatches(
-                      test_.typed_result().deduced_type()));
+                  ResultTypeMatches(test_.typed_result().deduced_type()));
       return;
     }
 
@@ -201,8 +240,7 @@ class ConformanceTest : public testing::Test {
         EXPECT_THAT(test_value, cel_conformance::MatchesConformanceValue(
                                     test_.typed_result().result()));
         EXPECT_THAT(eval_request.checked_expr(),
-                    cel_conformance::ResultTypeMatches(
-                        test_.typed_result().deduced_type()));
+                    ResultTypeMatches(test_.typed_result().deduced_type()));
         break;
       }
       case SimpleTest::kEvalError:
