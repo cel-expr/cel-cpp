@@ -19,18 +19,23 @@
 #include <string>
 #include <utility>
 
+#include "cel/expr/checked.pb.h"
 #include "google/api/expr/conformance/v1alpha1/conformance_service.pb.h"
 #include "cel/expr/syntax.pb.h"
 #include "google/api/expr/v1alpha1/checked.pb.h"
 #include "google/api/expr/v1alpha1/eval.pb.h"
 #include "google/api/expr/v1alpha1/syntax.pb.h"
 #include "google/api/expr/v1alpha1/value.pb.h"
+#include "cel/expr/value.pb.h"
 #include "google/rpc/code.pb.h"
 #include "google/rpc/status.pb.h"
+#include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/log/absl_check.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
@@ -88,12 +93,12 @@
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/message.h"
+#include "google/protobuf/message_lite.h"
 
 using ::cel::CreateStandardRuntimeBuilder;
 using ::cel::Runtime;
 using ::cel::RuntimeOptions;
 using ::cel::extensions::RegisterProtobufEnum;
-using ::cel::test::ConvertWireCompatProto;
 using ::cel::test::FromExprValue;
 using ::cel::test::ToExprValue;
 
@@ -105,6 +110,59 @@ namespace {
 
 google::rpc::Code ToGrpcCode(absl::StatusCode code) {
   return static_cast<google::rpc::Code>(code);
+}
+
+ABSL_MUST_USE_RESULT
+bool UnsafeConvertWireCompatProto(const google::protobuf::MessageLite& src,
+                                  google::protobuf::MessageLite* absl_nonnull dest) {
+  absl::Cord serialized;
+  return src.SerializePartialToCord(&serialized) &&
+         dest->ParsePartialFromCord(serialized);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(
+    const cel::expr::CheckedExpr& src,
+    google::api::expr::v1alpha1::CheckedExpr* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(const google::api::expr::v1alpha1::CheckedExpr& src,
+                            cel::expr::CheckedExpr* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(
+    const cel::expr::ParsedExpr& src,
+    google::api::expr::v1alpha1::ParsedExpr* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(const google::api::expr::v1alpha1::ParsedExpr& src,
+                            cel::expr::ParsedExpr* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(const google::api::expr::v1alpha1::Expr& src,
+                            cel::expr::Expr* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(
+    const cel::expr::Value& src,
+    google::api::expr::v1alpha1::Value* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
+}
+
+ABSL_MUST_USE_RESULT
+bool ConvertWireCompatProto(const google::api::expr::v1alpha1::Value& src,
+                            cel::expr::Value* absl_nonnull dest) {
+  return UnsafeConvertWireCompatProto(src, dest);
 }
 
 using ConformanceServiceInterface =

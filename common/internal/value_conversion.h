@@ -16,88 +16,17 @@
 #ifndef THIRD_PARTY_CEL_CPP_COMMON_INTERNAL_VALUE_CONVERSION_H_
 #define THIRD_PARTY_CEL_CPP_COMMON_INTERNAL_VALUE_CONVERSION_H_
 
-#include "cel/expr/checked.pb.h"
-#include "cel/expr/syntax.pb.h"
-#include "google/api/expr/v1alpha1/checked.pb.h"
-#include "google/api/expr/v1alpha1/syntax.pb.h"
-#include "google/api/expr/v1alpha1/value.pb.h"
 #include "cel/expr/value.pb.h"
-#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/cord.h"
 #include "common/value.h"
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/message.h"
-#include "google/protobuf/message_lite.h"
 
 // TODO(uncreated-issue/84): Clean up and expose cel::expr::Value converters
 // in the common folder.
 namespace cel::test {
-
-ABSL_MUST_USE_RESULT
-inline bool UnsafeConvertWireCompatProto(
-    const google::protobuf::MessageLite& src, google::protobuf::MessageLite* absl_nonnull dest) {
-  absl::Cord serialized;
-  return src.SerializePartialToCord(&serialized) &&
-         dest->ParsePartialFromCord(serialized);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const cel::expr::CheckedExpr& src,
-    google::api::expr::v1alpha1::CheckedExpr* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const google::api::expr::v1alpha1::CheckedExpr& src,
-    cel::expr::CheckedExpr* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const cel::expr::ParsedExpr& src,
-    google::api::expr::v1alpha1::ParsedExpr* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const google::api::expr::v1alpha1::ParsedExpr& src,
-    cel::expr::ParsedExpr* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const cel::expr::Expr& src,
-    google::api::expr::v1alpha1::Expr* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(const google::api::expr::v1alpha1::Expr& src,
-                                   cel::expr::Expr* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const cel::expr::Value& src,
-    google::api::expr::v1alpha1::Value* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
-
-ABSL_MUST_USE_RESULT
-inline bool ConvertWireCompatProto(
-    const google::api::expr::v1alpha1::Value& src,
-    cel::expr::Value* absl_nonnull dest) {
-  return UnsafeConvertWireCompatProto(src, dest);
-}
 
 absl::StatusOr<Value> FromExprValue(
     const cel::expr::Value& value,
