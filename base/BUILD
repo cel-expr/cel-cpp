@@ -1,4 +1,4 @@
-# Copyright 2021 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,198 +11,82 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Regenerate with //experimental/cel/cpp_cmake_util:generate_oss_forwarding
+# (--oss_workspace_dir, --g3_workspace_dir, --output_dir); manual edits are
+# fine for incremental changes.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//bazel:compat.bzl", "cel_compat_cc_library")
 
-package(
-    # Under active development, not yet being released.
-    default_visibility = ["//visibility:public"],
-)
+package(default_visibility = ["//visibility:public"])
 
-licenses(["notice"])
-
-cc_library(
-    name = "attributes",
-    srcs = [
-        "attribute.cc",
-    ],
-    hdrs = [
-        "attribute.h",
-        "attribute_set.h",
-    ],
-    deps = [
-        ":kind",
-        "//internal:lexis",
-        "//internal:status_macros",
-        "//internal:strings",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/container:btree",
-        "@com_google_absl//absl/functional:overload",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/meta:type_traits",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:compare",
-        "@com_google_absl//absl/types:optional_ref",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_test(
-    name = "attribute_test",
-    srcs = ["attribute_test.cc"],
-    deps = [
-        ":attributes",
-        "//internal:testing",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-cc_library(
-    name = "attribute_matcher",
-    srcs = ["attribute_matcher.cc"],
-    hdrs = ["attribute_matcher.h"],
-    deps = [
-        ":attributes",
-        "//internal:status_macros",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/functional:function_ref",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:source_location",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_test(
-    name = "attribute_matcher_test",
-    srcs = ["attribute_matcher_test.cc"],
-    deps = [
-        ":attribute_matcher",
-        ":attributes",
-        "//internal:testing",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-    ],
-)
-
-cc_library(
-    name = "kind",
-    hdrs = ["kind.h"],
-    deps = [
-        "//common:kind",
-        "//common:type_kind",
-        "//common:value_kind",
-    ],
-)
-
-cc_library(
-    name = "operators",
-    srcs = ["operators.cc"],
-    hdrs = ["operators.h"],
-    deps = [
-        "//base/internal:operators",
-        "@com_google_absl//absl/base",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-    ],
-)
-
-cc_test(
-    name = "operators_test",
-    srcs = ["operators_test.cc"],
-    deps = [
-        ":operators",
-        "//base/internal:operators",
-        "//internal:testing",
-        "@com_google_absl//absl/hash:hash_testing",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-    ],
-)
-
-# Build target encompassing cel::Type, cel::Value, and their related classes.
-cc_library(
-    name = "data",
-    hdrs = [
-        "type_provider.h",
-    ],
-    deps = [
-        "//common:value",
-    ],
-)
-
-cc_library(
-    name = "function",
-    hdrs = [
-        "function.h",
-    ],
-    deps = [
-        "//runtime:function",
-    ],
-)
-
-cc_library(
-    name = "function_descriptor",
-    hdrs = [
-        "function_descriptor.h",
-    ],
-    deps = [
-        "//common:function_descriptor",
-    ],
-)
-
-cc_library(
-    name = "function_result",
-    hdrs = [
-        "function_result.h",
-    ],
-    deps = [
-        ":function_descriptor",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-cc_library(
-    name = "function_result_set",
-    srcs = [
-        "function_result_set.cc",
-    ],
-    hdrs = [
-        "function_result_set.h",
-    ],
-    deps = [
-        ":function_result",
-        "@com_google_absl//absl/container:btree",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "ast",
-    hdrs = ["ast.h"],
-    deps = ["//common:ast"],
+    deprecation = "Moved to //cel-cpp/base:ast. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:ast",
 )
 
-cc_library(
-    name = "function_adapter",
-    hdrs = ["function_adapter.h"],
-    deps = [
-        "//runtime:function_adapter",
-    ],
+cel_compat_cc_library(
+    name = "attribute_matcher",
+    deprecation = "Moved to //cel-cpp/base:attribute_matcher. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:attribute_matcher",
 )
 
-cc_library(
+cel_compat_cc_library(
+    name = "attributes",
+    deprecation = "Moved to //cel-cpp/base:attributes. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:attributes",
+)
+
+cel_compat_cc_library(
     name = "builtins",
-    hdrs = ["builtins.h"],
+    deprecation = "Moved to //cel-cpp/base:builtins. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:builtins",
+)
+
+cel_compat_cc_library(
+    name = "data",
+    deprecation = "Moved to //cel-cpp/base:data. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:data",
+)
+
+cel_compat_cc_library(
+    name = "function",
+    deprecation = "Moved to //cel-cpp/base:function. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:function",
+)
+
+cel_compat_cc_library(
+    name = "function_adapter",
+    deprecation = "Moved to //cel-cpp/base:function_adapter. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:function_adapter",
+)
+
+cel_compat_cc_library(
+    name = "function_descriptor",
+    deprecation = "Moved to //cel-cpp/base:function_descriptor. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:function_descriptor",
+)
+
+cel_compat_cc_library(
+    name = "function_result",
+    deprecation = "Moved to //cel-cpp/base:function_result. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:function_result",
+)
+
+cel_compat_cc_library(
+    name = "function_result_set",
+    deprecation = "Moved to //cel-cpp/base:function_result_set. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:function_result_set",
+)
+
+cel_compat_cc_library(
+    name = "kind",
+    deprecation = "Moved to //cel-cpp/base:kind. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:kind",
+)
+
+cel_compat_cc_library(
+    name = "operators",
+    deprecation = "Moved to //cel-cpp/base:operators. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/base:operators",
 )

@@ -16,7 +16,7 @@
 
 #include "google/protobuf/struct.pb.h"
 #include "google/rpc/context/attribute_context.pb.h"
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 #include "google/protobuf/text_format.h"
 
 namespace cel_codelab {

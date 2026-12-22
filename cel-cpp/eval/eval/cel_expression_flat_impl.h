@@ -1,0 +1,99 @@
+// Copyright 2023 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_CEL_CPP_EVAL_EVAL_CEL_EXPRESSION_FLAT_IMPL_H_
+#define THIRD_PARTY_CEL_CPP_EVAL_EVAL_CEL_EXPRESSION_FLAT_IMPL_H_
+
+#include <memory>
+#include <utility>
+
+#include "absl/base/nullability.h"
+#include "absl/status/statusor.h"
+#include "cel-cpp/eval/eval/evaluator_core.h"
+#include "cel-cpp/eval/public/base_activation.h"
+#include "cel-cpp/eval/public/cel_expression.h"
+#include "cel-cpp/eval/public/cel_value.h"
+#include "cel-cpp/runtime/internal/runtime_env.h"
+#include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.h"
+#include "google/protobuf/message.h"
+
+namespace google::api::expr::runtime {
+
+// Wrapper for FlatExpressionEvaluationState used to implement CelExpression.
+class CelExpressionFlatEvaluationState : public CelEvaluationState {
+ public:
+  CelExpressionFlatEvaluationState(
+      google::protobuf::Arena* arena,
+      const google::protobuf::DescriptorPool* absl_nonnull descriptor_pool,
+      google::protobuf::MessageFactory* absl_nonnull message_factory,
+      const FlatExpression& expr);
+
+  CelExpressionFlatEvaluationState(
+      const google::protobuf::DescriptorPool* absl_nonnull descriptor_pool,
+      google::protobuf::MessageFactory* absl_nonnull message_factory,
+      const FlatExpression& expr);
+
+  google::protobuf::Arena* arena() { return state_.arena(); }
+  FlatExpressionEvaluatorState& state() { return state_; }
+
+  void Rebind(google::protobuf::Arena* arena) {
+    state_.Rebind(arena, state_.message_factory());
+  }
+
+ private:
+  FlatExpressionEvaluatorState state_;
+};
+
+// Implementation of the CelExpression that evaluates a flattened representation
+// of the AST.
+//
+// This class adapts FlatExpression to implement the CelExpression interface.
+class CelExpressionFlatImpl : public CelExpression {
+ public:
+  CelExpressionFlatImpl(
+      absl_nonnull std::shared_ptr<const cel::runtime_internal::RuntimeEnv> env,
+      FlatExpression flat_expression)
+      : env_(std::move(env)), flat_expression_(std::move(flat_expression)) {}
+
+  // Move-only
+  CelExpressionFlatImpl(const CelExpressionFlatImpl&) = delete;
+  CelExpressionFlatImpl& operator=(const CelExpressionFlatImpl&) = delete;
+  CelExpressionFlatImpl(CelExpressionFlatImpl&&) = default;
+  CelExpressionFlatImpl& operator=(CelExpressionFlatImpl&&) = delete;
+
+  // Implement CelExpression.
+  std::unique_ptr<CelEvaluationState> InitializeState(
+      google::protobuf::Arena* arena) const override;
+
+  // Implement CelExpression.
+  std::unique_ptr<CelEvaluationState> CreateState() const override;
+
+  using CelExpression::Trace;
+  absl::StatusOr<CelValue> Trace(const BaseActivation& activation,
+                                 google::protobuf::Arena* arena,
+                                 CelEvaluationListener callback,
+                                 CelEvaluationState* state) const override;
+
+  // Exposed for inspection in tests.
+  const FlatExpression& flat_expression() const { return flat_expression_; }
+
+ private:
+  absl_nonnull std::shared_ptr<const cel::runtime_internal::RuntimeEnv> env_;
+  FlatExpression flat_expression_;
+};
+
+}  // namespace google::api::expr::runtime
+
+#endif  // THIRD_PARTY_CEL_CPP_EVAL_EVAL_CEL_EXPRESSION_FLAT_IMPL_H_
