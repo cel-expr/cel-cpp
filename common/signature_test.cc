@@ -740,6 +740,98 @@ TEST(ParseSignatureTest, ParsingErrors) {
       ParseType("int<int>", GetTestArena(), *GetTestingDescriptorPool()),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("cannot have type parameters")));
+
+  // Backslashes in type names must be rejected rather than unescaped.
+  EXPECT_THAT(ParseTypeSpec(R"(\int)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec(R"(ma\p<int,string>)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec(R"(google\.protobuf\.Timestamp)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseFunctionSignature(R"(a\b.c())"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+
+  // Whitespace inside identifiers and missing commas must be rejected.
+  EXPECT_THAT(ParseTypeSpec("int bool"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("map<string int>"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("google. protobuf.Timestamp"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseFunctionSignature("hello(int string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+
+  // Invalid type identifiers.
+  EXPECT_THAT(ParseTypeSpec(".foo"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("foo."),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("a..b"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("1type"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("foo.1bar"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+  EXPECT_THAT(ParseTypeSpec("int-type"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid identifier")));
+
+  // Invalid type parameter names.
+  EXPECT_THAT(ParseTypeSpec("~1"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseTypeSpec("~ T"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseTypeSpec("~a b"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseTypeSpec(R"(~abc\ )"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+  EXPECT_THAT(ParseFunctionSignature(R"(f(~abc\ ))"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("invalid type parameter name")));
+
+  // Invalid whitespace and paren structure in overload signatures.
+  EXPECT_THAT(ParseFunctionSignature("string .contains(string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("string. contains(string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("string . contains(string)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("hello world()"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature(R"(hello\ ())"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature(R"(string.hello\ ())"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(ParseFunctionSignature("foo()bar()"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid function signature")));
+  EXPECT_THAT(
+      MakeOverloadSignature("hello world", std::vector<TypeSpec>{}, false),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Invalid function signature")));
 }
 
 TEST(ParseSignatureTest, MessageTypeWithParamsError) {
