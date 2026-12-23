@@ -2760,9 +2760,130 @@ TEST_P(TypeLimitsShorthandTest, RejectsExceedingNestingLimit) {
 }
 
 INSTANTIATE_TEST_SUITE_P(TypeLimitsShorthandTest, TypeLimitsShorthandTest,
-                         Values("list", "map", "type",
-                                "google.protobuf.ListValue",
+                         Values("list", "map", "google.protobuf.ListValue",
                                 "google.protobuf.Struct"));
+
+TEST(TypeLimitsTest, BareTypeAcceptsAtNestingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep",
+                   .type_info = MakeNestedListTypeInfo(12, {.name = "type"})}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(), IsOk());
+}
+
+TEST(TypeLimitsTest, BareTypeRejectsExceedingNestingLimit) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "deep",
+                   .type_info = MakeNestedListTypeInfo(13, {.name = "type"})}),
+              IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(
+      env.NewCompiler(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("variable 'deep': type nesting limit of 13 exceeded")));
+}
+
+TEST(TypeConfigTest, TypeAndTypeDynCanonicalizeToParameterlessType) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "t_bare", .type_info = {.name = "type"}}),
+              IsOk());
+  ASSERT_THAT(config.AddVariableConfig(
+                  {.name = "t_dyn",
+                   .type_info = {.name = "type", .params = {{.name = "dyn"}}}}),
+              IsOk());
+  ASSERT_THAT(
+      config.AddVariableConfig(
+          {.name = "t_value",
+           .type_info = {.name = "type",
+                         .params = {{.name = "google.protobuf.Value"}}}}),
+      IsOk());
+  env.SetConfig(config);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, env.NewCompiler());
+  for (absl::string_view name : {"t_bare", "t_dyn", "t_value"}) {
+    ASSERT_OK_AND_ASSIGN(ValidationResult result, compiler->Compile(name));
+    ASSERT_THAT(result.GetIssues(), IsEmpty()) << result.FormatError();
+    EXPECT_EQ(result.GetAst()->GetReturnType(),
+              TypeSpec(std::unique_ptr<TypeSpec>()));
+  }
+}
+
+TEST(TypeConfigTest,
+     TypeAndTypeDynOverloadCollidesWithNativeParameterlessTypeOverload) {
+  for (const Config::TypeInfo& param_type :
+       {Config::TypeInfo{.name = "type"},
+        Config::TypeInfo{.name = "type", .params = {{.name = "dyn"}}}}) {
+    Env env;
+    env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+    Config config;
+    ASSERT_THAT(config.AddFunctionConfig(
+                    {.name = "inspect",
+                     .overload_configs = {{.parameters = {param_type},
+                                           .return_type = {.name = "int"}}}}),
+                IsOk());
+    env.SetConfig(config);
+
+    // An identical native TypeType() overload merges cleanly.
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CompilerBuilder> merge_builder,
+                         env.NewCompilerBuilder());
+    ASSERT_OK_AND_ASSIGN(
+        FunctionDecl identical_decl,
+        MakeFunctionDecl("inspect", MakeOverloadDecl(IntType(), TypeType())));
+    ASSERT_THAT(merge_builder->GetCheckerBuilder().MergeFunction(
+                    std::move(identical_decl)),
+                IsOk());
+    EXPECT_THAT(merge_builder->Build(), IsOk());
+
+    // A native TypeType() overload with a distinct ID collides.
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CompilerBuilder> collide_builder,
+                         env.NewCompilerBuilder());
+    ASSERT_OK_AND_ASSIGN(
+        FunctionDecl colliding_decl,
+        MakeFunctionDecl("inspect", MakeOverloadDecl("native_inspect",
+                                                     IntType(), TypeType())));
+    ASSERT_THAT(collide_builder->GetCheckerBuilder().MergeFunction(
+                    std::move(colliding_decl)),
+                IsOk());
+    EXPECT_THAT(collide_builder->Build(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("overload signature collision")));
+  }
+}
+
+TEST(TypeConfigTest, TypeAndTypeDynOverloadsCollideInConfig) {
+  Env env;
+  env.SetDescriptorPool(internal::GetSharedTestingDescriptorPool());
+  Config config;
+  ASSERT_THAT(
+      config.AddFunctionConfig(
+          {.name = "inspect",
+           .overload_configs = {
+               {.overload_id = "ovl_bare",
+                .parameters = {{.name = "type"}},
+                .return_type = {.name = "int"}},
+               {.overload_id = "ovl_dyn",
+                .parameters = {{.name = "type", .params = {{.name = "dyn"}}}},
+                .return_type = {.name = "int"}}}}),
+      IsOk());
+  env.SetConfig(config);
+
+  EXPECT_THAT(env.NewCompiler(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("overload signature collision")));
+}
 
 TEST(TypeLimitsTest, TypeParamNamedLikeShorthandDoesNotExpand) {
   Env env;

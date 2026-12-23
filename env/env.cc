@@ -178,7 +178,7 @@ absl::Status CheckTypeNodeCountAndDepth(const Config::TypeInfo& type_info,
     int implicit_children = 0;
     if (!current->is_type_param) {
       if (current->params.empty() &&
-          (current->name == "list" || current->name == "type" ||
+          (current->name == "list" ||
            current->name == "google.protobuf.ListValue")) {
         implicit_children = 1;
       } else if (current->params.empty() &&
@@ -309,8 +309,13 @@ absl::StatusOr<Type> ResolveTypeSpec(
           stack.push_back({&key_type, /*expanded=*/false});
         }
       } else if (type_spec.has_type()) {
-        stack.push_back({&type_spec, /*expanded=*/true});
-        stack.push_back({&type_spec.type(), /*expanded=*/false});
+        const TypeSpec& contained_type = type_spec.type();
+        if (contained_type.is_specified()) {
+          stack.push_back({&type_spec, /*expanded=*/true});
+          stack.push_back({&contained_type, /*expanded=*/false});
+        } else {
+          results.push_back(TypeType());
+        }
       } else if (type_spec.has_abstract_type()) {
         stack.push_back({&type_spec, /*expanded=*/true});
         const std::vector<TypeSpec>& param_specs =
@@ -337,7 +342,11 @@ absl::StatusOr<Type> ResolveTypeSpec(
     } else if (type_spec.has_type()) {
       Type type = std::move(results.back());
       results.pop_back();
-      results.push_back(TypeType(arena, type));
+      if (type.IsDyn()) {
+        results.push_back(TypeType());
+      } else {
+        results.push_back(TypeType(arena, type));
+      }
     } else {
       const size_t num_params =
           type_spec.abstract_type().parameter_types().size();

@@ -279,6 +279,9 @@ absl::StatusOr<Type> TypeFromProto(
           return absl::InvalidArgumentError("unknown primitive kind");
       }
     case TypePb::kType: {
+      if (type_pb.type().type_kind_case() == TypePb::TYPE_KIND_NOT_SET) {
+        return TypeType();
+      }
       CEL_ASSIGN_OR_RETURN(
           Type nested, TypeFromProto(type_pb.type(), descriptor_pool, arena));
       return TypeType(arena, nested);

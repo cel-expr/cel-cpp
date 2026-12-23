@@ -181,10 +181,13 @@ absl::StatusOr<Type> TypeInfoToType(
       return BytesWrapperType();
     case TypeKind::kType: {
       if (type_info.params.empty()) {
-        return TypeType(arena, DynType());
+        return TypeType();
       }
       CEL_ASSIGN_OR_RETURN(Type type, TypeInfoToType(type_info.params[0],
                                                      descriptor_pool, arena));
+      if (type.IsDyn()) {
+        return TypeType();
+      }
       return TypeType(arena, type);
     }
     default:
@@ -299,10 +302,13 @@ absl::StatusOr<TypeSpec> TypeInfoToTypeSpec(const Config::TypeInfo& type_info) {
       return TypeSpec(PrimitiveTypeWrapper(PrimitiveType::kBytes));
     case TypeKind::kType: {
       if (type_info.params.empty()) {
-        return TypeSpec(std::make_unique<TypeSpec>(DynTypeSpec()));
+        return TypeSpec(std::unique_ptr<TypeSpec>());
       }
       CEL_ASSIGN_OR_RETURN(TypeSpec type_param,
                            TypeInfoToTypeSpec(type_info.params[0]));
+      if (type_param.has_dyn()) {
+        return TypeSpec(std::unique_ptr<TypeSpec>());
+      }
       return TypeSpec(std::make_unique<TypeSpec>(std::move(type_param)));
     }
     default:
@@ -415,9 +421,11 @@ absl::StatusOr<Config::TypeInfo> TypeSpecToTypeInfo(const TypeSpec& type_spec) {
     type_info.is_type_param = true;
   } else if (type_spec.has_type()) {
     type_info.name = "type";
-    CEL_ASSIGN_OR_RETURN(Config::TypeInfo param,
-                         TypeSpecToTypeInfo(type_spec.type()));
-    type_info.params.push_back(std::move(param));
+    if (type_spec.type().is_specified() && !type_spec.type().has_dyn()) {
+      CEL_ASSIGN_OR_RETURN(Config::TypeInfo param,
+                           TypeSpecToTypeInfo(type_spec.type()));
+      type_info.params.push_back(std::move(param));
+    }
   } else if (type_spec.has_abstract_type()) {
     type_info.name = type_spec.abstract_type().name();
     for (const TypeSpec& param_spec :

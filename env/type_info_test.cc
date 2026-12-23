@@ -124,9 +124,9 @@ std::vector<TestCase> GetTestCases() {
               "message_type: 'cel.expr.conformance.proto2.TestAllTypes'",
       },
       TestCase{
-          .type_info = {.name = "A",
-                        .params = {Config::TypeInfo{.name = "B",
-                                                    .is_type_param = true}}},
+          .type_info = {
+              .name = "A",
+              .params = {Config::TypeInfo{.name = "B", .is_type_param = true}}},
           .expected_type_pb =
               "abstract_type { name: 'A' parameter_types { type_param: 'B' } }",
       },
@@ -150,6 +150,15 @@ std::vector<TestCase> GetTestCases() {
           .type_info = {.name = "type",
                         .params = {Config::TypeInfo{.name = "duration"}}},
           .expected_type_pb = "type: { well_known: DURATION }",
+      },
+      TestCase{
+          .type_info = {.name = "type"},
+          .expected_type_pb = "type {}",
+      },
+      TestCase{
+          .type_info = {.name = "type",
+                        .params = {Config::TypeInfo{.name = "dyn"}}},
+          .expected_type_pb = "type {}",
       },
       TestCase{
           .type_info = {.name = "optional_type",
@@ -228,15 +237,15 @@ std::vector<TypeSpecTestCase> GetTypeSpecTestCases() {
       TypeSpecTestCase{
           .type_spec = TypeSpec(AbstractType(
               "cel.expr.conformance.proto2.TestAllTypes", /*params=*/{})),
-          .expected_type_info =
-              {.name = "cel.expr.conformance.proto2.TestAllTypes"},
+          .expected_type_info = {
+              .name = "cel.expr.conformance.proto2.TestAllTypes"},
       },
       TypeSpecTestCase{
           .type_spec =
               TypeSpec(AbstractType("A", {TypeSpec(ParamTypeSpec("B"))})),
-          .expected_type_info = {.name = "A",
-                                 .params = {Config::TypeInfo{
-                                     .name = "B", .is_type_param = true}}},
+          .expected_type_info = {
+              .name = "A",
+              .params = {Config::TypeInfo{.name = "B", .is_type_param = true}}},
       },
       TypeSpecTestCase{
           .type_spec = TypeSpec(WellKnownTypeSpec::kAny),
@@ -253,14 +262,12 @@ std::vector<TypeSpecTestCase> GetTypeSpecTestCases() {
       TypeSpecTestCase{
           .type_spec = TypeSpec(
               std::make_unique<TypeSpec>(WellKnownTypeSpec::kDuration)),
-          .expected_type_info = {.name = "type",
-                                 .params = {Config::TypeInfo{.name =
-                                                                 "duration"}}},
+          .expected_type_info = {
+              .name = "type", .params = {Config::TypeInfo{.name = "duration"}}},
       },
       TypeSpecTestCase{
-          .type_spec = TypeSpec(std::make_unique<TypeSpec>(DynTypeSpec())),
-          .expected_type_info = {.name = "type",
-                                 .params = {Config::TypeInfo{.name = "dyn"}}},
+          .type_spec = TypeSpec(std::unique_ptr<TypeSpec>()),
+          .expected_type_info = {.name = "type"},
       },
       TypeSpecTestCase{
           .type_spec = TypeSpec(DynTypeSpec{}),
@@ -305,6 +312,24 @@ TEST(TypeSpecToTypeInfoTest, MessageType) {
   EXPECT_THAT(type_info,
               TypeInfoEq(Config::TypeInfo{
                   .name = "cel.expr.conformance.proto2.TestAllTypes"}));
+}
+
+TEST(TypeSpecToTypeInfoTest, ParameterlessAndDynTypeCanonicalization) {
+  ASSERT_OK_AND_ASSIGN(
+      Config::TypeInfo dyn_type_info,
+      TypeSpecToTypeInfo(TypeSpec(std::make_unique<TypeSpec>(DynTypeSpec()))));
+  EXPECT_THAT(dyn_type_info, TypeInfoEq(Config::TypeInfo{.name = "type"}));
+
+  ASSERT_OK_AND_ASSIGN(
+      Config::TypeInfo unset_type_info,
+      TypeSpecToTypeInfo(TypeSpec(std::make_unique<TypeSpec>())));
+  EXPECT_THAT(unset_type_info, TypeInfoEq(Config::TypeInfo{.name = "type"}));
+
+  ASSERT_OK_AND_ASSIGN(
+      TypeSpec parsed_dyn_type_spec,
+      TypeInfoToTypeSpec(Config::TypeInfo{
+          .name = "type", .params = {Config::TypeInfo{.name = "dyn"}}}));
+  EXPECT_EQ(parsed_dyn_type_spec, TypeSpec(std::unique_ptr<TypeSpec>()));
 }
 
 using TypeInfoToTypeSpecTest = testing::TestWithParam<TypeSpecTestCase>;

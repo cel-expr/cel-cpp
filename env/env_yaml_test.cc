@@ -2652,5 +2652,35 @@ TEST(EnvYamlTest, RejectsExcessiveTypeSignatureNestingDepth) {
                        HasSubstr("nesting depth exceeds maximum")));
 }
 
+TEST(EnvYamlTest, CanonicalizesTypeAndTypeDynToBareType) {
+  ASSERT_OK_AND_ASSIGN(Config config, EnvConfigFromYaml(R"yaml(
+    variables:
+      - name: t_bare
+        type: type
+      - name: t_dyn
+        type: "type<dyn>"
+      - name: t_nested
+        type: "type<type<dyn>>"
+      - name: t_structured
+        type_name: type
+        params:
+          - type_name: dyn
+  )yaml"));
+
+  std::stringstream ss;
+  EnvConfigToYaml(config, ss, {.use_type_signatures = true});
+  EXPECT_EQ(Unindent(ss.str()), Unindent(R"yaml(
+    variables:
+      - name: "t_bare"
+        type: "type"
+      - name: "t_dyn"
+        type: "type"
+      - name: "t_nested"
+        type: "type<type>"
+      - name: "t_structured"
+        type: "type"
+  )yaml"));
+}
+
 }  // namespace
 }  // namespace cel
