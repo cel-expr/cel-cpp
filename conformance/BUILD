@@ -54,6 +54,7 @@ cc_library(
         "//extensions:math_ext_macros",
         "//extensions:network_ext",
         "//extensions:proto_ext",
+        "//extensions:regex_ext",
         "//extensions:select_optimization",
         "//extensions:set_membership_optimization",
         "//extensions:sets_functions",
@@ -165,6 +166,7 @@ _ALL_TESTS = [
     "@cel_conformance//tests/simple:testdata/proto2.textproto",
     "@cel_conformance//tests/simple:testdata/proto2_ext.textproto",
     "@cel_conformance//tests/simple:testdata/proto3.textproto",
+    "@cel_conformance//tests/simple:testdata/regex_ext.textproto",
     "@cel_conformance//tests/simple:testdata/string.textproto",
     "@cel_conformance//tests/simple:testdata/string_ext.textproto",
     "@cel_conformance//tests/simple:testdata/timestamps.textproto",
@@ -287,6 +289,9 @@ _TESTS_TO_SKIP_LEGACY = _TESTS_TO_SKIP + [
 
     # network_ext requires OpaqueValue which is unsupported in legacy evaluator.
     "network_ext",
+
+    # regex.extract returns optional_type which is unsupported in legacy evaluator.
+    "regex_ext/extract",
 ]
 
 _TESTS_TO_SKIP_LEGACY_DASHBOARD = [
@@ -300,6 +305,9 @@ _TESTS_TO_SKIP_LEGACY_DASHBOARD = [
 
     # network_ext requires OpaqueValue which is unsupported in legacy evaluator.
     "network_ext",
+
+    # regex.extract returns optional_type which is unsupported in legacy evaluator.
+    "regex_ext/extract",
 ]
 
 # Generates a bunch of `cc_test` whose names follow the pattern
