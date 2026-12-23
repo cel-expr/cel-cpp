@@ -68,6 +68,9 @@ bool TypeIsAssignable(const Type& to, const Type& from) {
   if (to_kind != from_kind || to.name() != from.name()) {
     return false;
   }
+  if (to_kind == TypeKind::kType) {
+    return TypeIsAssignable(to.GetType().GetType(), from.GetType().GetType());
+  }
   auto to_params = to.GetParameters();
   auto from_params = from.GetParameters();
   const auto params_size = to_params.size();

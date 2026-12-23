@@ -197,6 +197,14 @@ INSTANTIATE_TEST_SUITE_P(
             absl::InvalidArgumentError("")},
         TestCase{
             R"pb(
+              type {})pb",
+            TypeKind::kType},
+        TestCase{
+            R"pb(
+              type { type {} })pb",
+            TypeKind::kType},
+        TestCase{
+            R"pb(
               type { type { primitive: UINT64 } })pb",
             TypeKind::kType},
         TestCase{
