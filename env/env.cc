@@ -779,7 +779,7 @@ absl::StatusOr<std::unique_ptr<CompilerBuilder>> Env::NewCompilerBuilder()
         FunctionDecl function_decl,
         FunctionConfigToFunctionDecl(function_config, type_introspectors,
                                      checker_builder.options(), arena));
-    CEL_RETURN_IF_ERROR(checker_builder.AddFunction(function_decl));
+    CEL_RETURN_IF_ERROR(checker_builder.MergeFunction(function_decl));
   }
 
   // Register the custom type introspectors (in registration order) and
