@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "common/function_descriptor.h"
@@ -36,6 +37,7 @@ namespace cel {
 
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::cel::runtime_internal::FunctionProvider;
 using ::testing::ElementsAre;
@@ -93,6 +95,46 @@ TEST(FunctionRegistryTest, FindStaticOverloadsReturns) {
                     return overload.descriptor.name() == "ConstFunction";
                   })))
       << "Expected single ConstFunction()";
+}
+
+TEST(FunctionRegistryTest, FindStaticOverloadsByArity) {
+  FunctionRegistry registry;
+  const Kind kKinds[] = {Kind::kBool,   Kind::kInt,      Kind::kUint,
+                         Kind::kDouble, Kind::kString,   Kind::kBytes,
+                         Kind::kList,   Kind::kDuration, Kind::kTimestamp};
+  for (Kind kind : kKinds) {
+    ASSERT_THAT(registry.Register(
+                    cel::FunctionDescriptor("OverloadedFunc",
+                                            /*receiver_style=*/false, {kind}),
+                    std::make_unique<ConstIntFunction>()),
+                IsOk());
+  }
+  // Register non-matching overloads (different receiver_style and different
+  // arity) to ensure only matching overloads are returned.
+  ASSERT_THAT(registry.Register(cel::FunctionDescriptor("OverloadedFunc",
+                                                        /*receiver_style=*/true,
+                                                        {Kind::kInt}),
+                                std::make_unique<ConstIntFunction>()),
+              IsOk());
+  ASSERT_THAT(
+      registry.Register(cel::FunctionDescriptor("OverloadedFunc",
+                                                /*receiver_style=*/false,
+                                                {Kind::kInt, Kind::kInt}),
+                        std::make_unique<ConstIntFunction>()),
+      IsOk());
+
+  EXPECT_THAT(registry.FindStaticOverloadsByArity("MissingFunc", false, 1),
+              SizeIs(0));
+
+  auto no_match =
+      registry.FindStaticOverloadsByArity("OverloadedFunc", false, 3);
+  EXPECT_THAT(no_match, SizeIs(0));
+  EXPECT_EQ(no_match.capacity(), 0);
+
+  auto overloads =
+      registry.FindStaticOverloadsByArity("OverloadedFunc", false, 1);
+  EXPECT_THAT(overloads, SizeIs(9));
+  EXPECT_EQ(overloads.capacity(), overloads.size());
 }
 
 TEST(FunctionRegistryTest, ListFunctions) {
