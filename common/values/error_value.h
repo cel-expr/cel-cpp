@@ -52,6 +52,8 @@ absl::Status MakeTypeConversionError(absl::string_view from,
                                      absl::string_view to);
 absl::Status MakeNoSuchFieldError(absl::string_view field);
 absl::Status MakeNoSuchKeyError(absl::string_view key);
+absl::Status MakeNoSuchKeyError(const Value& key);
+ErrorValue NoSuchKeyError(const Value& key, google::protobuf::Arena* absl_nonnull arena);
 absl::Status MakeIndexOutOfBoundsError(size_t index);
 absl::Status MakeIndexOutOfBoundsError(ptrdiff_t index);
 template <typename T>

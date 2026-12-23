@@ -15,8 +15,10 @@
 #ifndef THIRD_PARTY_CEL_CPP_INTERNAL_STRINGS_H_
 #define THIRD_PARTY_CEL_CPP_INTERNAL_STRINGS_H_
 
+#include <cstddef>
 #include <string>
 
+#include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
@@ -95,6 +97,16 @@ void FormatDoubleQuotedBytesLiteralTo(absl::string_view str, std::string* dest);
 
 // Parse a CEL identifier.
 absl::StatusOr<std::string> ParseIdentifier(absl::string_view str);
+
+// Returns a prefix of `str` of at most `max_bytes` bytes without splitting a
+// multi-byte UTF-8 sequence. Preserves valid UTF-8 when `str` is valid UTF-8;
+// does not validate or repair pre-existing ill-formed UTF-8.
+absl::string_view TruncateUtf8Prefix(
+    absl::string_view str ABSL_ATTRIBUTE_LIFETIME_BOUND, size_t max_bytes);
+
+// Same as above for `absl::Cord`, copying at most `max_bytes + 1` bytes from
+// the Cord without flattening the entire Cord.
+std::string TruncateUtf8Prefix(const absl::Cord& str, size_t max_bytes);
 
 }  // namespace cel::internal
 

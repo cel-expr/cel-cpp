@@ -19,11 +19,14 @@
 #include "absl/base/nullability.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "common/type.h"
 #include "common/value.h"
+#include "common/value_kind.h"
+#include "internal/strings.h"
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/io/zero_copy_stream.h"
@@ -32,6 +35,47 @@
 namespace cel {
 
 namespace {
+
+constexpr size_t kMaxErrorKeyBytes = 128;
+
+std::string FormatNoSuchKeyString(const StringValue& string_key) {
+  // Place "..." outside the closing quote so truncated keys cannot be confused
+  // with keys literally ending in "...".
+  if (auto flat = string_key.TryFlat(); flat.has_value()) {
+    if (flat->size() <= kMaxErrorKeyBytes) {
+      return internal::FormatStringLiteral(*flat);
+    }
+    return absl::StrCat(
+        internal::FormatStringLiteral(
+            internal::TruncateUtf8Prefix(*flat, kMaxErrorKeyBytes)),
+        "...");
+  }
+  absl::Cord cord = string_key.ToCord();
+  if (cord.size() <= kMaxErrorKeyBytes) {
+    return internal::FormatStringLiteral(cord);
+  }
+  return absl::StrCat(
+      internal::FormatStringLiteral(
+          internal::TruncateUtf8Prefix(cord, kMaxErrorKeyBytes)),
+      "...");
+}
+
+std::string FormatNoSuchKeyBytes(const BytesValue& bytes_key) {
+  if (auto flat = bytes_key.TryFlat(); flat.has_value()) {
+    if (flat->size() <= kMaxErrorKeyBytes) {
+      return internal::FormatBytesLiteral(*flat);
+    }
+    return absl::StrCat(
+        internal::FormatBytesLiteral(flat->substr(0, kMaxErrorKeyBytes)),
+        "...");
+  }
+  absl::Cord cord = bytes_key.ToCord();
+  if (cord.size() <= kMaxErrorKeyBytes) {
+    return internal::FormatBytesLiteral(cord);
+  }
+  return absl::StrCat(
+      internal::FormatBytesLiteral(cord.Subcord(0, kMaxErrorKeyBytes)), "...");
+}
 
 std::string ErrorDebugString(const absl::Status& value) {
   ABSL_DCHECK(!value.ok()) << "use of moved-from ErrorValue";
@@ -50,7 +94,32 @@ absl::Status MakeNoSuchFieldError(absl::string_view field) {
 }
 
 absl::Status MakeNoSuchKeyError(absl::string_view key) {
+  if (key.size() > kMaxErrorKeyBytes) {
+    return absl::NotFoundError(absl::StrCat(
+        "Key not found in map : ",
+        internal::TruncateUtf8Prefix(key, kMaxErrorKeyBytes), "..."));
+  }
   return absl::NotFoundError(absl::StrCat("Key not found in map : ", key));
+}
+
+absl::Status MakeNoSuchKeyError(const Value& key) {
+  switch (key.kind()) {
+    case ValueKind::kString:
+      return absl::NotFoundError(absl::StrCat(
+          "Key not found in map : ", FormatNoSuchKeyString(key.GetString())));
+    case ValueKind::kBytes:
+      return absl::NotFoundError(absl::StrCat(
+          "Key not found in map : ", FormatNoSuchKeyBytes(key.GetBytes())));
+    case ValueKind::kBool:
+    case ValueKind::kInt:
+    case ValueKind::kUint:
+    case ValueKind::kDouble:
+    case ValueKind::kNull:
+      return MakeNoSuchKeyError(key.DebugString());
+    default:
+      return absl::NotFoundError(
+          absl::StrCat("Key not found in map : <", key.GetTypeName(), ">"));
+  }
 }
 
 absl::Status MakeNoSuchTypeError(absl::string_view type) {
@@ -92,6 +161,14 @@ absl::Status MakeNoSuchFieldError(absl::string_view field) {
 
 absl::Status MakeNoSuchKeyError(absl::string_view key) {
   return cel::MakeNoSuchKeyError(key);
+}
+
+absl::Status MakeNoSuchKeyError(const Value& key) {
+  return cel::MakeNoSuchKeyError(key);
+}
+
+ErrorValue NoSuchKeyError(const Value& key, google::protobuf::Arena* absl_nonnull arena) {
+  return ErrorValue::From(cel::MakeNoSuchKeyError(key), arena);
 }
 
 absl::Status MakeIndexOutOfBoundsError(size_t index) {
