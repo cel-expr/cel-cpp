@@ -89,6 +89,23 @@ INSTANTIATE_TEST_SUITE_P(
          {"const_expr{int64_value: 4}", "4"},
          {"const_expr{uint64_value: 4}", "4u"},
 
+         // Double constants must unparse as float literals, never as int
+         // literals.
+         {"const_expr{double_value: 0.0}", "0.0"},
+         {"const_expr{double_value: 1.0}", "1.0"},
+         {"const_expr{double_value: 2.0}", "2.0"},
+         {"const_expr{double_value: -1.0}", "-1.0"},
+         {"const_expr{double_value: -0.0}", "-0.0"},
+         {"const_expr{double_value: 123456.0}", "123456.0"},
+         {"const_expr{double_value: 1.5}", "1.5"},
+         {"const_expr{double_value: -42.101}", "-42.101"},
+         {"const_expr{double_value: 1e20}", "1e+20"},
+         {"const_expr{double_value: 1.5e-7}", "1.5e-07"},
+         // Non-finite values have no CEL literal and are left as-is.
+         {"const_expr{double_value: inf}", "inf"},
+         {"const_expr{double_value: -inf}", "-inf"},
+         {"const_expr{double_value: nan}", "nan"},
+
          // Sequences
          {
              R"pb(
@@ -697,6 +714,18 @@ INSTANTIATE_TEST_SUITE_P(
         {"b\"Ã¿\"", "b\"\\xc3\\x83\\xc2\\xbf\""},
         {"b'aaa\"bbb'", "b\"aaa\\\"bbb\""},
         {"-42.101", ""},
+        // Double literals with exact integer values must round-trip as
+        // doubles, not as int64 literals.
+        {"0.0", ""},
+        {"1.0", ""},
+        {"2.0", ""},
+        {"-1.0", ""},
+        {"-0.0", ""},
+        {"123456.0", ""},
+        {"x == 1.0", ""},
+        {"[0.0, 1.0, -2.0]", ""},
+        {"{1.0: 2.0}", ""},
+        {"1e20", "1e+20"},
         {"false", ""},
         {"-405069", ""},
         {"null", ""},
