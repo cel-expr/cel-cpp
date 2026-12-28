@@ -151,6 +151,7 @@ FunctionRegistry::FindStaticOverloadsByArity(absl::string_view name,
       matched_funcs.push_back({*overload.descriptor, *overload.implementation});
     }
   }
+  matched_funcs.shrink_to_fit();
 
   return matched_funcs;
 }
