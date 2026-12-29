@@ -90,7 +90,7 @@ def cel_cc_test(
                 expr_source = test_data_path + "/" + cel_expr
             else:
                 expr_source_type = expr_src_type.CHECKED
-                expr_source = "$(location " + cel_expr + ")"
+                expr_source = "$(rootpath " + cel_expr + ")"
 
         args.append("--expr_source_type=" + expr_source_type)
         args.append("--expr_source=" + expr_source)
@@ -99,7 +99,7 @@ def cel_cc_test(
         name = name,
         data = data,
         args = args,
-        deps = ["//cel-cpp/testing/testrunner:runner"] + deps,
+        deps = [Label("//cel-cpp/testing/testrunner:runner")] + deps,
         **kwargs
     )
 

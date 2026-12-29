@@ -73,7 +73,7 @@ using ::cel::test::StringValueIs;
 using ::cel::test::ValueMatcher;
 
 constexpr absl::string_view kTestPolicyFilePath =
-"_main/policy/testdata/cel_policy.yaml";
+"_main/cel-cpp/policy/testdata/cel_policy.yaml";
 
 absl::StatusOr<std::unique_ptr<Compiler>> BuildTestCompiler(
     bool use_polymorphic_bind = false) {

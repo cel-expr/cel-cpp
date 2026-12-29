@@ -46,7 +46,7 @@ using ::testing::HasSubstr;
 using ::testing::IsNull;
 
 constexpr absl::string_view kTestPolicyFilePath =
-"_main/policy/testdata/";
+"_main/cel-cpp/policy/testdata/";
 
 constexpr absl::string_view kBaselineSeparator =
     "--------------------------------------------------------------------\n";
