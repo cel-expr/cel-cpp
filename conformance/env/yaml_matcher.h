@@ -16,7 +16,7 @@
 #define THIRD_PARTY_CEL_CPP_CONFORMANCE_ENV_YAML_MATCHER_H_
 
 #include "absl/strings/string_view.h"
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 
 namespace cel {
 

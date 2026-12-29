@@ -1,0 +1,372 @@
+// Copyright 2025 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "cel-cpp/eval/eval/equality_steps.h"
+
+#include <memory>
+#include <utility>
+
+#include "absl/base/nullability.h"
+#include "absl/log/absl_check.h"
+#include "absl/status/status.h"
+#include "cel-cpp/base/attribute.h"
+#include "cel-cpp/base/attribute_set.h"
+#include "cel-cpp/common/internal/attribute_trail.h"
+#include "cel-cpp/common/unknown.h"
+#include "cel-cpp/common/value.h"
+#include "cel-cpp/common/value_kind.h"
+#include "cel-cpp/common/value_testing.h"
+#include "cel-cpp/eval/eval/evaluator_core.h"
+#include "cel-cpp/eval/eval/expression_step_logic.h"
+#include "cel-cpp/internal/testing.h"
+#include "cel-cpp/internal/testing_descriptor_pool.h"
+#include "cel-cpp/internal/testing_message_factory.h"
+#include "cel-cpp/runtime/activation.h"
+#include "cel-cpp/runtime/internal/runtime_type_provider.h"
+#include "cel-cpp/runtime/runtime_options.h"
+#include "google/protobuf/arena.h"
+
+namespace google::api::expr::runtime {
+namespace {
+
+using ::cel::DoubleValue;
+using ::cel::ErrorValue;
+using ::cel::IntValue;
+using ::cel::UnknownValue;
+using ::cel::Value;
+using ::cel::ValueKind;
+using ::cel::test::BoolValueIs;
+using ::cel::test::ValueKindIs;
+
+class ValueStep : public ExpressionStepLogic {
+ public:
+  explicit ValueStep(Value value)
+      : ExpressionStepLogic(), value_(std::move(value)) {}
+
+  void Evaluate(ExecutionFrame* frame) const override {
+    if (value_.IsUnknown()) {
+      frame->value_stack().Push(cel::common_internal::GraftUnknowns(
+          cel::common_internal::MakeUnknownValue(
+              cel::Unknown(cel::AttributeSet({cel::Attribute("foo")})),
+              frame->arena()),
+          frame->unknown_tree()));
+    } else {
+      frame->value_stack().Push(value_);
+    }
+  }
+
+ private:
+  Value value_;
+};
+
+enum class InputType { kInt1, kInt2, kDouble1, kList, kMap, kError, kUnknown };
+enum class OutputType { kBoolTrue, kBoolFalse, kError, kUnknown };
+
+struct EqualsTestCase {
+  InputType lhs;
+  InputType rhs;
+  bool negation;
+  OutputType expected_result;
+};
+
+class EqualsTest : public ::testing::TestWithParam<EqualsTestCase> {};
+
+Value MakeValue(InputType type, google::protobuf::Arena* absl_nonnull arena) {
+  switch (type) {
+    case InputType::kInt1:
+      return IntValue(1);
+    case InputType::kInt2:
+      return IntValue(2);
+    case InputType::kDouble1:
+      return DoubleValue(1.0);
+    case InputType::kUnknown:
+      return UnknownValue();
+    case InputType::kList: {
+      auto builder = cel::NewListValueBuilder(arena);
+      ABSL_CHECK_OK((builder)->Add(IntValue(1)));
+      return (std::move(*builder)).Build();
+    }
+    case InputType::kMap: {
+      auto builder = cel::NewMapValueBuilder(arena);
+      ABSL_CHECK_OK((builder)->Put(IntValue(1), IntValue(2)));
+      return (std::move(*builder)).Build();
+    }
+    case InputType::kError:
+    default:
+      return ErrorValue::From(absl::InternalError("error"), arena);
+  }
+}
+
+TEST_P(EqualsTest, Iterative) {
+  const EqualsTestCase& test_case = GetParam();
+  cel::Activation activation;
+  google::protobuf::Arena arena;
+  cel::RuntimeOptions opts;
+  opts.unknown_processing = cel::UnknownProcessingOptions::kAttributeOnly;
+  cel::runtime_internal::RuntimeTypeProvider type_provider(
+      cel::internal::GetTestingDescriptorPool());
+
+  FlatExpressionEvaluatorState state(
+      /*value_stack_size=*/5,
+      /*comprehension_slot_count=*/0, /*iterator_stack_size=*/0, type_provider,
+      cel::internal::GetTestingDescriptorPool(),
+      cel::internal::GetTestingMessageFactory(), &arena);
+
+  ExecutionPath steps;
+  steps.push_back(ExpressionStep::MakeGenericStep(
+      std::make_unique<ValueStep>(MakeValue(test_case.lhs, &arena))));
+  steps.push_back(ExpressionStep::MakeGenericStep(
+      std::make_unique<ValueStep>(MakeValue(test_case.rhs, &arena))));
+  steps.push_back(test_case.negation ? ExpressionStep::MakeFastNotEqualStep()
+                                     : ExpressionStep::MakeFastEqualStep());
+
+  ExecutionFrame frame(steps, activation, opts, state);
+
+  ASSERT_OK_AND_ASSIGN(Value result, frame.Evaluate());
+
+  switch (test_case.expected_result) {
+    case OutputType::kBoolTrue:
+      EXPECT_THAT(result, BoolValueIs(true));
+      break;
+    case OutputType::kBoolFalse:
+      EXPECT_THAT(result, BoolValueIs(false));
+      break;
+    case OutputType::kError:
+      EXPECT_THAT(result, ValueKindIs(ValueKind::kError));
+      break;
+    case OutputType::kUnknown:
+      EXPECT_THAT(result, ValueKindIs(ValueKind::kUnknown));
+      break;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(EqualsTest, EqualsTest,
+                         testing::Values<EqualsTestCase>(
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kInt2,
+                                 false,
+                                 OutputType::kBoolFalse,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kInt1,
+                                 false,
+                                 OutputType::kBoolTrue,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kList,
+                                 false,
+                                 OutputType::kBoolFalse,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kDouble1,
+                                 false,
+                                 OutputType::kBoolTrue,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt2,
+                                 InputType::kDouble1,
+                                 false,
+                                 OutputType::kBoolFalse,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kError,
+                                 false,
+                                 OutputType::kError,
+                             },
+                             EqualsTestCase{
+                                 InputType::kError,
+                                 InputType::kInt1,
+                                 false,
+                                 OutputType::kError,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kUnknown,
+                                 false,
+                                 OutputType::kUnknown,
+                             },
+                             EqualsTestCase{
+                                 InputType::kUnknown,
+                                 InputType::kInt1,
+                                 false,
+                                 OutputType::kUnknown,
+                             },
+                             EqualsTestCase{
+                                 InputType::kError,
+                                 InputType::kUnknown,
+                                 false,
+                                 OutputType::kError,
+                             },
+                             EqualsTestCase{
+                                 InputType::kUnknown,
+                                 InputType::kError,
+                                 false,
+                                 OutputType::kError,
+                             },
+                             // !=
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kInt2,
+                                 true,
+                                 OutputType::kBoolTrue,
+                             },
+                             EqualsTestCase{
+                                 InputType::kError,
+                                 InputType::kInt1,
+                                 true,
+                                 OutputType::kError,
+                             },
+                             EqualsTestCase{
+                                 InputType::kUnknown,
+                                 InputType::kInt1,
+                                 true,
+                                 OutputType::kUnknown,
+                             },
+                             EqualsTestCase{
+                                 InputType::kInt1,
+                                 InputType::kDouble1,
+                                 true,
+                                 OutputType::kBoolFalse,
+                             }));
+
+struct InTestCase {
+  InputType lhs;
+  InputType rhs;
+  OutputType expected_result;
+};
+
+class InTest : public ::testing::TestWithParam<InTestCase> {};
+
+TEST_P(InTest, Iterative) {
+  const InTestCase& test_case = GetParam();
+  cel::Activation activation;
+  google::protobuf::Arena arena;
+  cel::RuntimeOptions opts;
+  opts.unknown_processing = cel::UnknownProcessingOptions::kAttributeOnly;
+  cel::runtime_internal::RuntimeTypeProvider type_provider(
+      cel::internal::GetTestingDescriptorPool());
+
+  FlatExpressionEvaluatorState state(
+      /*value_stack_size=*/5,
+      /*comprehension_slot_count=*/0, /*iterator_stack_size=*/0, type_provider,
+      cel::internal::GetTestingDescriptorPool(),
+      cel::internal::GetTestingMessageFactory(), &arena);
+
+  ExecutionPath steps;
+  steps.push_back(ExpressionStep::MakeGenericStep(
+      std::make_unique<ValueStep>(MakeValue(test_case.lhs, &arena))));
+  steps.push_back(ExpressionStep::MakeGenericStep(
+      std::make_unique<ValueStep>(MakeValue(test_case.rhs, &arena))));
+  steps.push_back(ExpressionStep::MakeFastInStep());
+
+  ExecutionFrame frame(steps, activation, opts, state);
+
+  ASSERT_OK_AND_ASSIGN(Value result, frame.Evaluate());
+
+  switch (test_case.expected_result) {
+    case OutputType::kBoolTrue:
+      EXPECT_THAT(result, BoolValueIs(true));
+      break;
+    case OutputType::kBoolFalse:
+      EXPECT_THAT(result, BoolValueIs(false));
+      break;
+    case OutputType::kError:
+      EXPECT_THAT(result, ValueKindIs(ValueKind::kError));
+      break;
+    case OutputType::kUnknown:
+      EXPECT_THAT(result, ValueKindIs(ValueKind::kUnknown));
+      break;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(InTest, InTest,
+                         testing::Values<InTestCase>(
+                             InTestCase{
+                                 InputType::kInt1,
+                                 InputType::kInt2,
+                                 OutputType::kError,
+                             },
+                             InTestCase{
+                                 InputType::kInt1,
+                                 InputType::kList,
+                                 OutputType::kBoolTrue,
+                             },
+                             InTestCase{
+                                 InputType::kInt1,
+                                 InputType::kMap,
+                                 OutputType::kBoolTrue,
+                             },
+                             InTestCase{
+                                 InputType::kDouble1,
+                                 InputType::kList,
+                                 OutputType::kBoolTrue,
+                             },
+                             InTestCase{
+                                 InputType::kInt2,
+                                 InputType::kList,
+                                 OutputType::kBoolFalse,
+                             },
+                             InTestCase{
+                                 InputType::kDouble1,
+                                 InputType::kMap,
+                                 OutputType::kBoolTrue,
+                             },
+                             InTestCase{
+                                 InputType::kInt2,
+                                 InputType::kMap,
+                                 OutputType::kBoolFalse,
+                             },
+                             InTestCase{
+                                 InputType::kList,
+                                 InputType::kMap,
+                                 OutputType::kError,
+                             },
+                             InTestCase{
+                                 InputType::kList,
+                                 InputType::kList,
+                                 OutputType::kBoolFalse,
+                             },
+                             InTestCase{
+                                 InputType::kError,
+                                 InputType::kList,
+                                 OutputType::kError,
+                             },
+                             InTestCase{
+                                 InputType::kInt1,
+                                 InputType::kError,
+                                 OutputType::kError,
+                             },
+                             InTestCase{
+                                 InputType::kUnknown,
+                                 InputType::kList,
+                                 OutputType::kUnknown,
+                             },
+                             InTestCase{
+                                 InputType::kInt1,
+                                 InputType::kUnknown,
+                                 OutputType::kUnknown,
+                             },
+                             InTestCase{
+                                 InputType::kUnknown,
+                                 InputType::kError,
+                                 OutputType::kError,
+                             }));
+
+}  // namespace
+}  // namespace google::api::expr::runtime

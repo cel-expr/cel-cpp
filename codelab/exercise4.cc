@@ -23,23 +23,23 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"  // IWYU pragma: keep, needed for codelab solution
-#include "checker/type_checker_builder.h"
-#include "checker/validation_result.h"
-#include "common/ast.h"
-#include "common/decl.h"  // IWYU pragma: keep
-#include "common/type.h"  // IWYU pragma: keep
-#include "common/value.h"
-#include "compiler/compiler.h"
-#include "compiler/compiler_factory.h"
-#include "compiler/standard_library.h"
-#include "internal/status_macros.h"
-#include "runtime/activation.h"
-#include "runtime/bind_proto_to_activation.h"
-#include "runtime/function_adapter.h"  // IWYU pragma: keep
-#include "runtime/runtime.h"
-#include "runtime/runtime_builder.h"
-#include "runtime/runtime_options.h"
-#include "runtime/standard_runtime_builder_factory.h"
+#include "cel-cpp/checker/type_checker_builder.h"
+#include "cel-cpp/checker/validation_result.h"
+#include "cel-cpp/common/ast.h"
+#include "cel-cpp/common/decl.h"  // IWYU pragma: keep
+#include "cel-cpp/common/type.h"  // IWYU pragma: keep
+#include "cel-cpp/common/value.h"
+#include "cel-cpp/compiler/compiler.h"
+#include "cel-cpp/compiler/compiler_factory.h"
+#include "cel-cpp/compiler/standard_library.h"
+#include "cel-cpp/internal/status_macros.h"
+#include "cel-cpp/runtime/activation.h"
+#include "cel-cpp/runtime/bind_proto_to_activation.h"
+#include "cel-cpp/runtime/function_adapter.h"  // IWYU pragma: keep
+#include "cel-cpp/runtime/runtime.h"
+#include "cel-cpp/runtime/runtime_builder.h"
+#include "cel-cpp/runtime/runtime_options.h"
+#include "cel-cpp/runtime/standard_runtime_builder_factory.h"
 #include "google/protobuf/arena.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/message.h"

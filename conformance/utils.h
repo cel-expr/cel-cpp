@@ -20,7 +20,7 @@
 #include "cel/expr/eval.pb.h"
 #include "cel/expr/value.pb.h"
 #include "absl/log/absl_check.h"
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 #include "google/protobuf/message.h"
 #include "google/protobuf/text_format.h"
 #include "google/protobuf/util/field_comparator.h"

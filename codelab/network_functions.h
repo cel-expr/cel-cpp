@@ -28,11 +28,11 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
-#include "common/value.h"
-#include "compiler/compiler.h"
-#include "runtime/function_registry.h"
-#include "runtime/runtime_options.h"
-#include "runtime/type_registry.h"
+#include "cel-cpp/common/value.h"
+#include "cel-cpp/compiler/compiler.h"
+#include "cel-cpp/runtime/function_registry.h"
+#include "cel-cpp/runtime/runtime_options.h"
+#include "cel-cpp/runtime/type_registry.h"
 #include "google/protobuf/arena.h"
 
 namespace cel_codelab {

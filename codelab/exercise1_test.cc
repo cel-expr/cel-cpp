@@ -15,7 +15,7 @@
 #include "codelab/exercise1.h"
 
 #include "absl/status/status.h"
-#include "internal/testing.h"
+#include "cel-cpp/internal/testing.h"
 
 namespace cel_codelab {
 namespace {

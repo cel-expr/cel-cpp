@@ -1,0 +1,342 @@
+#include "cel-cpp/eval/eval/container_access_step.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "absl/log/absl_check.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/optional.h"
+#include "absl/types/span.h"
+#include "cel-cpp/base/attribute.h"
+#include "cel-cpp/common/expr.h"
+#include "cel-cpp/common/kind.h"
+#include "cel-cpp/common/value.h"
+#include "cel-cpp/common/value_kind.h"
+#include "cel-cpp/eval/eval/attribute_trail.h"
+#include "cel-cpp/eval/eval/evaluator_core.h"
+#include "cel-cpp/eval/eval/expression_step_base.h"
+#include "cel-cpp/eval/eval/expression_step_logic.h"
+#include "cel-cpp/eval/internal/errors.h"
+#include "cel-cpp/internal/number.h"
+#include "cel-cpp/runtime/internal/errors.h"
+
+namespace google::api::expr::runtime {
+
+namespace {
+
+using ::cel::ErrorValue;
+using ::cel::IntValue;
+using ::cel::ListValue;
+using ::cel::MapValue;
+using ::cel::UintValue;
+using ::cel::Value;
+using ::cel::ValueKind;
+using ::cel::ValueKindToString;
+using ::cel::internal::Number;
+using ::cel::runtime_internal::CreateNoSuchKeyError;
+
+inline constexpr int kNumContainerAccessArguments = 2;
+
+absl::optional<Number> CelNumberFromValue(const Value& value) {
+  switch (value->kind()) {
+    case ValueKind::kInt64:
+      return Number::FromInt64(value.GetInt().NativeValue());
+    case ValueKind::kUint64:
+      return Number::FromUint64(value.GetUint().NativeValue());
+    case ValueKind::kDouble:
+      return Number::FromDouble(value.GetDouble().NativeValue());
+    default:
+      return std::nullopt;
+  }
+}
+
+absl::Status CheckMapKeyType(const Value& key) {
+  ValueKind kind = key.kind();
+  switch (kind) {
+    case ValueKind::kString:
+    case ValueKind::kInt64:
+    case ValueKind::kUint64:
+    case ValueKind::kBool:
+      return absl::OkStatus();
+    default:
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Invalid map key type: '", ValueKindToString(kind), "'"));
+  }
+}
+
+cel::AttributeQualifierView AttributeQualifierViewFromValue(
+    const Value& v, std::string& scratch) {
+  switch (v.kind()) {
+    case ValueKind::kString:
+      return cel::AttributeQualifierView::OfString(
+          v.GetString().ToStringView(&scratch));
+    case ValueKind::kInt64:
+      return cel::AttributeQualifierView::OfInt(v.GetInt().NativeValue());
+    case ValueKind::kUint64:
+      return cel::AttributeQualifierView::OfUint(v.GetUint().NativeValue());
+    case ValueKind::kBool:
+      return cel::AttributeQualifierView::OfBool(v.GetBool().NativeValue());
+    default:
+      // Non-matching qualifier.
+      return cel::AttributeQualifierView();
+  }
+}
+
+void LookupInMap(const MapValue& cel_map, const Value& key,
+                 ExecutionFrameBase& frame, Value& result) {
+  if (frame.options().enable_heterogeneous_equality) {
+    // Double isn't a supported key type but may be convertible to an integer.
+    absl::optional<Number> number = CelNumberFromValue(key);
+    if (number.has_value()) {
+      // Consider uint as uint first then try coercion (prefer matching the
+      // original type of the key value).
+      if (key->Is<UintValue>()) {
+        auto lookup =
+            cel_map.Find(key, frame.descriptor_pool(), frame.message_factory(),
+                         frame.arena(), &result);
+        if (!lookup.ok()) {
+          result =
+              cel::ErrorValue::From(std::move(lookup).status(), frame.arena());
+          return;
+        }
+        if (*lookup) {
+          ABSL_DCHECK(!result.IsUnknown());
+          return;
+        }
+      }
+      // double / int / uint -> int
+      if (number->LosslessConvertibleToInt()) {
+        auto lookup =
+            cel_map.Find(IntValue(number->AsInt()), frame.descriptor_pool(),
+                         frame.message_factory(), frame.arena(), &result);
+        if (!lookup.ok()) {
+          result =
+              cel::ErrorValue::From(std::move(lookup).status(), frame.arena());
+          return;
+        }
+        if (*lookup) {
+          ABSL_DCHECK(!result.IsUnknown());
+          return;
+        }
+      }
+      // double / int -> uint
+      if (number->LosslessConvertibleToUint()) {
+        auto lookup =
+            cel_map.Find(UintValue(number->AsUint()), frame.descriptor_pool(),
+                         frame.message_factory(), frame.arena(), &result);
+        if (!lookup.ok()) {
+          result =
+              cel::ErrorValue::From(std::move(lookup).status(), frame.arena());
+          return;
+        }
+        if (*lookup) {
+          ABSL_DCHECK(!result.IsUnknown());
+          return;
+        }
+      }
+      result = cel::ErrorValue::From(CreateNoSuchKeyError(key->DebugString()),
+                                     frame.arena());
+      return;
+    }
+  }
+
+  absl::Status status = CheckMapKeyType(key);
+  if (!status.ok()) {
+    result = cel::ErrorValue::From(std::move(status), frame.arena());
+    return;
+  }
+
+  absl::Status lookup =
+      cel_map.Get(key, frame.descriptor_pool(), frame.message_factory(),
+                  frame.arena(), &result);
+  if (!lookup.ok()) {
+    result = cel::ErrorValue::From(std::move(lookup), frame.arena());
+  }
+  ABSL_DCHECK(!result.IsUnknown());
+}
+
+absl::Status CreateNoSuchIndexError(int64_t index, size_t size) {
+  return absl::UnknownError(
+      absl::StrCat("Index error: index=", index, " size=", size));
+}
+
+[[nodiscard]]
+bool IsNoSuchIndexError(const absl::Status& status) {
+  return status.code() == absl::StatusCode::kUnknown &&
+         absl::StartsWith(status.message(), "Index error: index=");
+}
+
+void LookupInList(const ListValue& cel_list, const Value& key,
+                  ExecutionFrameBase& frame, Value& result) {
+  absl::optional<int64_t> maybe_idx;
+  if (frame.options().enable_heterogeneous_equality) {
+    auto number = CelNumberFromValue(key);
+    if (number.has_value() && number->LosslessConvertibleToInt()) {
+      maybe_idx = number->AsInt();
+    }
+  } else if (key.IsInt()) {
+    maybe_idx = key.GetInt().NativeValue();
+  }
+
+  if (!maybe_idx.has_value()) {
+    result = cel::ErrorValue::From(
+        absl::UnknownError(
+            absl::StrCat("Index error: expected integer type, got ",
+                         cel::KindToString(ValueKindToKind(key->kind())))),
+        frame.arena());
+    return;
+  }
+
+  int64_t idx = *maybe_idx;
+  auto size = cel_list.Size();
+  if (!size.ok()) {
+    result = cel::ErrorValue::From(size.status(), frame.arena());
+    return;
+  }
+  if (idx < 0 || idx >= *size) {
+    result = cel::ErrorValue::From(CreateNoSuchIndexError(idx, *size),
+                                   frame.arena());
+    return;
+  }
+
+  absl::Status lookup =
+      cel_list.Get(idx, frame.descriptor_pool(), frame.message_factory(),
+                   frame.arena(), &result);
+
+  if (!lookup.ok()) {
+    result = cel::ErrorValue::From(std::move(lookup), frame.arena());
+  }
+  ABSL_DCHECK(!result.IsUnknown());
+}
+
+void LookupInContainer(const Value& container, const Value& key,
+                       ExecutionFrameBase& frame, Value& result) {
+  // Select steps can be applied to either maps or messages
+  switch (container.kind()) {
+    case ValueKind::kMap: {
+      LookupInMap(container.GetMap(), key, frame, result);
+      return;
+    }
+    case ValueKind::kList: {
+      LookupInList(container.GetList(), key, frame, result);
+      return;
+    }
+    default:
+      result =
+          cel::ErrorValue::From(absl::InvalidArgumentError(absl::StrCat(
+                                    "Invalid container type: '",
+                                    ValueKindToString(container->kind()), "'")),
+                                frame.arena());
+      return;
+  }
+}
+
+void PerformLookup(ExecutionFrameBase& frame, const Value& container,
+                   const Value& key, const AttributeTrail& container_trail,
+                   bool enable_optional_types, Value& result,
+                   AttributeTrail& trail) {
+  if (frame.unknown_processing_enabled()) {
+    UnknownAccumulator unknowns(frame.unknown_tree());
+    unknowns.MaybeAdd(container);
+    unknowns.MaybeAdd(key);
+
+    if (!unknowns.IsEmpty()) {
+      result = std::move(unknowns).Build();
+      return;
+    }
+
+    std::string scratch;
+    cel::AttributeQualifierView qualifier =
+        AttributeQualifierViewFromValue(key, scratch);
+    if (qualifier && container_trail.Match<AttributeTrail::kFull>(
+                         qualifier, result, trail, frame.unknown_tree())) {
+      return;
+    }
+  }
+
+  if (container.IsError()) {
+    result = container;
+    trail = AttributeTrail();
+    return;
+  }
+  if (key.IsError()) {
+    result = key;
+    trail = AttributeTrail();
+    return;
+  }
+
+  if (enable_optional_types && container.IsOptional()) {
+    const auto& optional_value = container.GetOptional();
+    if (!optional_value.HasValue()) {
+      result = cel::OptionalValue::None();
+      return;
+    }
+    Value value;
+    optional_value.Value(&value);
+    LookupInContainer(value, key, frame, result);
+    if (auto error_value = result.AsError();
+        error_value.has_value() &&
+        (cel::IsNoSuchKey(*error_value) ||
+         IsNoSuchIndexError(error_value->ToStatus()))) {
+      result = cel::OptionalValue::None();
+      return;
+    }
+    result = cel::OptionalValue::Of(std::move(result), frame.arena());
+    return;
+  }
+
+  LookupInContainer(container, key, frame, result);
+}
+
+// ContainerAccessStep performs message field access specified by Expr::Select
+// message.
+class ContainerAccessStep : public ExpressionStepBase {
+ public:
+  explicit ContainerAccessStep(bool enable_optional_types)
+      : ExpressionStepBase(), enable_optional_types_(enable_optional_types) {}
+
+  void Evaluate(ExecutionFrame* frame) const override;
+
+ private:
+  bool enable_optional_types_;
+};
+
+void ContainerAccessStep::Evaluate(ExecutionFrame* frame) const {
+  if (!frame->value_stack().HasEnough(kNumContainerAccessArguments)) {
+    frame->Abort(absl::InternalError(
+        "Insufficient arguments supplied for ContainerAccess-type expression"));
+    return;
+  }
+
+  Value result;
+  AttributeTrail result_trail;
+  auto args = frame->value_stack().GetSpan(kNumContainerAccessArguments);
+  const AttributeTrail& container_trail =
+      frame->value_stack().GetAttributeSpan(kNumContainerAccessArguments)[0];
+
+  PerformLookup(*frame, args[0], args[1], container_trail,
+                enable_optional_types_, result, result_trail);
+  frame->value_stack().PopAndPush(kNumContainerAccessArguments,
+                                  std::move(result), std::move(result_trail));
+}
+
+}  // namespace
+
+// Factory method for Select - based Execution step
+absl::StatusOr<std::unique_ptr<ExpressionStepLogic>> CreateContainerAccessStep(
+    const cel::CallExpr& call, bool enable_optional_types) {
+  int arg_count = call.args().size() + (call.has_target() ? 1 : 0);
+  if (arg_count != kNumContainerAccessArguments) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Invalid argument count for index operation: ", arg_count));
+  }
+  return std::make_unique<ContainerAccessStep>(enable_optional_types);
+}
+
+}  // namespace google::api::expr::runtime

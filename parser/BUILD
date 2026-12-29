@@ -1,4 +1,4 @@
-# Copyright 2021 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,304 +11,64 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Regenerate with //experimental/cel/cpp_cmake_util:generate_oss_forwarding
+# (--oss_workspace_dir, --g3_workspace_dir, --output_dir); manual edits are
+# fine for incremental changes.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//bazel:compat.bzl", "cel_compat_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-licenses(["notice"])
-
-cc_library(
-    name = "parser",
-    srcs = [
-        "parser.cc",
-    ],
-    hdrs = [
-        "parser.h",
-    ],
-    deps = [
-        ":macro",
-        ":macro_registry",
-        ":options",
-        ":parser_interface",
-        ":source_factory",
-        "//common:ast",
-        "//common:source",
-        "//common/ast:expr_proto",
-        "//common/ast:source_info_proto",
-        "//internal:status_macros",
-        "//parser/internal:antlr_parser",
-        "//parser/internal:pratt_parser",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-    ],
-)
-
-cc_library(
-    name = "pratt_parser",
-    srcs = [
-        "parser.cc",
-    ],
-    hdrs = [
-        "parser.h",
-    ],
-    defines = [
-        "EXCLUDE_CEL_ANTLR_PARSER",
-    ],
-    deps = [
-        ":macro",
-        ":macro_registry",
-        ":options",
-        ":parser_interface",
-        ":source_factory",
-        "//common:ast",
-        "//common:source",
-        "//common/ast:expr_proto",
-        "//common/ast:source_info_proto",
-        "//internal:status_macros",
-        "//parser/internal:pratt_parser",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "macro",
-    srcs = [
-        "macro.cc",
-    ],
-    hdrs = [
-        "macro.h",
-    ],
-    deps = [
-        ":macro_expr_factory",
-        "//common:expr",
-        "//common:operators",
-        "//internal:lexis",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_absl//absl/types:span",
-    ],
+    deprecation = "Moved to //cel-cpp/parser:macro. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:macro",
 )
 
-cc_library(
-    name = "macro_registry",
-    srcs = [
-        "macro_registry.cc",
-    ],
-    hdrs = [
-        "macro_registry.h",
-    ],
-    deps = [
-        ":macro",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_test(
-    name = "macro_registry_test",
-    srcs = ["macro_registry_test.cc"],
-    deps = [
-        ":macro",
-        ":macro_registry",
-        "//internal:testing",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/types:optional",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "macro_expr_factory",
-    srcs = ["macro_expr_factory.cc"],
-    hdrs = ["macro_expr_factory.h"],
-    deps = [
-        "//common:constant",
-        "//common:expr",
-        "//common:expr_factory",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/functional:overload",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_absl//absl/types:variant",
-    ],
+    deprecation = "Moved to //cel-cpp/parser:macro_expr_factory. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:macro_expr_factory",
 )
 
-cc_test(
-    name = "macro_expr_factory_test",
-    srcs = ["macro_expr_factory_test.cc"],
-    deps = [
-        ":macro_expr_factory",
-        "//common:expr",
-        "//common:expr_factory",
-        "//internal:testing",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-    ],
+cel_compat_cc_library(
+    name = "macro_registry",
+    deprecation = "Moved to //cel-cpp/parser:macro_registry. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:macro_registry",
 )
 
-cc_library(
-    name = "source_factory",
-    hdrs = [
-        "source_factory.h",
-    ],
-    deps = [
-        "@com_google_absl//absl/container:flat_hash_map",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "options",
-    hdrs = ["options.h"],
-    deps = [
-        "//parser/internal:options",
-        "@com_google_absl//absl/base:core_headers",
-    ],
+    deprecation = "Moved to //cel-cpp/parser:options. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:options",
 )
 
-cc_test(
-    name = "parser_test",
-    srcs = ["parser_test.cc"],
-    deps = [
-        ":macro",
-        ":options",
-        ":parser",
-        ":parser_interface",
-        ":source_factory",
-        "//common:constant",
-        "//common:expr",
-        "//common:expr_printer",
-        "//common:source",
-        "//internal:testing",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-    ],
+cel_compat_cc_library(
+    name = "parser",
+    deprecation = "Moved to //cel-cpp/parser:parser. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser",
 )
 
-cc_test(
-    name = "pratt_parser_test",
-    srcs = ["parser_test.cc"],
-    defines = [
-        "EXCLUDE_CEL_ANTLR_PARSER",
-    ],
-    deps = [
-        ":macro",
-        ":options",
-        ":parser_interface",
-        ":pratt_parser",
-        ":source_factory",
-        "//common:constant",
-        "//common:expr",
-        "//common:expr_printer",
-        "//common:source",
-        "//internal:testing",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-    ],
-)
-
-cc_test(
-    name = "parser_benchmarks",
-    srcs = ["parser_benchmarks.cc"],
-    tags = ["benchmark"],
-    deps = [
-        ":macro",
-        ":options",
-        ":parser",
-        ":source_factory",
-        "//common:constant",
-        "//common:expr",
-        "//common:expr_printer",
-        "//common:source",
-        "//internal:benchmark",
-        "//internal:testing",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_cel_spec//proto/cel/expr:syntax_cc_proto",
-    ],
-)
-
-cc_library(
-    name = "standard_macros",
-    srcs = ["standard_macros.cc"],
-    hdrs = ["standard_macros.h"],
-    deps = [
-        ":macro",
-        ":macro_registry",
-        ":options",
-        "//internal:status_macros",
-        "@com_google_absl//absl/status",
-    ],
-)
-
-cc_library(
+cel_compat_cc_library(
     name = "parser_interface",
-    hdrs = ["parser_interface.h"],
-    deps = [
-        ":macro",
-        ":options",
-        "//common:ast",
-        "//common:source",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-    ],
+    deprecation = "Moved to //cel-cpp/parser:parser_interface. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:parser_interface",
 )
 
-cc_library(
+cel_compat_cc_library(
     name = "parser_subset_factory",
-    srcs = ["parser_subset_factory.cc"],
-    hdrs = ["parser_subset_factory.h"],
-    deps = [
-        ":macro",
-        ":parser_interface",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-    ],
+    deprecation = "Moved to //cel-cpp/parser:parser_subset_factory. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:parser_subset_factory",
 )
 
-cc_test(
-    name = "standard_macros_test",
-    srcs = ["standard_macros_test.cc"],
-    deps = [
-        ":macro_registry",
-        ":options",
-        ":parser",
-        ":standard_macros",
-        "//common:source",
-        "//internal:testing",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-    ],
+cel_compat_cc_library(
+    name = "source_factory",
+    deprecation = "Moved to //cel-cpp/parser:source_factory. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:source_factory",
+)
+
+cel_compat_cc_library(
+    name = "standard_macros",
+    deprecation = "Moved to //cel-cpp/parser:standard_macros. Top-level forwarding targets will be removed in a future release.",
+    implementation = "//cel-cpp/parser:standard_macros",
 )
