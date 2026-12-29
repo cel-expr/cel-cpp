@@ -368,8 +368,7 @@ void BM_SetsEquivalentComprehensionFalse(benchmark::State& state) {
                state);
 }
 
-template <typename Benchmark>
-void BenchArgs(Benchmark* bench) {
+constexpr auto kBenchArgs = [](auto* bench) {
   for (ListImpl impl :
        {ListImpl::kLegacy, ListImpl::kModern, ListImpl::kRhsConstant,
         ListImpl::kRhsConstantOptimized}) {
@@ -377,22 +376,22 @@ void BenchArgs(Benchmark* bench) {
       bench->ArgPair(ToNumber(impl), size);
     }
   }
-}
+};
 
-BENCHMARK(BM_SetsContainsComprehensionTrue)->Apply(BenchArgs);
-BENCHMARK(BM_SetsContainsComprehensionFalse)->Apply(BenchArgs);
-BENCHMARK(BM_SetsContainsTrue)->Apply(BenchArgs);
-BENCHMARK(BM_SetsContainsFalse)->Apply(BenchArgs);
+BENCHMARK(BM_SetsContainsComprehensionTrue)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsContainsComprehensionFalse)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsContainsTrue)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsContainsFalse)->Apply(kBenchArgs);
 
-BENCHMARK(BM_SetsIntersectsComprehensionTrue)->Apply(BenchArgs);
-BENCHMARK(BM_SetsIntersectsComprehensionFalse)->Apply(BenchArgs);
-BENCHMARK(BM_SetsIntersectsTrue)->Apply(BenchArgs);
-BENCHMARK(BM_SetsIntersectsFalse)->Apply(BenchArgs);
+BENCHMARK(BM_SetsIntersectsComprehensionTrue)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsIntersectsComprehensionFalse)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsIntersectsTrue)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsIntersectsFalse)->Apply(kBenchArgs);
 
-BENCHMARK(BM_SetsEquivalentComprehensionTrue)->Apply(BenchArgs);
-BENCHMARK(BM_SetsEquivalentComprehensionFalse)->Apply(BenchArgs);
-BENCHMARK(BM_SetsEquivalentTrue)->Apply(BenchArgs);
-BENCHMARK(BM_SetsEquivalentFalse)->Apply(BenchArgs);
+BENCHMARK(BM_SetsEquivalentComprehensionTrue)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsEquivalentComprehensionFalse)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsEquivalentTrue)->Apply(kBenchArgs);
+BENCHMARK(BM_SetsEquivalentFalse)->Apply(kBenchArgs);
 
 enum class StringSetBenchOp {
   kIn,
@@ -574,24 +573,23 @@ void BM_StringSetsEquivalentFalse(benchmark::State& state) {
                         state);
 }
 
-template <typename Benchmark>
-void StringBenchArgs(Benchmark* bench) {
+constexpr auto kStringBenchArgs = [](auto* bench) {
   for (ListImpl impl :
        {ListImpl::kRhsConstant, ListImpl::kRhsConstantOptimized}) {
     for (int size : {1, 4, 8, 16, 32, 64, 256}) {
       bench->ArgPair(ToNumber(impl), size);
     }
   }
-}
+};
 
-BENCHMARK(BM_StringSetsInTrue)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsInFalse)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsIntersectsTrue)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsIntersectsFalse)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsContainsTrue)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsContainsFalse)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsEquivalentTrue)->Apply(StringBenchArgs);
-BENCHMARK(BM_StringSetsEquivalentFalse)->Apply(StringBenchArgs);
+BENCHMARK(BM_StringSetsInTrue)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsInFalse)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsIntersectsTrue)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsIntersectsFalse)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsContainsTrue)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsContainsFalse)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsEquivalentTrue)->Apply(kStringBenchArgs);
+BENCHMARK(BM_StringSetsEquivalentFalse)->Apply(kStringBenchArgs);
 
 }  // namespace
 }  // namespace cel::extensions

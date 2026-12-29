@@ -95,11 +95,6 @@ class Validation {
     return rep_->id;
   }
 
-  bool operator()(ValidationContext& context) const {
-    ABSL_DCHECK(rep_ != nullptr);
-    return rep_->impl(context);
-  }
-
   explicit operator bool() const { return rep_ != nullptr; }
 
  private:
