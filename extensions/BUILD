@@ -509,6 +509,7 @@ cc_library(
     deps = [
         "//base:function_adapter",
         "//checker:type_checker_builder",
+        "//checker/internal:builtins_arena",
         "//common:decl",
         "//common:type",
         "//common:value",
@@ -979,6 +980,7 @@ cc_library(
         "//common:constant",
         "//common:decl",
         "//common:expr",
+        "//common:function_descriptor",
         "//common:native_type",
         "//common:navigable_ast",
         "//common:standard_definitions",
@@ -1034,6 +1036,7 @@ cc_test(
         "//runtime",
         "//runtime:activation",
         "//runtime:constant_folding",
+        "//runtime:function_registry",
         "//runtime:optional_types",
         "//runtime:reference_resolver",
         "//runtime:runtime_builder",

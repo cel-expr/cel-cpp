@@ -1045,14 +1045,18 @@ cc_library(
     name = "function_descriptor",
     srcs = [
         "function_descriptor.cc",
+        "function_type_constraints.cc",
     ],
     hdrs = [
         "function_descriptor.h",
+        "function_type_constraints.h",
     ],
     deps = [
         ":ast",
         ":kind",
+        ":type",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:overload",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",

@@ -34,6 +34,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:number",
         "//internal:status_macros",
@@ -70,6 +71,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:number",
         "//internal:status_macros",
@@ -117,6 +119,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//common:value_kind",
         "//internal:number",
@@ -165,6 +168,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:status_macros",
         "//runtime:function",
@@ -213,6 +217,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:status_macros",
         "//runtime:function_registry",
@@ -245,6 +250,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:overflow",
         "//internal:status_macros",
@@ -283,6 +289,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:overflow",
         "//internal:status_macros",
@@ -315,6 +322,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:overflow",
         "//internal:status_macros",
@@ -339,7 +347,18 @@ cc_test(
         ":time_functions",
         "//base:builtins",
         "//common:function_descriptor",
+        "//common:standard_definitions",
+        "//common:value",
         "//internal:testing",
+        "//runtime:function",
+        "//runtime:function_overload_reference",
+        "//runtime:function_registry",
+        "//runtime:runtime_options",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
+        "@com_google_protobuf//:protobuf",
     ],
 )
 
@@ -350,6 +369,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:status_macros",
         "//runtime:function_registry",
@@ -383,6 +403,7 @@ cc_library(
     deps = [
         "//base:builtins",
         "//base:function_adapter",
+        "//common:standard_definitions",
         "//common:value",
         "//internal:re2_options",
         "//internal:status_macros",

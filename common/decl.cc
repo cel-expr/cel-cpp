@@ -163,9 +163,9 @@ void CollectTypeParams(absl::flat_hash_set<std::string>& type_params,
       CollectTypeParams(type_params, map_type.key());
       CollectTypeParams(type_params, map_type.value());
     } break;
+    case TypeKind::kType:
     case TypeKind::kOpaque: {
-      const auto& opaque_type = type.GetOpaque();
-      for (const auto& param : opaque_type.GetParameters()) {
+      for (const auto& param : type.GetParameters()) {
         CollectTypeParams(type_params, param);
       }
     } break;
