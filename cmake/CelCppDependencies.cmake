@@ -30,14 +30,14 @@ if(UNIX)
 endif()
 
 # Pinned dependency archives synchronized with MODULE.bazel.
-set(_CEL_CPP_ABSL_VERSION "20260526.0")
+set(_CEL_CPP_ABSL_VERSION "20260817.0")
 set(
   _CEL_CPP_ABSL_URL
   "https://github.com/abseil/abseil-cpp/releases/download/${_CEL_CPP_ABSL_VERSION}/abseil-cpp-${_CEL_CPP_ABSL_VERSION}.tar.gz"
 )
 set(
   _CEL_CPP_ABSL_SHA256
-  "6e1aee535473414164bf83e4ebc40240dec71a4701f8a642d906e95bea1aea0c"
+  "f7e05179df39c45434cad433f5783840bb3788ef322976f9138bc6b72b3a107d"
 )
 
 set(_CEL_CPP_PROTOBUF_VERSION "35.1")

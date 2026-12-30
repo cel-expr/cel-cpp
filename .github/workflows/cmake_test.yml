@@ -24,7 +24,7 @@ jobs:
 
     env:
       GTEST_VERSION: "1.17.0"
-      ABSL_VERSION: "20260526.0"
+      ABSL_VERSION: "20260817.0"
       PROTOBUF_VERSION: "35.1"
       RE2_VERSION: "2025-11-05"
 
