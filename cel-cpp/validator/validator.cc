@@ -37,7 +37,7 @@ Validator::ValidationOutput Validator::Validate(const Ast& ast) const {
   ValidationOutput result;
   ValidationContext context(ast);
   for (const auto& validation : validations_) {
-    if (!validation(context)) {
+    if (!validation.impl()(context)) {
       result.valid = false;
     }
   }

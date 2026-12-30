@@ -14,6 +14,7 @@
 
 #include "cel-cpp/validator/validator.h"
 
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -79,6 +80,18 @@ TEST(ValidatorTest, ReportAt) {
 
   EXPECT_EQ(output.issues[1].location().line, 2);
   EXPECT_EQ(output.issues[1].location().column, 5);
+}
+
+TEST(ValidatorTest, CopyAndMoveTraits) {
+  static_assert(std::is_copy_constructible_v<Validation>);
+  static_assert(std::is_move_constructible_v<Validation>);
+  static_assert(std::is_constructible_v<Validation, const Validation&>);
+  static_assert(std::is_constructible_v<Validation, Validation&>);
+  static_assert(std::is_constructible_v<Validation, Validation&&>);
+  static_assert(
+      !std::is_constructible_v<Validation::ImplFunction, const Validation&>);
+  static_assert(std::is_copy_constructible_v<Validator>);
+  static_assert(std::is_move_constructible_v<Validator>);
 }
 
 }  // namespace

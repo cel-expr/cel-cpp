@@ -4,7 +4,7 @@ module(
 
 bazel_dep(
     name = "bazel_skylib",
-    version = "1.9.0",
+    version = "1.9.2",
 )
 bazel_dep(
     name = "googleapis",
@@ -17,11 +17,11 @@ bazel_dep(
 )
 bazel_dep(
     name = "rules_cc",
-    version = "0.2.18",
+    version = "0.2.22",
 )
 bazel_dep(
     name = "rules_java",
-    version = "8.14.0",
+    version = "9.1.0",
 )
 bazel_dep(
     name = "rules_proto",
@@ -29,7 +29,7 @@ bazel_dep(
 )
 bazel_dep(
     name = "rules_python",
-    version = "1.6.3",
+    version = "1.7.0",
 )
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(
@@ -39,17 +39,17 @@ bazel_dep(
 )
 bazel_dep(
     name = "abseil-cpp",
-    version = "20260526.0",
+    version = "20260817.0",
     repo_name = "com_google_absl",
 )
 bazel_dep(
     name = "googletest",
-    version = "1.17.0.bcr.2",
+    version = "1.18.0",
     repo_name = "com_google_googletest",
 )
 bazel_dep(
     name = "google_benchmark",
-    version = "1.9.2",
+    version = "1.9.5",
     repo_name = "com_github_google_benchmark",
 )
 bazel_dep(
