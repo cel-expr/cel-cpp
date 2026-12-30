@@ -1,0 +1,168 @@
+name: CMake Test
+
+on:
+  pull_request:
+    paths:
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "cel-cpp/**"
+      - ".github/workflows/cmake_test.yml"
+      - "MODULE.bazel"
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  cmake-build-and-smoke-test:
+    name: CMake (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+
+    env:
+      GTEST_VERSION: "1.17.0"
+      ABSL_VERSION: "20260817.0"
+      PROTOBUF_VERSION: "35.1"
+      RE2_VERSION: "2025-11-05"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build Tools
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build
+          else
+            brew install ninja
+          fi
+
+      - name: Cache Prebuilt C++ Dependencies
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cel-cpp-deps
+          key: cel-cpp-cmake-deps-${{ matrix.os }}-gtest-${{ env.GTEST_VERSION }}-absl-${{ env.ABSL_VERSION }}-pb-${{ env.PROTOBUF_VERSION }}-re2-${{ env.RE2_VERSION }}-v1
+
+      - name: Build and Install Pinned C++ Dependencies (Cache Miss)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="${RUNNER_TEMP}/cel-cpp-deps"
+          WORK="${RUNNER_TEMP}/deps-work"
+          mkdir -p "${PREFIX}" "${WORK}"
+
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            JOBS="$(nproc)"
+          else
+            JOBS="$(sysctl -n hw.ncpu)"
+          fi
+
+          # 1. GoogleTest
+          curl -sSL "https://github.com/google/googletest/releases/download/v${GTEST_VERSION}/googletest-${GTEST_VERSION}.tar.gz" \
+            | tar -xz -C "${WORK}"
+          cmake -S "${WORK}/googletest-${GTEST_VERSION}" -B "${WORK}/build-gtest" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DBUILD_GMOCK=ON \
+            -DINSTALL_GTEST=ON \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}"
+          cmake --build "${WORK}/build-gtest" -j "${JOBS}"
+          cmake --install "${WORK}/build-gtest"
+
+          # 2. Abseil (with test helpers enabled for absl::status_matchers)
+          curl -sSL "https://github.com/abseil/abseil-cpp/releases/download/${ABSL_VERSION}/abseil-cpp-${ABSL_VERSION}.tar.gz" \
+            | tar -xz -C "${WORK}"
+          cmake -S "${WORK}/abseil-cpp-${ABSL_VERSION}" -B "${WORK}/build-absl" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_PREFIX_PATH="${PREFIX}" \
+            -DABSL_PROPAGATE_CXX_STD=ON \
+            -DABSL_BUILD_TESTING=OFF \
+            -DABSL_BUILD_TEST_HELPERS=ON \
+            -DABSL_USE_EXTERNAL_GOOGLETEST=ON \
+            -DABSL_FIND_GOOGLETEST=ON \
+            -DABSL_ENABLE_INSTALL=ON \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}"
+          cmake --build "${WORK}/build-absl" -j "${JOBS}"
+          cmake --install "${WORK}/build-absl"
+
+          # 3. Protobuf (including matching protoc)
+          curl -sSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOBUF_VERSION}/protobuf-${PROTOBUF_VERSION}.tar.gz" \
+            | tar -xz -C "${WORK}"
+          cmake -S "${WORK}/protobuf-${PROTOBUF_VERSION}" -B "${WORK}/build-protobuf" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_PREFIX_PATH="${PREFIX}" \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_EXAMPLES=OFF \
+            -Dprotobuf_BUILD_CONFORMANCE=OFF \
+            -Dprotobuf_WITH_ZLIB=OFF \
+            -Dprotobuf_LOCAL_DEPENDENCIES_ONLY=ON \
+            -Dprotobuf_BUILD_PROTOC_BINARIES=ON \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}"
+          cmake --build "${WORK}/build-protobuf" -j "${JOBS}"
+          cmake --install "${WORK}/build-protobuf"
+
+          # 4. RE2
+          curl -sSL "https://github.com/google/re2/releases/download/${RE2_VERSION}/re2-${RE2_VERSION}.tar.gz" \
+            | tar -xz -C "${WORK}"
+          cmake -S "${WORK}/re2-${RE2_VERSION}" -B "${WORK}/build-re2" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_PREFIX_PATH="${PREFIX}" \
+            -DRE2_BUILD_TESTING=OFF \
+            -DRE2_TEST=OFF \
+            -DRE2_BENCHMARK=OFF \
+            -DRE2_INSTALL=ON \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}"
+          cmake --build "${WORK}/build-re2" -j "${JOBS}"
+          cmake --install "${WORK}/build-re2"
+
+      - name: Configure and Build cel-cpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            JOBS="$(nproc)"
+          else
+            JOBS="$(sysctl -n hw.ncpu)"
+          fi
+
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/cel-cpp-deps" \
+            -DCEL_CPP_DEPENDENCY_PROVIDER=PACKAGE \
+            -DCEL_CPP_BUILD_TESTING=ON \
+            -DCEL_CPP_ENABLE_INSTALL=ON \
+            -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/cel-cpp-install"
+
+          cmake --build build -j "${JOBS}"
+
+      - name: Run CTest Unit Tests
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            JOBS="$(nproc)"
+          else
+            JOBS="$(sysctl -n hw.ncpu)"
+          fi
+          ctest --test-dir build --output-on-failure -j "${JOBS}"
+
+      - name: Install cel-cpp and Run Downstream Smoke Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --install build
+
+          cmake -S cmake/smoke_test -B build-smoke -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/cel-cpp-install;${RUNNER_TEMP}/cel-cpp-deps"
+          cmake --build build-smoke
+          ./build-smoke/cel_cpp_smoke_test
